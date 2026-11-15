@@ -87,9 +87,13 @@ export function ThemeModeProvider({ children }: { children: ReactNode }) {
   // 应用 themeMode 到 Chakra colorMode
   useEffect(() => {
     const apply = () => {
-      setColorMode(resolveScheme(themeMode));
+      const scheme = resolveScheme(themeMode);
+      setColorMode(scheme);
       // 同步 chakra-ui-color-mode，供托盘菜单等独立窗口读取
       writeLocalScheme(themeMode);
+      // index.css 里大量规则挂在 :root[data-color-mode="dark"] 下，
+      // 没人写这个属性就等于全部失效（深色主题下样式不跟随）
+      document.documentElement.setAttribute("data-color-mode", scheme);
     };
     apply();
 

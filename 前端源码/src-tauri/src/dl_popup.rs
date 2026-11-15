@@ -159,7 +159,7 @@ pub fn ensure_float_window(app: &tauri::AppHandle) {
         "accel-float",
         tauri::WebviewUrl::App("/accel-float".into()),
     )
-    .title("Lunath Box 下载悬浮窗")
+    .title("Lunath Download Tool 下载悬浮窗")
     .inner_size(300.0, 78.0)
     .decorations(false)
     .resizable(false)

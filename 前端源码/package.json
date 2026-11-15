@@ -1,7 +1,6 @@
 {
   "name": "lunath-download-tool",
   "version": "1.0.0",
-
   "private": true,
   "type": "module",
   "license": "GPL-3.0",
@@ -49,6 +48,7 @@
     "@vitejs/plugin-react": "^4.3.4",
     "eslint": "^9.22.0",
     "prettier": "^3.5.3",
+    "sharp": "^0.35.5",
     "typescript": "^5.8.2",
     "vite": "^6.0.11",
     "vitest": "^5.0.5"

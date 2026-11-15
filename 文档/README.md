@@ -30,6 +30,18 @@
 
 ## 快速开始
 
+### 选择版本
+
+发布目录里有两种形态，按需取用：
+
+| 版本 | 文件 | 特点 |
+|---|---|---|
+| 安装版 | `Lunath Download Tool 安装程序.exe` | 双击安装，可自选目录，自动建桌面与开始菜单快捷方式，在「应用和功能」里可卸载 |
+| 绿色版 | `Lunath Download Tool 绿色版/` | 解压即用，不写注册表，随包附带浏览器扩展 |
+
+安装版默认装到 `%LOCALAPPDATA%\Programs\Lunath Download Tool`（用户目录，免 UAC）。
+主程序 `Lunath Download Tool.exe` 与安装程序放在同一目录即可完成安装。
+
 ### 直接使用
 
 1. 运行 `Lunath Download Tool.exe`

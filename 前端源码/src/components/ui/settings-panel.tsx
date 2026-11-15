@@ -9,6 +9,7 @@ import {
   DrawerHeader,
   DrawerOverlay,
   HStack,
+  IconButton,
   Slider,
   SliderFilledTrack,
   SliderThumb,
@@ -17,7 +18,7 @@ import {
   VStack,
   useColorModeValue,
 } from "@chakra-ui/react";
-import { Settings2, Image as ImageIcon, Monitor, Moon, Sun } from "lucide-react";
+import { Image as ImageIcon, Monitor, Moon, Sun, X as CloseIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useThemeMode } from "@/contexts/theme-mode-context";
 import {
@@ -31,8 +32,7 @@ import { store } from "@/lib/store";
  *
  * 从标题栏的齿轮按钮打开（见 AppShell 里的浮动按钮）。
  */
-export function SettingsPanel() {
-  const [open, setOpen] = useState(false);
+export function SettingsPanel({ open, onOpenChange }: { open: boolean; onOpenChange: (v: boolean) => void }) {
   const [bgIndex, setBgIndex] = useState(0);
   const [blur, setBlur] = useState(0);
   const { themeMode, setThemeMode } = useThemeMode();
@@ -79,29 +79,65 @@ export function SettingsPanel() {
 
   return (
     <>
-      <Button
-        position="fixed"
-        top="6px"
-        right="220px"
-        zIndex={900}
-        size="sm"
-        variant="solid"
-        borderRadius="full"
-        bg={useColorModeValue("whiteAlpha.800", "blackAlpha.800")}
-        backdropFilter="blur(12px) saturate(150%)"
-        color={subTextColor}
-        _hover={{ color: textColor, bg: trackBg }}
-        aria-label="设置"
-        onClick={() => setOpen(true)}
-      >
-        <Settings2 size={16} />
-      </Button>
-
-      <Drawer isOpen={open} placement="right" onClose={() => setOpen(false)} size="xs">
+      <Drawer isOpen={open} placement="right" onClose={() => onOpenChange(false)} size="xs">
         <DrawerOverlay backdropFilter="blur(4px)" />
         <DrawerContent bg={useColorModeValue("white", "#17181c")}>
-          <DrawerHeader color={textColor} fontSize="md" fontWeight="semibold">
+          <DrawerHeader
+            color={textColor}
+            fontSize="md"
+            fontWeight="semibold"
+            display="flex"
+            alignItems="center"
+            justifyContent="space-between"
+          >
             设置
+            {/* 抽屉必须有关闭按钮：Chakra 的 Drawer 默认只响应 ESC 和遮罩点击，
+                遮罩被内容区盖住时用户会卡在抽屉里出不来 */}
+            <IconButton
+              aria-label="关闭设置"
+              icon={<CloseIcon size={16} />}
+              size="sm"
+              variant="ghost"
+              onClick={() => onOpenChange(false)}
+            />
+          </DrawerHeader>
+          <DrawerHeader
+            color={textColor}
+            fontSize="md"
+            fontWeight="semibold"
+            display="flex"
+            alignItems="center"
+            justifyContent="space-between"
+          >
+            设置
+            {/* 抽屉必须有关闭按钮：Chakra 的 Drawer 默认只响应 ESC 和遮罩点击，
+                遮罩被内容区盖住时用户会卡在抽屉里出不来 */}
+            <IconButton
+              aria-label="关闭设置"
+              icon={<CloseIcon size={16} />}
+              size="sm"
+              variant="ghost"
+              onClick={() => onOpenChange(false)}
+            />
+          </DrawerHeader>
+          <DrawerHeader
+            color={textColor}
+            fontSize="md"
+            fontWeight="semibold"
+            display="flex"
+            alignItems="center"
+            justifyContent="space-between"
+          >
+            设置
+            {/* 抽屉必须有关闭按钮：Chakra 的 Drawer 默认只响应 ESC 和遮罩点击，
+                遮罩被内容区盖住时用户会卡在抽屉里出不来 */}
+            <IconButton
+              aria-label="关闭设置"
+              icon={<CloseIcon size={16} />}
+              size="sm"
+              variant="ghost"
+              onClick={() => onOpenChange(false)}
+            />
           </DrawerHeader>
           <DrawerBody>
             <VStack align="stretch" spacing={6}>

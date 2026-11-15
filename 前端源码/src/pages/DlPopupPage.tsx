@@ -175,7 +175,7 @@ export default function DlPopupPage() {
           data-tauri-drag-region
           title={task?.fileName || taskId}
         >
-          {task?.fileName || taskId || "Lunath Box"}
+          {task?.fileName || taskId || "Lunath Download Tool"}
         </Text>
         <IconButton
           aria-label="minimize"

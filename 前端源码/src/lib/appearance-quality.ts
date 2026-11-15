@@ -62,6 +62,11 @@ export function applyShadowLevel(level: ShadowLevel) {
 export function initAppearanceQuality() {
   applyMotionLevel(readMotionLevel());
   applyShadowLevel(readShadowLevel());
+  // 界面风格固定用「次元玻璃」：index.css 里 45 条规则挂在
+  // :root[data-ui-style="glass"] 下，不写这个属性它们一条都不生效
+  // （表现为标题栏、窗口按钮、卡片全部没有样式）。
+  // 本项目只有一套视觉，不做多风格切换，所以直接写死。
+  document.documentElement.setAttribute("data-ui-style", "glass");
 }
 
 /** 供设置页在 store 与 localStorage 之间回退读取（与其余设置项同一套兼容逻辑） */

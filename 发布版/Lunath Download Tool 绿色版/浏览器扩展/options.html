@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>Lunath Download Tool 设置</title>
+<style>
+  body { padding: 20px; font-family: system-ui, "Segoe UI", sans-serif; background: #1a1a1a; color: #e5e5e5; max-width: 420px; margin: 0 auto; }
+  h2 { font-size: 16px; }
+  .row { margin: 12px 0; }
+  label { display: block; font-size: 12px; color: #9ca3af; margin-bottom: 4px; }
+  input { width: 100%; padding: 8px; background: #2a2a2a; border: 1px solid #404040; border-radius: 6px; color: #e5e5e5; font-size: 13px; box-sizing: border-box; }
+  button { padding: 10px 20px; background: #2563eb; color: #fff; border: none; border-radius: 6px; cursor: pointer; font-size: 13px; }
+  .status { margin-top: 12px; font-size: 12px; color: #22c55e; }
+  .row-line { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .row-title { font-size: 13px; font-weight: 600; }
+  .row-hint { font-size: 11px; color: #9ca3af; margin-top: 3px; line-height: 1.5; max-width: 250px; }
+  .switch { position: relative; width: 40px; height: 22px; flex: 0 0 auto; }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .slider { position: absolute; inset: 0; background: #3a3d47; border-radius: 11px; cursor: pointer; transition: background .18s; }
+  .slider::before { content: ""; position: absolute; width: 16px; height: 16px; left: 3px; top: 3px; background: #fff; border-radius: 50%; transition: transform .18s; }
+  input:checked + .slider { background: #4c8dff; }
+  input:checked + .slider::before { transform: translateX(18px); }
+</style>
+</head>
+<body>
+  <h2>Lunath Download Tool</h2>
+  <div class="row">
+    <div class="row-line">
+      <div>
+        <div class="row-title">启用扩展</div>
+        <div class="row-hint">关闭后浏览器下载完全走原生，扩展不再接管任何下载。</div>
+      </div>
+      <label class="switch">
+        <input type="checkbox" id="extensionEnabled">
+        <span class="slider"></span>
+      </label>
+    </div>
+  </div>
+  <div class="row">
+    <label>桥接服务端口（与桌面端一致）</label>
+    <input type="number" id="bridgePort" min="1024" max="65535">
+    <div style="margin-top:6px;font-size:11px;color:#9ca3af;line-height:1.6">
+      默认 5212。桌面端可在 设置 → 扩展 里改端口并自动同步到这里。
+    </div>
+    <button id="syncPort" style="margin-top:8px;background:#4c8dff;">自动同步端口</button>
+    <div id="syncHint" style="margin-top:6px;font-size:11px;color:#9ca3af;"></div>
+  </div>
+  <div class="row">
+    <label>最大并发分段（0 = 自动）</label>
+    <input type="number" id="maxSegments" min="0" max="64">
+  </div>
+  <button id="save">保存</button>
+  <div class="status" id="status"></div>
+  <script src="options.js"></script>
+</body>
+</html>
