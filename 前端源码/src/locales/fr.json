@@ -92,7 +92,9 @@
       "saveDir": "Dossier de sauvegarde",
       "copied": "Copié",
       "copyFailed": "Échec de la copie"
-    }
+    },
+    "clipboardFound": "Lien de téléchargement trouvé dans le presse-papiers",
+    "clipboardUse": "Utiliser ce lien"
   },
   "sidebar": {
     "downloadAccelerator": "Téléchargeur"
@@ -111,9 +113,22 @@
     "keepWindowOpen": "Garder la fenêtre ouverte",
     "keepWindowOpenDesc": "Conserver la fenêtre après la fin d'un téléchargement",
     "language": "Langue de l'interface",
-    "languageDesc": "Choisir la langue ou suivre le système",
+    "languageDesc": "Choisir la langue de l'interface (chinois par défaut)",
     "langAuto": "Suivre le système",
     "themeMode": "Mode sombre",
-    "themeModeDesc": "Basculer entre thème clair et sombre"
+    "themeModeDesc": "Basculer entre thème clair et sombre",
+    "speedLimitTitle": "Limite de vitesse",
+    "speedLimitDesc": "S'applique à tous les téléchargements, modifiable à tout moment"
+  },
+  "speedLimit": {
+    "unlimited": "Illimité",
+    "k64": "64 Ko/s",
+    "k128": "128 Ko/s",
+    "k256": "256 Ko/s",
+    "k512": "512 Ko/s",
+    "m1": "1 Mo/s",
+    "m2": "2 Mo/s",
+    "m5": "5 Mo/s",
+    "m10": "10 Mo/s"
   }
 }

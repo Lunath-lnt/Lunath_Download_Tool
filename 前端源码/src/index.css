@@ -1121,3 +1121,183 @@ input.lyrics-vol-slider::-webkit-slider-thumb {
     0 18px 34px -10px rgba(0, 0, 0, 0.62),
     inset 0 1px 0 rgba(255, 255, 255, 0.08) !important;
 }
+
+
+/* ============================================================
+   Lunath Download Tool —— 统一动效规范
+   ------------------------------------------------------------
+   之前的问题：一半组件有 transition、一半没有，观感割裂。
+   这里定一套全局规则，组件只挂类名，不各自写时长。
+
+   分层：
+   - 入场（进入视口时淡入 + 上浮，只播一次）
+   - 悬停（提亮 + 轻微上抬）
+   - 按压（回弹）
+   - 浮层（下拉/弹窗淡入 + 缩放）
+
+   时长统一 150–260ms，缓动统一 cubic-bezier(0.22, 0.61, 0.36, 1)。
+   全部尊重 prefers-reduced-motion。
+   ============================================================ */
+
+:root {
+  --ldt-ease: cubic-bezier(0.22, 0.61, 0.36, 1);
+  --ldt-dur-fast: 150ms;
+  --ldt-dur: 220ms;
+  --ldt-dur-slow: 300ms;
+}
+
+/* ── 入场：卡片 / 面板 ───────────────────────────────────── */
+@keyframes ldt-fade-up {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes ldt-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+/* 卡片入场：首屏挂一次，之后不再重播 */
+.ldt-enter {
+  animation: ldt-fade-up var(--ldt-dur) var(--ldt-ease) both;
+}
+
+/* 列表项错峰入场：--ldt-i 由组件按序号写入 */
+.ldt-stagger {
+  animation: ldt-fade-up var(--ldt-dur) var(--ldt-ease) both;
+  animation-delay: calc(var(--ldt-i, 0) * 40ms);
+}
+
+/* ── 卡片交互：悬停提亮 + 上抬，按压下沉 ──────────────────── */
+.ldt-card {
+  transition:
+    transform var(--ldt-dur) var(--ldt-ease),
+    box-shadow var(--ldt-dur) var(--ldt-ease),
+    border-color var(--ldt-dur) var(--ldt-ease),
+    background-color var(--ldt-dur) var(--ldt-ease);
+}
+.ldt-card:hover {
+  transform: translateY(-2px);
+  box-shadow:
+    0 2px 4px rgba(15, 23, 42, 0.07),
+    0 10px 24px -12px rgba(15, 23, 42, 0.2);
+}
+.ldt-card:active {
+  transform: translateY(0) scale(0.995);
+  transition-duration: var(--ldt-dur-fast);
+}
+:root[data-color-mode="dark"] .ldt-card:hover {
+  box-shadow:
+    0 2px 4px rgba(0, 0, 0, 0.32),
+    0 10px 24px -12px rgba(0, 0, 0, 0.5);
+}
+
+/* ── 按钮：统一按压回弹 ──────────────────────────────────── */
+.ldt-button {
+  transition:
+    transform var(--ldt-dur-fast) var(--ldt-ease),
+    background-color var(--ldt-dur-fast) var(--ldt-ease),
+    border-color var(--ldt-dur-fast) var(--ldt-ease),
+    color var(--ldt-dur-fast) var(--ldt-ease),
+    box-shadow var(--ldt-dur-fast) var(--ldt-ease);
+}
+.ldt-button:hover {
+  transform: translateY(-1px);
+}
+.ldt-button:active {
+  transform: translateY(0) scale(0.97);
+}
+
+/* ── 导航项：悬停滑入 ────────────────────────────────────── */
+.ldt-nav-item {
+  transition:
+    transform var(--ldt-dur) var(--ldt-ease),
+    background-color var(--ldt-dur) var(--ldt-ease),
+    border-color var(--ldt-dur) var(--ldt-ease),
+    color var(--ldt-dur) var(--ldt-ease);
+}
+.ldt-nav-item:hover {
+  transform: translateX(2px);
+}
+
+/* ── 浮层：下拉 / 弹窗 ───────────────────────────────────── */
+.ldt-pop {
+  animation: ldt-pop-in var(--ldt-dur-fast) var(--ldt-ease) both;
+}
+@keyframes ldt-pop-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -4px, 0) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+/* ── 输入框：聚焦环 ──────────────────────────────────────── */
+.ldt-input {
+  transition:
+    border-color var(--ldt-dur-fast) var(--ldt-ease),
+    box-shadow var(--ldt-dur-fast) var(--ldt-ease),
+    background-color var(--ldt-dur-fast) var(--ldt-ease);
+}
+
+/* ── 列表行：悬停高亮 ────────────────────────────────────── */
+.ldt-row {
+  transition: background-color var(--ldt-dur-fast) var(--ldt-ease);
+}
+
+/* ── 无障碍：系统开了"减少动态效果"就全部静止 ───────────── */
+@media (prefers-reduced-motion: reduce) {
+  .ldt-enter,
+  .ldt-stagger,
+  .ldt-pop {
+    animation: none !important;
+  }
+  .ldt-card,
+  .ldt-button,
+  .ldt-nav-item,
+  .ldt-input,
+  .ldt-row {
+    transition-duration: 1ms !important;
+  }
+  .ldt-card:hover,
+  .ldt-card:active,
+  .ldt-button:hover,
+  .ldt-button:active,
+  .ldt-nav-item:hover {
+    transform: none !important;
+  }
+}
+
+/* 动效档位关掉时（设置项 data-motion="off"）同样静止 */
+:root[data-motion="off"] .ldt-enter,
+:root[data-motion="off"] .ldt-stagger,
+:root[data-motion="off"] .ldt-pop {
+  animation: none !important;
+}
+:root[data-motion="off"] .ldt-card,
+:root[data-motion="off"] .ldt-button,
+:root[data-motion="off"] .ldt-nav-item,
+:root[data-motion="off"] .ldt-input,
+:root[data-motion="off"] .ldt-row {
+  transition-duration: 1ms !important;
+}
+:root[data-motion="off"] .ldt-card:hover,
+:root[data-motion="off"] .ldt-card:active,
+:root[data-motion="off"] .ldt-button:hover,
+:root[data-motion="off"] .ldt-button:active,
+:root[data-motion="off"] .ldt-nav-item:hover {
+  transform: none !important;
+}

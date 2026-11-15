@@ -2,7 +2,6 @@
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "Lunath Download Tool",
   "version": "1.0.0",
-
   "identifier": "LunathDownloadTool",
   "build": {
     "frontendDist": "../dist",

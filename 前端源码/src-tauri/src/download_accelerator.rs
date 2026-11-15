@@ -11,7 +11,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio_util::sync::CancellationToken;
 
 use nx_dl_engine::cdn::NodePool;
@@ -39,6 +39,7 @@ fn engine_dir() -> PathBuf {
 /// 状态码（对齐上游）：0=等待 1=下载中 2=暂停 3=完成 4=错误 5=准备中。
 const STATUS_PAUSED: i32 = 2;
 const STATUS_COMPLETED: i32 = 3;
+const STATUS_ERROR: i32 = 4;
 
 // ---------------------------------------------------------------------------
 // 任务注册表
@@ -777,11 +778,46 @@ pub fn accel_reveal_file(path: String) -> Result<(), String> {
     }
 }
 
+/// 下载完成后按设置决定是否关闭主窗口。
+///
+/// 「下载后不关闭」开着（默认）时什么都不做；
+/// 关掉时，等**所有**任务都结束后关主窗口（窗口里还有一个在下的就不关）。
+fn maybe_close_main_window_after_download(app: &tauri::AppHandle) {
+    // 设置：accel_keep_window_open = true 表示保留主窗口
+    let keep_open = crate::settings::read_settings_value(app, "accel_keep_window_open")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    if keep_open {
+        return;
+    }
+    // 还有任务没到终态就不关（终态只有「完成」与「错误」）
+    let still_running = tasks()
+        .lock()
+        .unwrap()
+        .values()
+        .any(|t| {
+            let s = t.status.load(Ordering::Relaxed);
+            s != STATUS_COMPLETED && s != STATUS_ERROR
+        });
+    if still_running {
+        return;
+    }
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.close();
+    }
+}
+
 /// 全局限速（字节/秒，0 = 不限速）。Token bucket 对所有并发任务生效。
 #[tauri::command]
 pub async fn accel_set_speed_limit(limit_bps: u64) -> Result<(), String> {
     LIMITER.set_limit(limit_bps);
     Ok(())
+}
+
+/// 读取当前全局限速（bytes/sec；0 = 不限速）。前端设置页用它回显当前值。
+#[tauri::command]
+pub async fn accel_get_speed_limit() -> u64 {
+    LIMITER.limit()
 }
 
 /// 重启后扫描可续传任务：DB 有分段行、未完成、临时文件仍在。
@@ -923,6 +959,7 @@ async fn run_task(
             record_history(&entry, HISTORY_STATUS_COMPLETED, entry.downloaded_bytes.load(Ordering::Relaxed));
             emit_snapshot(&app, &entry, 0, full_segments(done));
             prune_finished_tasks();
+            maybe_close_main_window_after_download(&app);
         }
         Err(err) => {
             if err_is_cancel(&err)
@@ -978,6 +1015,7 @@ async fn run_task(
                         record_history(&entry, HISTORY_STATUS_COMPLETED, bytes as i64);
                         emit_snapshot(&app, &entry, 0, Vec::new());
                         prune_finished_tasks();
+                        maybe_close_main_window_after_download(&app);
                         return;
                     }
                     Err(e2) => {

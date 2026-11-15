@@ -1,6 +1,5 @@
 import i18n from "i18next";
 import { initReactI18next } from "react-i18next";
-import { invoke } from "@tauri-apps/api/core";
 
 const STORAGE_KEY = "i18nextLng";
 
@@ -31,22 +30,6 @@ function writeStoredLang(lang: string): void {
   } catch {}
 }
 
-async function getSystemLocale(): Promise<string> {
-  try {
-    const locale = await invoke<string>("get_system_locale");
-    const localeMap: Record<string, string> = {
-      "zh-Hans": "zh",
-      "zh-Hant": "zh-TW",
-      fr: "fr",
-      ja: "ja",
-      de: "de",
-    };
-    return localeMap[locale] || "zh";
-  } catch {
-    return "zh";
-  }
-}
-
 async function loadLocale(lang: string): Promise<TranslationBundle> {
   const normalized = localeLoaders[lang] ? lang : "zh";
   const cached = loadedLocales.get(normalized);
@@ -68,15 +51,14 @@ async function initI18n() {
     if (saved === "zh" || saved === "en") {
       initialLang = saved;
       writeStoredLang(saved);
-    } else if (saved === "auto" && !initialLang) {
-      initialLang = await getSystemLocale();
-      writeStoredLang(initialLang);
     }
   } catch {
     // store 不可用时退回浏览器偏好
   }
+  // 没有显式选择时默认简体中文（用户要求：默认中文，支持英文；
+  // 不提供"跟随系统"这一档，Windows 系统语言不等于界面语言）
   if (!initialLang) {
-    initialLang = await getSystemLocale();
+    initialLang = "zh";
     writeStoredLang(initialLang);
   }
   if (!localeLoaders[initialLang]) initialLang = "zh";

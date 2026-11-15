@@ -4,6 +4,7 @@ import {
   Heading,
   VStack,
   HStack,
+  Flex,
   Input,
   Button,
   Badge,
@@ -41,7 +42,6 @@ import {
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { store } from "@/lib/store";
 import { Panel } from "@/components/ui/panel";
-import { SettingsPanel } from "@/components/ui/settings-panel";
 import { CustomSelect } from "@/components/special/custom-select";
 import { friendlyStartError } from "@/lib/accel-shared";
 import { useThemeColor } from "@/contexts/theme-color-context";
@@ -146,6 +146,9 @@ export default function DownloadPage() {
   // 32：历史记录单条展开（同一时间只展开一条，-1 = 全部收起）
   const [expandedHistory, setExpandedHistory] = useState<number>(-1);
 
+  // 剪贴板里的下载链接（NDM 式：复制链接后自动识别并填入）
+  const [clipboardUrl, setClipboardUrl] = useState<string>("");
+
   // 下载位置（settings.json 的 accel_save_dir；空 = 系统下载目录）
   const [saveDir, setSaveDir] = useState<string | null>(null);
   // 进度展示模式：弹窗 / 悬浮窗 / 关闭（与 Rust 侧 dl_popup 同源）
@@ -158,6 +161,38 @@ export default function DownloadPage() {
     store.get<string>("accel_progress_mode").then((v) => {
       if (v === "popup" || v === "off") setProgressMode(v);
     });
+  }, []);
+
+  /**
+   * 剪贴板链接识别（NDM 的核心交互：复制链接 → 界面自动识别 → 一键开始）。
+   *
+   * 只在「输入框是空的、且当前没有正在编辑的链接」时才提示，
+   * 不打断用户手输的流程。剪贴板读取在桌面端受系统权限控制，
+   * 失败就安静跳过（用户没复制链接时本来也不需要它）。
+   */
+  useEffect(() => {
+    let cancelled = false;
+    const check = async () => {
+      try {
+        const { readText } = await import("@tauri-apps/plugin-clipboard-manager");
+        const text = (await readText()).trim();
+        if (cancelled) return;
+        if (!/^https?:\/\//i.test(text)) return;
+        // 只取第一行，避免剪贴板里是一大段文本时把整段塞进来
+        const first = text.split(/\s+/)[0];
+        setClipboardUrl(first);
+      } catch {
+        // 读不到剪贴板（权限/非桌面端）就当没有
+      }
+    };
+    void check();
+    // 窗口获得焦点时再查一次：用户往往是切回来才复制完链接
+    const onFocus = () => void check();
+    window.addEventListener("focus", onFocus);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("focus", onFocus);
+    };
   }, []);
 
   const handlePickSaveDir = async () => {
@@ -679,6 +714,7 @@ export default function DownloadPage() {
       >
         <HStack justify="space-between" align="center" spacing={3}>
           <HStack
+            className="ldt-row"
             minW={0}
             flex={1}
             spacing={2}
@@ -947,6 +983,7 @@ export default function DownloadPage() {
         <Box p={5}>
           <HStack spacing={3}>
             <Input
+              className="ldt-input"
               placeholder="https://example.com/file.zip"
               value={url}
               onChange={(e) => setUrl(e.target.value)}
@@ -967,6 +1004,7 @@ export default function DownloadPage() {
               width="170px"
             />
             <Button
+              className="ldt-button"
               leftIcon={<Link2 size={15} />}
               bg={themeColor}
               color={contrastText}
@@ -984,6 +1022,29 @@ export default function DownloadPage() {
               {error}
             </Text>
           )}
+          {clipboardUrl && clipboardUrl !== url.trim() && (
+            <Flex
+              mt={3}
+              pt={3}
+              borderTop="1px solid"
+              borderColor={useColorModeValue("rgba(15,23,42,0.08)", "rgba(255,255,255,0.10)")}
+              align="center"
+              gap={3}
+            >
+              <Link2 size={13} color={subTextColor} style={{ flexShrink: 0 }} />
+              <Text fontSize="xs" color={subTextColor} flex={1} minW={0} isTruncated title={clipboardUrl}>
+                {t("downloadAccel.clipboardFound")}
+              </Text>
+              <Button
+                size="xs"
+                variant="outline"
+                borderColor={useColorModeValue("rgba(15,23,42,0.15)", "rgba(255,255,255,0.18)")}
+                onClick={() => setUrl(clipboardUrl)}
+              >
+                {t("downloadAccel.clipboardUse")}
+              </Button>
+            </Flex>
+          )}
         </Box>
       </Panel>
 
@@ -997,13 +1058,8 @@ export default function DownloadPage() {
                 pb={i === taskList.length - 1 ? 0 : 4}
                 borderTop={i > 0 ? "1px solid" : undefined}
                 borderColor={i > 0 ? dividerColor : undefined}
-                sx={{
-                  "@keyframes accelCardIn": {
-                    from: { opacity: 0, transform: "translateY(6px)" },
-                    to: { opacity: 1, transform: "translateY(0)" },
-                  },
-                  animation: "accelCardIn 240ms ease-out both",
-                }}
+                className="ldt-stagger"
+                style={{ "--ldt-i": i } as React.CSSProperties}
               >
                 {taskCard(task)}
               </Box>

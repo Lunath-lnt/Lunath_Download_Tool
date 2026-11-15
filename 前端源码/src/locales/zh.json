@@ -92,7 +92,9 @@
       "saveDir": "保存目录",
       "copied": "已复制",
       "copyFailed": "复制失败"
-    }
+    },
+    "clipboardFound": "检测到剪贴板里的下载链接",
+    "clipboardUse": "使用此链接"
   },
   "sidebar": {
     "downloadAccelerator": "下载器"
@@ -111,9 +113,22 @@
     "keepWindowOpen": "下载后不关闭窗口",
     "keepWindowOpenDesc": "下载完成后保留主窗口，便于继续添加新任务",
     "language": "界面语言",
-    "languageDesc": "选择界面显示语言，或跟随系统",
+    "languageDesc": "选择界面显示语言（默认简体中文）",
     "langAuto": "跟随系统",
     "themeMode": "深色模式",
-    "themeModeDesc": "切换浅色 / 深色配色"
+    "themeModeDesc": "切换浅色 / 深色配色",
+    "speedLimitTitle": "全局限速",
+    "speedLimitDesc": "对所有下载任务生效，随时可调"
+  },
+  "speedLimit": {
+    "unlimited": "不限速",
+    "k64": "64 KB/s",
+    "k128": "128 KB/s",
+    "k256": "256 KB/s",
+    "k512": "512 KB/s",
+    "m1": "1 MB/s",
+    "m2": "2 MB/s",
+    "m5": "5 MB/s",
+    "m10": "10 MB/s"
   }
 }

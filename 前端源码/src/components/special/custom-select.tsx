@@ -169,7 +169,7 @@ export function CustomSelect({
             // 全站浮层统一进入动效（index.css 的 lunathbox-pop-in，0.16s）。
             // 这个下拉是自己 createPortal 出来的，不是 Chakra Menu/Popover，
             // 所以以前它是"啪"地整块出现 —— 需求「所有切换都要有过渡」在这里是缺的。
-            className="lunathbox-pop"
+            className="ldt-pop"
             position="fixed"
             top={dropdownPos.top}
             bottom={dropdownPos.bottom}

@@ -92,7 +92,9 @@
       "saveDir": "Speicherort",
       "copied": "Kopiert",
       "copyFailed": "Kopieren fehlgeschlagen"
-    }
+    },
+    "clipboardFound": "Download-Link in der Zwischenablage gefunden",
+    "clipboardUse": "Diesen Link verwenden"
   },
   "sidebar": {
     "downloadAccelerator": "Downloader"
@@ -111,9 +113,22 @@
     "keepWindowOpen": "Fenster nach Download offen lassen",
     "keepWindowOpenDesc": "Hauptfenster nach Abschluss offen lassen, um weitere Aufgaben hinzuzufügen",
     "language": "Oberflächensprache",
-    "languageDesc": "Sprache wählen oder dem System folgen",
+    "languageDesc": "Oberflächensprache wählen (Standard: Chinesisch)",
     "langAuto": "System folgen",
     "themeMode": "Dunkler Modus",
-    "themeModeDesc": "Zwischen hellem und dunklem Design wechseln"
+    "themeModeDesc": "Zwischen hellem und dunklem Design wechseln",
+    "speedLimitTitle": "Geschwindigkeitslimit",
+    "speedLimitDesc": "Gilt für alle Downloads und ist jederzeit änderbar"
+  },
+  "speedLimit": {
+    "unlimited": "Unbegrenzt",
+    "k64": "64 KB/s",
+    "k128": "128 KB/s",
+    "k256": "256 KB/s",
+    "k512": "512 KB/s",
+    "m1": "1 MB/s",
+    "m2": "2 MB/s",
+    "m5": "5 MB/s",
+    "m10": "10 MB/s"
   }
 }

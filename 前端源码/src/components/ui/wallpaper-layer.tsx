@@ -88,9 +88,14 @@ export function WallpaperLayer({ blur: blurProp, dim = 1 }: WallpaperLayerProps)
   const dark = colorMode === "dark";
   // 遮罩压得比壁纸本身重一些：卡片是半透明的，底下太亮会透得读不清字。
   // 浅色主题额外加一层去饱和，避免壁纸的彩色内容抢走文字注意力。
+  // 遮罩压得比壁纸本身重一些：卡片是半透明的，底下太亮会透得读不清字。
+  // 浅色主题额外加一层去饱和，避免壁纸的彩色内容抢走文字注意力。
+  //
+  // 2026-11-15 实测后加深：原来的 0.62/0.78 压不住浅色壁纸，
+  // 截图里人物图直接透到正文后面，文字对比度不够（用户说的"周围模糊不清"）。
   const scrim = dark
-    ? `linear-gradient(180deg, rgba(8,10,16,${0.52 * dim}) 0%, rgba(8,10,16,${0.68 * dim}) 100%)`
-    : `linear-gradient(180deg, rgba(243,245,249,${0.62 * dim}) 0%, rgba(238,241,246,${0.78 * dim}) 100%)`;
+    ? `linear-gradient(180deg, rgba(8,10,16,${0.62 * dim}) 0%, rgba(8,10,16,${0.76 * dim}) 100%)`
+    : `linear-gradient(180deg, rgba(243,245,249,${0.86 * dim}) 0%, rgba(238,241,246,${0.93 * dim}) 100%)`;
 
   return (
     <Box

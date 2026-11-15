@@ -186,4 +186,60 @@ pub fn wire_main_window<R: Runtime>(app: &AppHandle<R>) {
     });
     enforce_min_size(app);
     restore_size(app);
+    // 位置恢复必须在尺寸之后：窗口尺寸还是 0 时 set_position 会被 Windows 忽略
+    restore_position(app);
+}
+
+/// 启动时把窗口放到一个**确定可见**的位置与尺寸。
+///
+/// 实测坑（2026-11-16）：tauri.conf 里 visible:false + decorations:false 的窗口，
+/// 在 Windows 上首次创建时可能拿到 0×0 的客户区，UIA 读到的位置是 Infinity、
+/// rect 是 18×18 —— 表现为"程序启动了但窗口看不见/点不到"。
+/// 根因是 Tauri 的 minWidth/minHeight 只约束用户拖动时的下限，
+/// 不保证初始尺寸；visible:false 时窗口还没被 show 过。
+///
+/// 这里显式 set_size + 居中，把窗口拉到确定可见的位置。
+pub fn ensure_visible_geometry<R: Runtime>(app: &AppHandle<R>) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    // 尺寸异常（0 或远小于下限）才纠正，正常尺寸不动，避免每次启动都跳位置
+    let need_fix = match window.outer_size() {
+        Ok(size) => {
+            let scale = window.scale_factor().unwrap_or(1.0);
+            let min_w = (MIN_WINDOW_W * scale).round() as u32;
+            let min_h = (MIN_WINDOW_H * scale).round() as u32;
+            size.width < min_w || size.height < min_h
+        }
+        Err(_) => true,
+    };
+    if need_fix {
+        let scale = window.scale_factor().unwrap_or(1.0);
+        let w = (FIX_WINDOW_W.round() as f64 * scale) as u32;
+        let h = (FIX_WINDOW_H.round() as f64 * scale) as u32;
+        let _ = window.set_size(tauri::PhysicalSize::new(w, h));
+        log::info!("[main-window] 初始几何异常，已纠正为 {w}x{h} physical");
+    }
+    // 位置无效（Windows 给出 Infinity/Infinity）时强制居中
+    let pos_invalid = match window.outer_position() {
+        Ok(p) => p.x == i32::MIN || p.y == i32::MIN || p.x.abs() > 100_000 || p.y.abs() > 100_000,
+        Err(_) => true,
+    };
+    if pos_invalid {
+        if let Ok(monitor) = window.primary_monitor() {
+            if let Some(monitor) = monitor {
+                let mp = monitor.position();
+                let ms = monitor.size();
+                if let Ok(ws) = window.outer_size() {
+                    let x = mp.x + (ms.width as i32 - ws.width as i32) / 2;
+                    let y = mp.y + (ms.height as i32 - ws.height as i32) / 2;
+                    let _ = window.set_position(tauri::Position::Physical(tauri::PhysicalPosition {
+                        x,
+                        y,
+                    }));
+                    log::info!("[main-window] 初始位置无效，已居中到 {x},{y}");
+                }
+            }
+        }
+    }
 }

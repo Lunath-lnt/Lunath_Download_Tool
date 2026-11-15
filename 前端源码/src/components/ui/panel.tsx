@@ -37,7 +37,8 @@ export function Panel({ children, className, ...props }: PanelProps) {
   );
 
   return (
-    <Box className={className} {...styles} {...props}>
+    // ldt-card：悬停提亮 + 上抬；ldt-enter：入场淡入上浮（只播一次）
+    <Box className={className ? `ldt-card ldt-enter ${className}` : "ldt-card ldt-enter"} {...styles} {...props}>
       {children}
     </Box>
   );

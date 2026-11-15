@@ -16,6 +16,18 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 
+// npm 在部分机器上是坏的（Cannot find module './cache/policy.js'），
+// 一律用 bun 跑前端构建。bun 不在 PATH 时回落到 npm。
+const PKG_RUNNER = (() => {
+  try {
+    execFileSync("bun", ["--version"], { stdio: "ignore", shell: true });
+    return "bun";
+  } catch {
+    return "npm";
+  }
+})();
+console.log("前端构建工具:", PKG_RUNNER);
+
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "..");
 const OUT = path.resolve(ROOT, "..", "发布版");
@@ -41,10 +53,16 @@ fs.mkdirSync(OUT, { recursive: true });
 const dist = path.join(ROOT, "dist");
 if (!exists(dist)) {
   console.log("前端 dist 不存在，先构建前端…");
-  sh("npm", ["run", "build"], ROOT);
+  sh(PKG_RUNNER, ["run", "build"], ROOT);
 }
 
 // ── 2. 主程序（release，带 custom-protocol 才能内嵌前端资源）──
+// 图标变更后必须让 build.rs 重跑，否则 exe 里的资源图标仍是旧的。
+const mainBuildRs = path.join(TAURI_DIR, "build.rs");
+if (exists(mainBuildRs)) {
+  const now = new Date();
+  fs.utimesSync(mainBuildRs, now, now);
+}
 console.log("构建主程序…");
 sh("cargo", ["build", "--release", "--features", "custom-protocol"], TAURI_DIR);
 
@@ -56,7 +74,15 @@ if (!exists(payloadSrc)) {
 
 // ── 3. 安装器前端 ──
 console.log("构建安装器前端…");
-sh("npm", ["run", "build"], INSTALLER_DIR);
+sh(PKG_RUNNER, ["run", "build"], INSTALLER_DIR);
+
+// 图标变更后必须让 build.rs 重跑，否则 exe 里的资源图标仍是旧的
+// （tauri-build 只在 build.rs 自身变化时重新注入图标资源）。
+const installerBuildRs = path.join(INSTALLER_TAURI, "build.rs");
+if (exists(installerBuildRs)) {
+  const now = new Date();
+  fs.utimesSync(installerBuildRs, now, now);
+}
 
 console.log("构建安装器…");
 sh("cargo", ["build", "--release", "--features", "custom-protocol"], INSTALLER_TAURI);

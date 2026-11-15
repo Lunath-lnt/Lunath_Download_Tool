@@ -1,7 +1,10 @@
 import { Box, Flex, Text, useColorMode } from "@chakra-ui/react";
 import type { ReactNode } from "react";
-import { Link, useLocation } from "react-router-dom";
+import { useEffect, useState } from "react";
+import { Link, useLocation, useNavigate } from "react-router-dom";
 import { useThemeColor } from "@/contexts/theme-color-context";
+import { TitleBar } from "@/components/ui/title-bar";
+import { WallpaperLayer, BG_BLUR_KEY } from "@/components/ui/wallpaper-layer";
 
 /**
  * 板块外壳：左侧分组导航 + 右侧内容区。
@@ -63,6 +66,7 @@ export function ContentFrame({
   return (
     <Box
       id="app-main-scroll"
+      className="lunathbox-page"
       tabIndex={-1}
       outline="none"
       position="relative"
@@ -108,10 +112,35 @@ function darken(hex: string): string {
  */
 export function AppShell({ children }: { children: ReactNode }) {
   const location = useLocation();
+  const navigate = useNavigate();
   const s = useSurface();
+
+  // 壁纸模糊值：从 settings.json 读（键 accel_bg_blur），设置页改动通过事件同步
+  const [wallpaperBlur, setWallpaperBlur] = useState(0);
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const { store } = await import("@/lib/store");
+        const v = await store.get<number>(BG_BLUR_KEY);
+        if (!cancelled && typeof v === "number" && v >= 0) setWallpaperBlur(v);
+      } catch {
+        // store 不可用时用默认值 0（不模糊）
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   return (
     <>
+      {/* 壁纸层：zIndex 0，内容区在其上 */}
+      <WallpaperLayer blur={wallpaperBlur} />
+
+      {/* 自绘标题栏：拖动区 + 最小化 / 最大化 / 关闭（fixed zIndex 1000，必须在内容之后）*/}
+      <TitleBar onOpenSettings={() => navigate("/settings")} />
+
       {/* 左侧导航：实心面板 + 硬边框 */}
       <Flex
         position="fixed"
@@ -153,7 +182,7 @@ export function AppShell({ children }: { children: ReactNode }) {
                 borderColor={isActive ? s.accent : "transparent"}
                 bg={isActive ? "rgba(59,111,245,0.10)" : "transparent"}
                 color={isActive ? s.accent : s.text}
-                transition="background-color .15s ease-out, border-color .15s ease-out, color .15s ease-out"
+                className="ldt-nav-item"
                 _hover={{ bg: isActive ? "rgba(59,111,245,0.14)" : s.dark ? "rgba(255,255,255,0.05)" : "rgba(15,23,42,0.045)" }}
               >
                 <Icon size={17} strokeWidth={1.8} />

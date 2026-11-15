@@ -16,9 +16,10 @@ export default function AboutPage() {
     ["单流回退", "服务器不支持 Range 时自动降级为单连接下载，不报错"],
     ["代理支持", "自动探测系统代理，含 WPAD 探测与失败重试"],
     ["任务弹窗", "每个下载任务一个独立窗口，主窗口不受打扰"],
+    ["全局限速", "Token bucket 对所有并发任务统一限速，随时可调"],
+    ["剪贴板识别", "复制下载链接后自动识别并一键填入"],
     ["浏览器接管", "扩展拦截下载交给桌面端引擎处理，桌面端不在时回退原生下载"],
     ["下载历史", "记录完成 / 取消 / 失败的任务，含大小、耗时与保存目录"],
-    ["限速", "全局限速器，作用于所有下载任务"],
   ];
 
   return (
@@ -28,7 +29,6 @@ export default function AboutPage() {
           w="52px"
           h="52px"
           borderRadius="12px"
-          bg="linear-gradient(135deg, #2b5cff, #7b3ff2)"
           display="flex"
           alignItems="center"
           justifyContent="center"
@@ -77,8 +77,13 @@ export default function AboutPage() {
           LICENSE
         </Text>
         <Text fontSize="12px" color={subTextColor} lineHeight="1.7">
-          GPL-3.0。分发本项目或其修改版本时，请保留 LICENSE 文件与第三方许可证声明。
-          下载引擎中含来自 FluxDown（AGPL-3.0）的代码，相关文件头保留原声明。
+          本项目由 Lunath 个人开发与维护，以 GNU General Public License v3.0 (GPL-3.0) 发布。
+          分发本项目或其修改版本时，请保留 LICENSE 文件与本说明。
+        </Text>
+        <Text fontSize="12px" color={subTextColor} lineHeight="1.7" mt={2}>
+          下载引擎中的部分文件源自第三方开源项目 FluxDown（AGPL-3.0），
+          这些文件在源码头部保留原始许可声明，并按其许可条款继续授权。
+          完整清单见仓库根目录的《版权与开源许可说明.md》。
         </Text>
       </Panel>
     </VStack>

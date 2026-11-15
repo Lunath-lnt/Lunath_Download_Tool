@@ -160,19 +160,23 @@ pub fn is_silent_mode() -> bool {
     std::env::args().any(|a| a == "--silent")
 }
 
-/// 界面语言：auto | zh | en。
+/// 界面语言：zh（简体中文）| en（English）。
+///
+/// 只有这两档：用户明确要求「默认中文，支持英文」，不提供"跟随系统"。
+/// 默认值是 zh（简体中文）。
 #[tauri::command]
 pub fn get_ui_language(app: tauri::AppHandle) -> String {
-    read_settings_value(&app, "ui_language")
-        .and_then(|v| v.as_str().map(|s| s.to_string()))
-        .unwrap_or_else(|| "auto".to_string())
+    match read_settings_value(&app, "ui_language").and_then(|v| v.as_str().map(|s| s.to_string())) {
+        Some(v) if v == "en" || v == "zh" => v,
+        _ => "zh".to_string(),
+    }
 }
 
 /// 设置界面语言。
 #[tauri::command]
 pub fn set_ui_language(app: tauri::AppHandle, lang: String) -> Result<(), String> {
     let v = match lang.as_str() {
-        "zh" | "en" | "auto" => lang,
+        "zh" | "en" => lang,
         _ => return Err(format!("未知语言: {lang}")),
     };
     save_settings_value(&app, "ui_language", Value::String(v));

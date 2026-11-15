@@ -15,7 +15,14 @@ import { invoke } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Panel } from "@/components/ui/panel";
+import { CustomSelect } from "@/components/special/custom-select";
 import { useThemeMode } from "@/contexts/theme-mode-context";
+import {
+  SPEED_LIMIT_OPTIONS,
+  applySpeedLimitOnStartup,
+  loadSpeedLimit,
+  saveSpeedLimit,
+} from "@/lib/speed-limit";
 
 /**
  * 设置页。
@@ -33,8 +40,10 @@ export default function SettingsPage() {
   const [autostart, setAutostart] = useState(false);
   const [silent, setSilent] = useState(false);
   const [keepOpen, setKeepOpen] = useState(true);
-  const [lang, setLang] = useState<"auto" | "zh" | "en">("auto");
+  const [lang, setLang] = useState<"zh" | "en">("zh");
   const [busy, setBusy] = useState(false);
+  // 全局限速（NDM 式）：对所有并发任务生效
+  const [speedLimit, setSpeedLimit] = useState(0);
 
   const textColor = useColorModeValue("gray.800", "#f2f4f8");
   const subTextColor = useColorModeValue("gray.500", "gray.400");
@@ -52,7 +61,10 @@ export default function SettingsPage() {
         setAutostart(a);
         setSilent(s);
         setKeepOpen(k);
-        if (l === "zh" || l === "en") setLang(l);
+        setLang(l === "en" ? "en" : "zh");
+        setSpeedLimit(await loadSpeedLimit());
+        // 引擎侧的限速器默认不限速，重启后必须把设置推回去
+        void applySpeedLimitOnStartup();
       } catch (e) {
         console.error("读取设置失败:", e);
       }
@@ -94,26 +106,28 @@ export default function SettingsPage() {
     [toast]
   );
 
+  /** 全局限速：写盘 + 立刻推给引擎 */
+  const applySpeedLimit = useCallback(
+    async (bps: number) => {
+      setSpeedLimit(bps);
+      await saveSpeedLimit(bps);
+    },
+    []
+  );
+
   const applyLanguage = useCallback(
-    async (next: "auto" | "zh" | "en") => {
+    async (next: "zh" | "en") => {
       try {
         await invoke("set_ui_language", { lang: next });
         setLang(next);
         // 主题模式与界面语言是两件事：语言只改文案，不动配色。
         const { default: i18n } = await import("@/lib/i18n");
-        if (next === "en") {
-          await i18n.changeLanguage("en");
-        } else if (next === "zh") {
-          await i18n.changeLanguage("zh");
-        } else {
-          // 跟随系统：Windows 上取用户首选语言
-          await i18n.changeLanguage(navigator.language.toLowerCase().startsWith("zh") ? "zh" : "en");
-        }
+        await i18n.changeLanguage(next);
       } catch (e) {
         toast({ title: String(e), status: "error", duration: 3000, isClosable: true });
       }
     },
-    [toast, setThemeMode]
+    [toast]
   );
 
   const Row = ({
@@ -129,7 +143,7 @@ export default function SettingsPage() {
     onChange: (v: boolean) => void;
     disabled?: boolean;
   }) => (
-    <Flex align="center" justify="space-between" gap={6} py={4}>
+    <Flex className="ldt-row" align="center" justify="space-between" gap={6} py={4}>
       <Box minW={0}>
         <Text fontSize="13.5px" fontWeight="500" color={textColor} mb={1}>
           {title}
@@ -149,8 +163,9 @@ export default function SettingsPage() {
     </Flex>
   );
 
-  const langOptions: { id: "auto" | "zh" | "en"; label: string }[] = [
-    { id: "auto", label: t("settings.langAuto") },
+  // 只有两档：默认中文 + 可切英文。不提供"跟随系统"——
+  // Windows 系统语言与界面语言是两件事，多一档只会让人拿不准当前是哪档。
+  const langOptions: { id: "zh" | "en"; label: string }[] = [
     { id: "zh", label: "简体中文" },
     { id: "en", label: "English" },
   ];
@@ -208,6 +223,27 @@ export default function SettingsPage() {
             onChange={(v) => void applyKeepOpen(v)}
           />
         </Box>
+        <Box borderTop="1px solid" borderColor={divider} py={4}>
+          <Flex align="center" justify="space-between" gap={6}>
+            <Box minW={0}>
+              <Text fontSize="13.5px" fontWeight="500" color={textColor} mb={1}>
+                {t("settings.speedLimitTitle")}
+              </Text>
+              <Text fontSize="12px" color={subTextColor} lineHeight="1.55">
+                {t("settings.speedLimitDesc")}
+              </Text>
+            </Box>
+            <CustomSelect
+              value={String(speedLimit)}
+              onChange={(v) => void applySpeedLimit(Number(v))}
+              options={SPEED_LIMIT_OPTIONS.map((o) => ({
+                value: String(o.bps),
+                label: t(o.labelKey),
+              }))}
+              width="160px"
+            />
+          </Flex>
+        </Box>
       </Panel>
 
       {/* 语言与外观 */}
@@ -230,6 +266,7 @@ export default function SettingsPage() {
               return (
                 <Button
                   key={opt.id}
+                  className="ldt-button"
                   size="sm"
                   variant={selected ? "solid" : "outline"}
                   borderColor={divider}

@@ -90,10 +90,14 @@ pub fn run() {
 
             // 主窗口：tauri.conf 里 visible=false（避免白屏闪烁），这里显式显示。
             // 顺序有讲究：先 unminimize（Windows 最小化窗口的 rect 是 -32000,-32000
-            // 且尺寸缩成 197x33，直接 show 不会把它拉回来），再 set_size 纠正尺寸，
-            // 最后 center + show + focus。
+            // 且尺寸缩成 197x33，直接 show 不会把它拉回来），
+            // 再纠正初始几何（visible:false 时窗口可能还是 0×0，位置是 Infinity），
+            // 最后 show + focus。
             if let Some(win) = app.get_webview_window(APP_LABEL) {
                 let _ = win.unminimize();
+            }
+            main_window::ensure_visible_geometry(app.handle());
+            if let Some(win) = app.get_webview_window(APP_LABEL) {
                 let _ = win.show();
                 let _ = win.set_focus();
             }
@@ -114,6 +118,7 @@ pub fn run() {
             download_accelerator::accel_scan_unfinished,
             download_accelerator::accel_clear_learned,
             download_accelerator::accel_set_speed_limit,
+            download_accelerator::accel_get_speed_limit,
             download_accelerator::accel_open_file,
             download_accelerator::accel_reveal_file,
             download_accelerator::accel_history,

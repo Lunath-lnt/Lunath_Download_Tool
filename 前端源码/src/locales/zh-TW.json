@@ -92,7 +92,9 @@
       "saveDir": "儲存目錄",
       "copied": "已複製",
       "copyFailed": "複製失敗"
-    }
+    },
+    "clipboardFound": "偵測到剪貼簿裡的下載連結",
+    "clipboardUse": "使用此連結"
   },
   "sidebar": {
     "downloadAccelerator": "下載器"
@@ -111,9 +113,22 @@
     "keepWindowOpen": "下載後不關閉視窗",
     "keepWindowOpenDesc": "下載完成後保留主視窗，方便繼續新增任務",
     "language": "介面語言",
-    "languageDesc": "選擇介面顯示語言，或跟隨系統",
+    "languageDesc": "選擇介面顯示語言（預設繁體中文）",
     "langAuto": "跟隨系統",
     "themeMode": "深色模式",
-    "themeModeDesc": "切換淺色 / 深色配色"
+    "themeModeDesc": "切換淺色 / 深色配色",
+    "speedLimitTitle": "全域限速",
+    "speedLimitDesc": "對所有下載工作生效，隨時可調"
+  },
+  "speedLimit": {
+    "unlimited": "不限速",
+    "k64": "64 KB/s",
+    "k128": "128 KB/s",
+    "k256": "256 KB/s",
+    "k512": "512 KB/s",
+    "m1": "1 MB/s",
+    "m2": "2 MB/s",
+    "m5": "5 MB/s",
+    "m10": "10 MB/s"
   }
 }

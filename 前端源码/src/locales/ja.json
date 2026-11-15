@@ -92,7 +92,9 @@
       "saveDir": "保存先",
       "copied": "コピーしました",
       "copyFailed": "コピーに失敗しました"
-    }
+    },
+    "clipboardFound": "クリップボードにダウンロードリンクがあります",
+    "clipboardUse": "このリンクを使う"
   },
   "sidebar": {
     "downloadAccelerator": "ダウンロード"
@@ -111,9 +113,22 @@
     "keepWindowOpen": "完了後もウィンドウを残す",
     "keepWindowOpenDesc": "完了後もメインウィンドウを残すので、次のタスクを追加できます",
     "language": "表示言語",
-    "languageDesc": "表示言語を選択するかシステムに従います",
+    "languageDesc": "表示言語を選択（デフォルトは中国語）",
     "langAuto": "システムに従う",
     "themeMode": "ダークモード",
-    "themeModeDesc": "ライト / ダークの配色を切り替えます"
+    "themeModeDesc": "ライト / ダークの配色を切り替えます",
+    "speedLimitTitle": "全体の速度制限",
+    "speedLimitDesc": "すべてのダウンロードタスクに適用、いつでも変更可能"
+  },
+  "speedLimit": {
+    "unlimited": "無制限",
+    "k64": "64 KB/s",
+    "k128": "128 KB/s",
+    "k256": "256 KB/s",
+    "k512": "512 KB/s",
+    "m1": "1 MB/s",
+    "m2": "2 MB/s",
+    "m5": "5 MB/s",
+    "m10": "10 MB/s"
   }
 }
