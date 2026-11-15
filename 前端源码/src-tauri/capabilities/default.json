@@ -4,8 +4,7 @@
   "description": "本程序需要的前端权限",
   "windows": [
     "main",
-    "dlpop-*",
-    "accel-float"
+    "dlpop-*"
   ],
   "permissions": [
     "core:default",

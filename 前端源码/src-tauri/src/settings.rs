@@ -1,33 +1,29 @@
-//! settings.json 读写工具。
+//! 设置项的持久化与系统集成。
 //!
-//! 前端用 @tauri-apps/plugin-store 的 LazyStore 写 settings.json，
-//! 后端要与前端共用同一份文件，因此这里直接按 JSON 读写，
-//! 并且**保留文件里的其它 key**（前端可能同时在写别的设置项）。
+//! 设置统一落在 settings.json（前端 LazyStore 与后端共用同一份文件）。
 
 use serde_json::Value;
 use std::sync::Mutex;
 use tauri::Manager;
 
-/// 写锁：前端与后端都可能并发改同一份文件，串行化避免互相覆盖。
+/// 写锁：前端与后端都可能并发改同一份文件。
 static SETTINGS_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
-/// settings.json 的绝对路径（放在应用数据目录）。
 fn settings_path(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
     let dir = app.path().app_data_dir().ok()?;
     Some(dir.join("settings.json"))
 }
 
-/// 解析 settings.json 内容。
+/// 解析 settings.json：容忍 UTF-8 BOM。
 ///
-/// 容忍 UTF-8 BOM：Windows 上用 PowerShell `Set-Content -Encoding UTF8` 或
-/// 部分编辑器写出的文件会带 BOM，serde_json 直接解析会失败，
-/// 于是设置项全部静默失效（表现为主题不生效、配置读不到）。
+/// Windows 上用 PowerShell `Set-Content -Encoding UTF8` 或部分编辑器写出的文件
+/// 会带 BOM，serde_json 直接解析会失败，于是设置项全部静默失效。
 fn parse_settings(content: &str) -> Option<Value> {
     let trimmed = content.strip_prefix('\u{feff}').unwrap_or(content);
     serde_json::from_str(trimmed).ok()
 }
 
-/// 读取指定 key 的值；键不存在或文件损坏时返回 None。
+/// 读取指定 key 的值。
 pub fn read_settings_value(app: &tauri::AppHandle, key: &str) -> Option<Value> {
     let path = settings_path(app)?;
     let content = std::fs::read_to_string(path).ok()?;
@@ -58,4 +54,127 @@ pub fn save_settings_value(app: &tauri::AppHandle, key: &str, value: Value) {
     {
         let _ = (app, key, value);
     }
+}
+
+// ---------------------------------------------------------------------------
+// 开机自启动
+// ---------------------------------------------------------------------------
+
+/// 开机自启的注册表键（当前用户，不需要管理员权限）。
+#[cfg(target_os = "windows")]
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
+/// 开机自启条目名。
+#[cfg(target_os = "windows")]
+const RUN_ENTRY: &str = "LunathDownloadTool";
+
+/// 当前是否已设置开机自启。
+#[tauri::command]
+pub fn get_autostart() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use winreg::enums::HKEY_CURRENT_USER;
+        use winreg::RegKey;
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        match hkcu.open_subkey(RUN_KEY) {
+            Ok(run) => run.get_value::<String, _>(RUN_ENTRY).is_ok(),
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+/// 设置开机自启。
+///
+/// 静默自启动：注册时带 `--silent` 参数，启动后不弹主窗口，
+/// 只在后台跑桥接服务与下载任务。
+#[tauri::command]
+pub fn set_autostart(app: tauri::AppHandle, enable: bool, silent: bool) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use winreg::enums::HKEY_CURRENT_USER;
+        use winreg::RegKey;
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let (run, _) = hkcu
+            .create_subkey(RUN_KEY)
+            .map_err(|e| format!("写入注册表失败：{e}"))?;
+        if enable {
+            let exe = std::env::current_exe().map_err(|e| format!("找不到程序路径：{e}"))?;
+            let mut cmd = format!("\"{}\"", exe.to_string_lossy());
+            if silent {
+                cmd.push_str(" --silent");
+            }
+            run.set_value(RUN_ENTRY, &cmd)
+                .map_err(|e| format!("设置开机自启失败：{e}"))?;
+        } else {
+            let _ = run.delete_value(RUN_ENTRY);
+        }
+        // 把静默选项同步写进 settings，前端启动时据此判断要不要弹窗
+        save_settings_value(&app, "autostart_silent", Value::Bool(silent));
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, enable, silent);
+        Err("仅支持 Windows".into())
+    }
+}
+
+/// 静默自启动开关的当前值。
+#[tauri::command]
+pub fn get_autostart_silent(app: tauri::AppHandle) -> bool {
+    read_settings_value(&app, "autostart_silent")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+// ---------------------------------------------------------------------------
+// 下载行为
+// ---------------------------------------------------------------------------
+
+/// 读取「下载后不关闭窗口」开关。
+#[tauri::command]
+pub fn get_keep_open_after_download(app: tauri::AppHandle) -> bool {
+    read_settings_value(&app, "accel_keep_window_open")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
+}
+
+/// 设置「下载后不关闭窗口」。
+#[tauri::command]
+pub fn set_keep_open_after_download(app: tauri::AppHandle, enable: bool) -> Result<(), String> {
+    save_settings_value(&app, "accel_keep_window_open", Value::Bool(enable));
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 语言与启动模式
+// ---------------------------------------------------------------------------
+
+/// 是否以静默模式启动（开机自启 --silent）。
+#[tauri::command]
+pub fn is_silent_mode() -> bool {
+    std::env::args().any(|a| a == "--silent")
+}
+
+/// 界面语言：auto | zh | en。
+#[tauri::command]
+pub fn get_ui_language(app: tauri::AppHandle) -> String {
+    read_settings_value(&app, "ui_language")
+        .and_then(|v| v.as_str().map(|s| s.to_string()))
+        .unwrap_or_else(|| "auto".to_string())
+}
+
+/// 设置界面语言。
+#[tauri::command]
+pub fn set_ui_language(app: tauri::AppHandle, lang: String) -> Result<(), String> {
+    let v = match lang.as_str() {
+        "zh" | "en" | "auto" => lang,
+        _ => return Err(format!("未知语言: {lang}")),
+    };
+    save_settings_value(&app, "ui_language", Value::String(v));
+    Ok(())
 }

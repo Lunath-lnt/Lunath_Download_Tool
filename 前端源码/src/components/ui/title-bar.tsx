@@ -106,26 +106,9 @@ export function TitleBar({ onOpenSettings }: { onOpenSettings?: () => void }) {
       sx={{ pointerEvents: "auto" }}
     >
       <HStack spacing={2.5} align="center">
-        <Box
-          display="flex"
-          alignItems="center"
-          justifyContent="center"
-          w="24px"
-          h="24px"
-          borderRadius="6px"
-          bg="linear-gradient(135deg, #2b5cff, #7b3ff2)"
-          flexShrink={0}
-          overflow="hidden"
-        >
-          <Box
-            as="img"
-            src="/icon.png"
-            alt=""
-            w="24px"
-            h="24px"
-            display="block"
-            pointerEvents="none"
-          />
+        {/* 图标：与用户提供的「极简黑色下载图标」同款线条 */}
+        <Box w="20px" h="20px" flexShrink={0} color={iconColor} pointerEvents="none">
+          <DownloadGlyph />
         </Box>
         <Text
           fontSize="13px"
@@ -232,6 +215,17 @@ function SquareIcon({ maximized }: { maximized: boolean }) {
       ) : (
         <rect x="4" y="4" width="16" height="16" rx="1.5" />
       )}
+    </svg>
+  );
+}
+
+/** 下载图标：与用户提供的「极简黑色下载图标」同款线条 */
+function DownloadGlyph() {
+  return (
+    <svg width="100%" height="100%" viewBox="0 0 100 100" fill="none" stroke="currentColor" strokeWidth="7" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M50 22 L50 56" />
+      <path d="M33 40 L50 57 L67 40" />
+      <path d="M25 58 L25 70 L75 70 L75 58" />
     </svg>
   );
 }

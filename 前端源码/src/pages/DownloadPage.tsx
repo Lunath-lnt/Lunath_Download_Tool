@@ -40,8 +40,7 @@ import {
 } from "lucide-react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { store } from "@/lib/store";
-import { LiquidGlassCard } from "@/components/special/liquid-glass-card";
-import { AppShell } from "@/components/ui/app-shell";
+import { Panel } from "@/components/ui/panel";
 import { SettingsPanel } from "@/components/ui/settings-panel";
 import { CustomSelect } from "@/components/special/custom-select";
 import { friendlyStartError } from "@/lib/accel-shared";
@@ -118,7 +117,7 @@ function formatEta(seconds: number): string {
   return `0:${String(sec).padStart(2, "0")}`;
 }
 
-export default function DownloadAcceleratorPage() {
+export default function DownloadPage() {
   const { t } = useTranslation();
   const toast = useToast();
   const { getActiveColor, getHoverColor, getContrastTextColor } = useThemeColor();
@@ -150,14 +149,14 @@ export default function DownloadAcceleratorPage() {
   // 下载位置（settings.json 的 accel_save_dir；空 = 系统下载目录）
   const [saveDir, setSaveDir] = useState<string | null>(null);
   // 进度展示模式：弹窗 / 悬浮窗 / 关闭（与 Rust 侧 dl_popup 同源）
-  const [progressMode, setProgressMode] = useState<"popup" | "float" | "off">("popup");
+  const [progressMode, setProgressMode] = useState<"popup" | "off">("popup");
 
   useEffect(() => {
     store.get<string | null>("accel_save_dir").then((v) => {
       if (typeof v === "string" && v.trim()) setSaveDir(v);
     });
     store.get<string>("accel_progress_mode").then((v) => {
-      if (v === "popup" || v === "float" || v === "off") setProgressMode(v);
+      if (v === "popup" || v === "off") setProgressMode(v);
     });
   }, []);
 
@@ -763,7 +762,7 @@ export default function DownloadAcceleratorPage() {
   };
 
   const historySection = (
-    <LiquidGlassCard forceGlass>
+    <Panel>
       <VStack align="stretch" spacing={0} p={4}>
         <HStack justify="space-between" mb={history.length > 0 ? 3 : 0}>
           <HStack spacing={2}>
@@ -797,7 +796,7 @@ export default function DownloadAcceleratorPage() {
           history.map((item, i) => historyRow(item, i))
         )}
       </VStack>
-    </LiquidGlassCard>
+    </Panel>
   );
 
   const taskList = Object.values(tasks).sort((a, b) => {
@@ -811,7 +810,6 @@ export default function DownloadAcceleratorPage() {
   });
 
   return (
-    <AppShell>
     <VStack align="stretch" spacing={5} pb={10} px={8} maxW="1200px" mx="auto">
       <HStack align="center" minH="44px">
         <DownloadCloud size={24} color={themeColor} />
@@ -837,7 +835,7 @@ export default function DownloadAcceleratorPage() {
       </HStack>
 
       {/* 下载位置：应用内统一配置，浏览器扩展交来的任务也落在这里 */}
-      <LiquidGlassCard forceGlass>
+      <Panel>
         <Box p={5}>
           <HStack justify="space-between" align="center" spacing={3}>
             <HStack spacing={2} minW={0}>
@@ -891,10 +889,10 @@ export default function DownloadAcceleratorPage() {
             </HStack>
           </HStack>
         </Box>
-      </LiquidGlassCard>
+      </Panel>
 
       {/* 进度展示：弹窗（NDM 式）/ 鼠标穿透悬浮窗 / 关闭 */}
-      <LiquidGlassCard forceGlass>
+      <Panel>
         <Box p={5}>
           <HStack justify="space-between" align="center" spacing={3}>
             <HStack spacing={2} minW={0}>
@@ -906,21 +904,17 @@ export default function DownloadAcceleratorPage() {
                 <Text fontSize="xs" color={subTextColor}>
                   {progressMode === "popup"
                     ? t("downloadAccel.progressModePopupDesc")
-                    : progressMode === "float"
-                      ? t("downloadAccel.progressModeFloatDesc")
-                      : t("downloadAccel.progressModeOffDesc")}
+                    : t("downloadAccel.progressModeOffDesc")}
                 </Text>
               </VStack>
             </HStack>
             <HStack spacing={1} flexShrink={0} bg={trackBg} borderRadius="8px" p={1}>
-              {(["popup", "float", "off"] as const).map((m) => {
+              {(["popup", "off"] as const).map((m) => {
                 const selected = progressMode === m;
                 const label =
                   m === "popup"
                     ? t("downloadAccel.progressModePopup")
-                    : m === "float"
-                      ? t("downloadAccel.progressModeFloat")
-                      : t("downloadAccel.progressModeOff");
+                    : t("downloadAccel.progressModeOff");
                 return (
                   <Box
                     key={m}
@@ -947,9 +941,9 @@ export default function DownloadAcceleratorPage() {
             </HStack>
           </HStack>
         </Box>
-      </LiquidGlassCard>
+      </Panel>
 
-      <LiquidGlassCard forceGlass>
+      <Panel>
         <Box p={5}>
           <HStack spacing={3}>
             <Input
@@ -991,10 +985,10 @@ export default function DownloadAcceleratorPage() {
             </Text>
           )}
         </Box>
-      </LiquidGlassCard>
+      </Panel>
 
       {taskList.length > 0 && (
-        <LiquidGlassCard forceGlass>
+        <Panel>
           <VStack align="stretch" spacing={0} p={4}>
             {taskList.map((task, i) => (
               <Box
@@ -1015,12 +1009,11 @@ export default function DownloadAcceleratorPage() {
               </Box>
             ))}
           </VStack>
-        </LiquidGlassCard>
+        </Panel>
       )}
 
       {historySection}
     </VStack>
-    </AppShell>
   );
 }
 

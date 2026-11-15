@@ -61,6 +61,20 @@ async function loadLocale(lang: string): Promise<TranslationBundle> {
 
 async function initI18n() {
   let initialLang = readStoredLang();
+  // 设置里显式选过语言就以它为准（覆盖浏览器里存的偏好）
+  try {
+    const { store } = await import("@/lib/store");
+    const saved = await store.get<string>("ui_language");
+    if (saved === "zh" || saved === "en") {
+      initialLang = saved;
+      writeStoredLang(saved);
+    } else if (saved === "auto" && !initialLang) {
+      initialLang = await getSystemLocale();
+      writeStoredLang(initialLang);
+    }
+  } catch {
+    // store 不可用时退回浏览器偏好
+  }
   if (!initialLang) {
     initialLang = await getSystemLocale();
     writeStoredLang(initialLang);

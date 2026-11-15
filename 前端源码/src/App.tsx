@@ -1,24 +1,46 @@
 import { lazy } from "react";
 import { Routes, Route, Navigate } from "react-router-dom";
+import { AppShell } from "@/components/ui/shells/app-shell";
 
-const DownloadAcceleratorPage = lazy(() => import("@/pages/DownloadAcceleratorPage"));
+const DownloadPage = lazy(() => import("@/pages/DownloadPage"));
+const SettingsPage = lazy(() => import("@/pages/SettingsPage"));
+const AboutPage = lazy(() => import("@/pages/AboutPage"));
 const DlPopupPage = lazy(() => import("@/pages/DlPopupPage"));
-const AccelFloatPage = lazy(() => import("@/pages/AccelFloatPage"));
 
 /**
- * 独立下载器的路由表。
+ * 路由表。
  *
- * 三个界面各自是独立窗口：
- * - `/`                主窗口：链接栏 + 任务列表 + 历史记录 + 设置
- * - `/dl-popup?id=xx`  任务弹窗（NDM 式），后端按任务自动开窗
- * - `/accel-float`     鼠标穿透悬浮窗（聚合显示所有任务速度）
+ * 三个主界面是同一个窗口里的三个板块（左侧导航切换），共用 AppShell；
+ * `/dl-popup` 是独立窗口（后端按任务自动开），不套主界面外壳。
  */
 export default function App() {
   return (
     <Routes>
-      <Route path="/" element={<DownloadAcceleratorPage />} />
+      <Route
+        path="/"
+        element={
+          <AppShell>
+            <DownloadPage />
+          </AppShell>
+        }
+      />
+      <Route
+        path="/settings"
+        element={
+          <AppShell>
+            <SettingsPage />
+          </AppShell>
+        }
+      />
+      <Route
+        path="/about"
+        element={
+          <AppShell>
+            <AboutPage />
+          </AppShell>
+        }
+      />
       <Route path="/dl-popup" element={<DlPopupPage />} />
-      <Route path="/accel-float" element={<AccelFloatPage />} />
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>
   );

@@ -80,6 +80,14 @@ pub fn run() {
                 }
             });
 
+            // 静默启动（开机自启 --silent）：不弹主窗口，只在后台跑桥接服务与下载。
+            // 需要显式开窗口时，用户再点托盘图标或直接运行程序。
+            let silent = settings::is_silent_mode();
+            if silent {
+                log::info!("[BOOT] 静默启动模式：不显示主窗口");
+                return Ok(());
+            }
+
             // 主窗口：tauri.conf 里 visible=false（避免白屏闪烁），这里显式显示。
             // 顺序有讲究：先 unminimize（Windows 最小化窗口的 rect 是 -32000,-32000
             // 且尺寸缩成 197x33，直接 show 不会把它拉回来），再 set_size 纠正尺寸，
@@ -93,8 +101,6 @@ pub fn run() {
             // 主窗口接线：恢复位置/尺寸，关闭时保存并退出
             main_window::wire_main_window(app.handle());
 
-            // 进度展示模式选了「悬浮窗」时，启动即恢复悬浮窗（后台静默跟随任务数据）
-            dl_popup::restore_float_if_enabled(app.handle());
 
             Ok(())
         })
@@ -115,14 +121,21 @@ pub fn run() {
             // ── 进度展示窗口 ──
             dl_popup::accel_popup_open,
             dl_popup::accel_popup_close,
-            dl_popup::accel_float_set_enabled,
-            dl_popup::accel_float_get_enabled,
             dl_popup::accel_progress_mode_set,
             // ── 浏览器扩展桥接 ──
             bridge_server::bridge_get_port,
             bridge_server::bridge_set_port,
             // ── 杂项 ──
             locale::get_system_locale,
+            // ── 设置项 ──
+            settings::get_autostart,
+            settings::set_autostart,
+            settings::get_autostart_silent,
+            settings::get_keep_open_after_download,
+            settings::set_keep_open_after_download,
+            settings::is_silent_mode,
+            settings::get_ui_language,
+            settings::set_ui_language,
         ])
         .build(tauri::generate_context!())
         .expect("启动 Lunath Download Tool 失败")
