@@ -1,0 +1,374 @@
+"use client";
+
+/**
+ * NDM 式下载任务弹窗（独立窗口 /dl-popup?id=<taskId>）。
+ *
+ * 一个任务一个窗口：标题栏文件名、状态/大小/速度/剩余时间、分段块进度条、
+ * 暂停/继续/取消。浏览器扩展交来的任务由后端自动开窗，主窗口不被打扰。
+ * 任务被移除（accel-task-removed）时窗口自动关闭。
+ */
+
+import { Box, Text, VStack, HStack, Button, IconButton, useColorModeValue } from "@chakra-ui/react";
+import { useEffect, useMemo } from "react";
+import { useSearchParams } from "react-router-dom";
+import { invoke } from "@tauri-apps/api/core";
+import { join } from "@tauri-apps/api/path";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { useTranslation } from "react-i18next";
+import { Minus, X, Pause, Play, RotateCcw, Trash2, FileCheck2, FolderOpen, Gauge, FileText } from "lucide-react";
+import { useThemeColor } from "@/contexts/theme-color-context";
+import {
+  useAccelTasks,
+  formatBytes,
+  formatEta,
+  formatSpeed,
+  STATUS_COMPLETED,
+  STATUS_DOWNLOADING,
+  STATUS_ERROR,
+  STATUS_PAUSED,
+  STATUS_PREPARING,
+} from "@/lib/accel-shared";
+
+function Row({ label, value, valueColor, title }: { label: string; value: string; valueColor?: string; title?: string }) {
+  const labelColor = useColorModeValue("gray.500", "gray.400");
+  const fg = useColorModeValue("gray.800", "#f2f4f8");
+  return (
+    <HStack justify="space-between" align="start">
+      <Text fontSize="13px" color={labelColor} flexShrink={0} w="104px">
+        {label}
+      </Text>
+      <Text
+        fontSize="13px"
+        fontWeight="medium"
+        color={valueColor || fg}
+        wordBreak="break-all"
+        textAlign="right"
+        flex={1}
+        title={title ?? value}
+      >
+        {value}
+      </Text>
+    </HStack>
+  );
+}
+
+/** 长链接一行摘要：域名 + 末段文件名，完整链接放 title 悬停展示 */
+function summarizeUrl(raw: string): string {
+  if (!raw) return "";
+  try {
+    const u = new URL(raw);
+    const last = u.pathname.split("/").filter(Boolean).pop();
+    return last ? `${u.host}/…/${last}` : u.host;
+  } catch {
+    return raw;
+  }
+}
+
+export default function DlPopupPage() {
+  const { t } = useTranslation();
+  const [params] = useSearchParams();
+  const taskId = params.get("id") || "";
+  const { task, ready, onRemoved } = useAccelTasks(taskId || undefined);
+  const { getActiveColor, getHoverColor, getContrastTextColor } = useThemeColor();
+  const themeColor = getActiveColor();
+  const contrastText = getContrastTextColor();
+
+  const bg = useColorModeValue("#ffffff", "#1c1e24");
+  const cardBg = useColorModeValue("rgba(0,0,0,0.03)", "rgba(255,255,255,0.04)");
+  const borderColor = useColorModeValue("rgba(0,0,0,0.08)", "rgba(255,255,255,0.09)");
+  const trackBg = useColorModeValue("gray.100", "#2a2d36");
+  const pendingSegBg = useColorModeValue("gray.200", "#3a3d47");
+  const subText = useColorModeValue("gray.500", "gray.400");
+  const fg = useColorModeValue("gray.800", "#f2f4f8");
+  const titlebarBg = useColorModeValue("rgba(0,0,0,0.02)", "rgba(255,255,255,0.03)");
+
+  const win = useMemo(() => getCurrentWindow(), []);
+  const closeWin = () => void win.close();
+  const minimizeWin = () => void win.minimize();
+
+  // 任务被移除（取消）→ 自动关窗；已完成停留，让用户打开文件
+  useEffect(() => {
+    if (!taskId) return;
+    return onRemoved((id) => {
+      if (id === taskId) win.close();
+    });
+  }, [taskId, onRemoved, win]);
+
+  // 任务可能已被移除/不存在：提示后自动关窗（首次快照没回来前不算"没了"）
+  const removed = Boolean(taskId) && ready && !task;
+
+  // 兜底关窗：占位任务被重注册替换、或移除事件在弹窗注册监听前到达时，
+  // 旧弹窗（taskId 已失效）不会收到事件，这里按"任务已不存在"自动关掉。
+  useEffect(() => {
+    if (!removed) return;
+    const timer = window.setTimeout(() => { void win.close(); }, 1200);
+    return () => window.clearTimeout(timer);
+  }, [removed, win]);
+
+  // 下载完成 → 展示 100% 约 1.5 秒后自动关窗（NDM 行为；设置 off 时窗口本就不会弹）
+  useEffect(() => {
+    if (task?.status !== STATUS_COMPLETED) return;
+    const timer = window.setTimeout(() => { void win.close(); }, 1500);
+    return () => window.clearTimeout(timer);
+  }, [task?.status, win]);
+
+  const pct =
+    task && task.totalBytes > 0
+      ? Math.min(100, (task.downloadedBytes / task.totalBytes) * 100)
+      : 0;
+  const active = task?.status === STATUS_DOWNLOADING;
+  const eta =
+    active && task && task.speedBps > 0 && task.totalBytes > task.downloadedBytes
+      ? formatEta((task.totalBytes - task.downloadedBytes) / task.speedBps)
+      : "--";
+  const segs = task?.segments ?? [];
+
+  const statusText = (() => {
+    if (!task) return t("downloadAccel.status.preparing");
+    switch (task.status) {
+      case STATUS_DOWNLOADING:
+        return t("downloadAccel.status.downloading");
+      case STATUS_COMPLETED:
+        return t("downloadAccel.status.completed");
+      case STATUS_ERROR:
+        return task.errorMessage || t("downloadAccel.status.error");
+      case STATUS_PAUSED:
+        return t("downloadAccel.status.paused");
+      case STATUS_PREPARING:
+        return t("downloadAccel.status.preparing");
+      default:
+        return t("downloadAccel.status.preparing");
+    }
+  })();
+  const statusColor = removed
+    ? "#e05a5a"
+    : task?.status === STATUS_ERROR
+      ? "#e05a5a"
+      : task?.status === STATUS_COMPLETED
+        ? "#35c86a"
+        : active
+          ? themeColor
+          : "#e8a33d";
+
+  return (
+    <Box w="100vw" h="100vh" bg={bg} overflow="hidden" userSelect="none" display="flex" flexDirection="column">
+      {/* 自绘标题栏：可拖拽 + 最小化 + 关闭 */}
+      <HStack
+        h="40px"
+        px={3}
+        bg={titlebarBg}
+        borderBottom="1px solid"
+        borderColor={borderColor}
+        spacing={2}
+        data-tauri-drag-region
+        cursor="default"
+      >
+        <Gauge size={15} color={active ? themeColor : subText} data-tauri-drag-region />
+        {/* 10：文件名前加文件图标，一眼识别这是下载任务窗口 */}
+        <FileText size={14} color={subText} data-tauri-drag-region />
+        <Text
+          fontSize="13px"
+          fontWeight="semibold"
+          color={fg}
+          flex={1}
+          isTruncated
+          data-tauri-drag-region
+          title={task?.fileName || taskId}
+        >
+          {task?.fileName || taskId || "Lunath Box"}
+        </Text>
+        <IconButton
+          aria-label="minimize"
+          icon={<Minus size={14} />}
+          size="xs"
+          variant="ghost"
+          onClick={minimizeWin}
+        />
+        <IconButton
+          aria-label="close"
+          icon={<X size={14} />}
+          size="xs"
+          variant="ghost"
+          _hover={{ bg: "rgba(224,90,90,0.18)", color: "#e05a5a" }}
+          onClick={closeWin}
+        />
+      </HStack>
+
+      <VStack flex={1} minH={0} align="stretch" spacing={0} p={4} pb={3} overflow="hidden">
+        {removed ? (
+          <VStack spacing={4} pt={10}>
+            <Text fontSize="sm" color={subText}>
+              {t("downloadAccel.popupTaskGone")}
+            </Text>
+            <Button size="sm" onClick={closeWin}>
+              {t("downloadAccel.popupClose")}
+            </Button>
+          </VStack>
+        ) : (
+          <>
+            <VStack align="stretch" spacing={4} flex={1} minH={0} overflowY="auto">
+            {/* 信息区 */}
+            <VStack align="stretch" spacing={2} bg={cardBg} borderRadius="10px" p={3}>
+              <Row
+                label={t("downloadAccel.popupUrl")}
+                value={summarizeUrl(task?.url || "")}
+                title={task?.url || undefined}
+              />
+              <Row label={t("downloadAccel.popupStatus")} value={statusText} valueColor={statusColor} />
+              <Row
+                label={t("downloadAccel.popupSize")}
+                value={
+                  task
+                    ? task.totalBytes > 0
+                      ? `${formatBytes(task.downloadedBytes)} / ${formatBytes(task.totalBytes)}`
+                      : `${formatBytes(task.downloadedBytes)} · ${t("downloadAccel.popupSizeUnknown")}`
+                    : "—"
+                }
+              />
+              <Row
+                label={t("downloadAccel.popupSpeed")}
+                value={active ? formatSpeed(task?.speedBps || 0) : "--"}
+                valueColor={active ? themeColor : undefined}
+              />
+              <Row label={t("downloadAccel.popupEta")} value={eta} />
+              <Row
+                label={t("downloadAccel.popupSegments")}
+                value={
+                  segs.length > 0 && active
+                    ? `${t("downloadAccel.popupSegmentsCount", { count: segs.length })}${
+                        task?.activeConns ? ` · ${t("downloadAccel.activeConnections")} ≈${task.activeConns}` : ""
+                      }`
+                    : segs.length > 0
+                      ? t("downloadAccel.popupSegmentsCount", { count: segs.length })
+                      : "--"
+                }
+              />
+            </VStack>
+
+            {/* 分段块进度条（NDM 风格：一块一段） */}
+            <Box>
+              <Box h="16px" w="100%" bg={trackBg} borderRadius="6px" overflow="hidden" className={task && task.totalBytes <= 0 ? "accel-indeterminate" : undefined}>
+                <Box
+                  h="100%"
+                  w={task && task.totalBytes > 0 ? `${pct}%` : "30%"}
+                  background={`linear-gradient(90deg, ${getHoverColor()}, ${themeColor})`}
+                  transition="width 500ms linear"
+                />
+              </Box>
+              {segs.length > 1 && (
+                <>
+                  <HStack spacing={0.5} mt={2} h="14px" w="100%">
+                    {segs.map((seg) => {
+                      const span = seg.endByte - seg.startByte + 1;
+                      const fillPct =
+                        span > 0 ? Math.min(100, (seg.downloadedBytes / span) * 100) : 0;
+                      const done = fillPct >= 99.5;
+                      return (
+                        <Box
+                          key={seg.index}
+                          h="100%"
+                          flex={Math.max(span, 1)}
+                          bg={pendingSegBg}
+                          borderRadius="3px"
+                          overflow="hidden"
+                        >
+                          <Box
+                            h="100%"
+                            w={`${fillPct}%`}
+                            bg={themeColor}
+                            opacity={done ? 1 : 0.7}
+                            transition="width 500ms linear"
+                          />
+                        </Box>
+                      );
+                    })}
+                  </HStack>
+                </>
+              )}
+              <Text fontSize="xs" color={subText} mt={2} textAlign="center">
+                {task && task.totalBytes > 0 ? `${pct.toFixed(1)}%` : t("downloadAccel.popupSizeUnknown")}
+              </Text>
+            </Box>
+
+            </VStack>
+            {/* 操作区：固定在窗口底部，不随内容区滚动 */}
+            <HStack spacing={3} justify="center" pt={3} px={1} flexShrink={0}>
+              {task && task.status === STATUS_DOWNLOADING && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  borderColor={borderColor}
+                  color={fg}
+                  leftIcon={<Pause size={13} />}
+                  onClick={() => void invoke("accel_pause", { id: task.id }).catch(() => {})}
+                >
+                  {t("downloadAccel.pause")}
+                </Button>
+              )}
+              {task && (task.status === STATUS_PAUSED || task.status === STATUS_ERROR) && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  borderColor={borderColor}
+                  color={fg}
+                  leftIcon={task.status === STATUS_ERROR ? <RotateCcw size={13} /> : <Play size={13} />}
+                  onClick={() => void invoke("accel_resume", { id: task.id }).catch(() => {})}
+                >
+                  {task.status === STATUS_ERROR ? t("downloadAccel.popupRetry") : t("downloadAccel.resume")}
+                </Button>
+              )}
+              {task?.status === STATUS_COMPLETED && (
+                <>
+                  <Button
+                    size="sm"
+                    bg={themeColor}
+                    color={contrastText}
+                    _hover={{ opacity: 0.85 }}
+                    leftIcon={<FileCheck2 size={13} />}
+                    onClick={() => {
+                      void join(task.saveDir, task.fileName)
+                        .then((p) => invoke("accel_open_file", { path: p }))
+                        .catch(() => {});
+                    }}
+                  >
+                    {t("downloadAccel.openFile")}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    borderColor={borderColor}
+                    color={fg}
+                    leftIcon={<FolderOpen size={13} />}
+                    onClick={() => {
+                      void join(task.saveDir, task.fileName)
+                        .then((p) => invoke("accel_reveal_file", { path: p }))
+                        .catch(() => {});
+                    }}
+                  >
+                    {t("downloadAccel.openFolder")}
+                  </Button>
+                </>
+              )}
+              {task && task.status !== STATUS_COMPLETED && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  color="#e05a5a"
+                  leftIcon={<Trash2 size={13} />}
+                  onClick={() => void invoke("accel_cancel", { id: task.id }).catch(() => {})}
+                >
+                  {t("downloadAccel.cancel")}
+                </Button>
+              )}
+              {(!task || task.status === STATUS_COMPLETED) && (
+                <Button size="sm" variant="ghost" color={subText} onClick={closeWin}>
+                  {t("downloadAccel.popupClose")}
+                </Button>
+              )}
+            </HStack>
+            </>
+        )}
+      </VStack>
+    </Box>
+  );
+}

@@ -1,0 +1,189 @@
+//! 主窗口位置与尺寸持久化。
+//!
+//! 与设置项共用 settings.json 的 `main-window` 键（保留其它 key）：
+//! 关闭/退出时保存位置与客户区尺寸，下次启动恢复。
+
+use tauri::{AppHandle, Manager, Runtime};
+
+/// 读取保存的主窗口位置（物理坐标）。
+pub fn read_saved_position<R: Runtime>(app: &AppHandle<R>) -> Option<(i32, i32)> {
+    let dir = app.path().app_data_dir().ok()?;
+    let path = dir.join("settings.json");
+    let content = std::fs::read_to_string(path).ok()?;
+    let json: serde_json::Value = serde_json::from_str(&content).ok()?;
+    let main = json.get("main-window")?;
+    let x = main.get("position_x")?.as_i64()? as i32;
+    let y = main.get("position_y")?.as_i64()? as i32;
+    Some((x, y))
+}
+
+/// 读取保存的主窗口客户区尺寸（物理像素）；过小的记录视为损坏，忽略。
+fn read_saved_size<R: Runtime>(app: &AppHandle<R>) -> Option<(u32, u32)> {
+    let dir = app.path().app_data_dir().ok()?;
+    let json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("settings.json")).ok()?).ok()?;
+    let main = json.get("main-window")?;
+    let w = main.get("width")?.as_u64()? as u32;
+    let h = main.get("height")?.as_u64()? as u32;
+    if w < 400 || h < 300 {
+        return None;
+    }
+    Some((w, h))
+}
+
+/// 将主窗口位置与客户区尺寸写入 settings.json 的 `main-window` 键。
+pub fn persist_position<R: Runtime>(app: &AppHandle<R>, x: i32, y: i32, width: u32, height: u32) {
+    let Ok(dir) = app.path().app_data_dir() else {
+        return;
+    };
+    let path = dir.join("settings.json");
+    let mut json: serde_json::Value = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|c| serde_json::from_str(&c).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    if let Some(obj) = json.as_object_mut() {
+        let main = obj.entry("main-window").or_insert(serde_json::json!({}));
+        if let Some(m) = main.as_object_mut() {
+            m.insert("position_x".to_string(), serde_json::json!(x));
+            m.insert("position_y".to_string(), serde_json::json!(y));
+            m.insert("width".to_string(), serde_json::json!(width));
+            m.insert("height".to_string(), serde_json::json!(height));
+        }
+    }
+    if let Ok(content) = serde_json::to_string_pretty(&json) {
+        let _ = std::fs::write(&path, content);
+        log::info!("[main-window] save position x={x} y={y} size={width}x{height}");
+    }
+}
+
+/// 判断物理坐标是否落在任一显示器区域内（含 10px 容差）。
+pub fn is_on_any_monitor<R: Runtime>(app: &AppHandle<R>, pos: (i32, i32)) -> bool {
+    let Some(monitors) = app.available_monitors().ok() else {
+        return false;
+    };
+    monitors.iter().any(|m| {
+        let r = m.position();
+        let s = m.size();
+        let x = pos.0;
+        let y = pos.1;
+        x + 10 >= r.x && x - 10 <= r.x + s.width as i32
+            && y + 10 >= r.y && y - 10 <= r.y + s.height as i32
+    })
+}
+
+/// 恢复主窗口位置：有保存记录且仍在屏幕内 → 恢复；否则居中到主显示器。
+pub fn restore_position<R: Runtime>(app: &AppHandle<R>) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    if let Some(pos) = read_saved_position(app) {
+        if is_on_any_monitor(app, pos) {
+            let _ = window.set_position(tauri::Position::Physical(tauri::PhysicalPosition {
+                x: pos.0,
+                y: pos.1,
+            }));
+            log::info!("[main-window] restore saved position {:?}", pos);
+            return;
+        }
+    }
+    if let Some(monitor) = app.primary_monitor().ok().flatten() {
+        let p = monitor.position();
+        let s = monitor.size();
+        if let Ok(ws) = window.outer_size() {
+            let x = p.x + (s.width as i32 - ws.width as i32) / 2;
+            let y = p.y + (s.height as i32 - ws.height as i32) / 2;
+            let _ = window.set_position(tauri::Position::Physical(
+                tauri::PhysicalPosition { x, y },
+            ));
+        }
+    }
+}
+
+/// 保存主窗口当前位置：跳过最大化/最小化等异常状态。
+pub fn save_current_position<R: Runtime>(app: &AppHandle<R>) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    if window.is_maximized().unwrap_or(false) || window.is_minimized().unwrap_or(false) {
+        return;
+    }
+    let Some(pos) = window.outer_position().ok() else {
+        return;
+    };
+    let size = window.inner_size().unwrap_or(tauri::PhysicalSize::new(1280, 860));
+    persist_position(app, pos.x, pos.y, size.width, size.height);
+}
+
+/// 启动时恢复主窗口尺寸：用户手动调过的尺寸要记住，没有记录则用默认值。
+pub fn restore_size<R: Runtime>(app: &AppHandle<R>) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let scale = window.scale_factor().unwrap_or(1.0);
+    let min_w = (MIN_WINDOW_W * scale).round() as u32;
+    let min_h = (MIN_WINDOW_H * scale).round() as u32;
+    let (w, h) = match read_saved_size(app) {
+        Some((w, h)) if w >= min_w && h >= min_h => (w, h),
+        _ => (FIX_WINDOW_W.round() as u32, FIX_WINDOW_H.round() as u32),
+    };
+    let _ = window.set_size(tauri::PhysicalSize::new(w, h));
+    log::info!("[main-window] size ensured: {w}x{h} physical (scale={scale})");
+}
+
+/// 主窗口最小客户区尺寸（逻辑像素）。
+const MIN_WINDOW_W: f64 = 900.0;
+const MIN_WINDOW_H: f64 = 600.0;
+/// 主窗口默认客户区尺寸（物理像素）。
+const FIX_WINDOW_W: f64 = 1280.0;
+const FIX_WINDOW_H: f64 = 860.0;
+
+/// 尺寸兜底：可见主窗比声明的下限还小时强制纠正。
+pub fn enforce_min_size<R: Runtime>(app: &AppHandle<R>) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let scale = window.scale_factor().unwrap_or(1.0);
+    match window.outer_size() {
+        Ok(size) => {
+            let min_w = (MIN_WINDOW_W * scale).round() as u32;
+            let min_h = (MIN_WINDOW_H * scale).round() as u32;
+            if size.width < min_w || size.height < min_h {
+                log::warn!(
+                    "[main-window] 主窗口尺寸异常 {}x{}（期望至少 {}x{}，scale={}），强制纠正",
+                    size.width,
+                    size.height,
+                    min_w,
+                    min_h,
+                    scale
+                );
+                let _ = window.set_size(tauri::PhysicalSize::new(
+                    FIX_WINDOW_W.round() as u32,
+                    FIX_WINDOW_H.round() as u32,
+                ));
+            }
+        }
+        Err(e) => log::warn!("[main-window] 读取主窗口尺寸失败: {e}"),
+    }
+}
+
+/// 主窗口接线：关闭 → 保存位置并退出（下载器是独立工具，没有托盘常驻）；
+/// 尺寸变化 → 纠正下限。
+pub fn wire_main_window<R: Runtime>(app: &AppHandle<R>) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let win = window.clone();
+    window.on_window_event(move |event| match event {
+        tauri::WindowEvent::CloseRequested { api, .. } => {
+            save_current_position(win.app_handle());
+            api.prevent_close();
+            win.app_handle().exit(0);
+        }
+        tauri::WindowEvent::Resized(_) => {
+            enforce_min_size(win.app_handle());
+        }
+        _ => {}
+    });
+    enforce_min_size(app);
+    restore_size(app);
+}
