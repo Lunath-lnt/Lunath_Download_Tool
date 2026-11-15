@@ -86,8 +86,12 @@ export default function App() {
     try {
       await invoke("do_uninstall", { installDir: dir });
       setProgress(100);
-      setStage("done");
-      toast({ title: "已卸载", status: "success", duration: 2000, isClosable: true });
+      toast({ title: "已卸载", status: "success", duration: 1500, isClosable: true });
+      // 必须关闭卸载器窗口：后端已经起了脱离进程的辅助命令去删卸载器自身，
+      // 但 Windows 不允许删正在运行的 exe，所以要先退出本进程。
+      setTimeout(() => {
+        void getCurrentWindow().close();
+      }, 600);
     } catch (e) {
       setProgress(0);
       toast({ title: String(e), status: "error", duration: 4000, isClosable: true });

@@ -17,6 +17,9 @@ use winreg::enums::HKEY_CURRENT_USER;
 use winreg::RegKey;
 
 const APP_NAME: &str = "Lunath Download Tool";
+/// 隐藏 cmd 窗口的创建标志
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Lunath Download Tool";
 /// 主程序 exe 的文件名（打包脚本会把 payload 解压成这个名字）
 pub const PAYLOAD_NAME: &str = "Lunath Download Tool.exe";
@@ -244,15 +247,54 @@ pub fn do_uninstall(install_dir: String) -> Result<(), String> {
 /// 之所以要删：卸载器被复制到安装目录，删掉安装目录才能真正卸干净。
 fn spawn_self_delete(uninstaller: &Path) {
     let path = uninstaller.to_string_lossy().to_string();
-    let dir = uninstaller.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
-    let _ = std::process::Command::new("cmd")
-        .args([
-            "/C",
-            &format!(
-                "ping -n 3 127.0.0.1 >nul & del /f /q \"{path}\" & rmdir /s /q \"{dir}\""
-            ),
-        ])
-        .spawn();
+    let dir = uninstaller
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+
+    // 用「计划任务」的方式删：schtasks 的一次性任务由 Task Scheduler 拉起，
+    // 完全脱离本进程的生命周期。比 spawn 一个 cmd 子进程可靠 ——
+    // 后者会随父进程退出而被一起终止，卸载器 exe 就永远删不掉。
+    #[cfg(target_os = "windows")]
+        use std::os::windows::process::CommandExt;
+    {
+        let task = format!(
+            "LunathDownloadTool_Uninstall_{}",
+            std::process::id()
+        );
+        let cmdline = format!(
+            "cmd /c ping -n 4 127.0.0.1 >nul & del /f /q \"{path}\" & rmdir /s /q \"{dir}\""
+        );
+        let _ = std::process::Command::new("schtasks")
+            .args([
+                "/Create",
+                "/TN",
+                &task,
+                "/TR",
+                &cmdline,
+                "/SC",
+                "ONCE",
+                "/ST",
+                "00:00",
+                "/F",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        let _ = std::process::Command::new("schtasks")
+            .args(["/Run", "/TN", &task])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        // 任务定义用完即删：不留垃圾在用户的计划任务列表里。
+        // /Run 之后立刻删定义 —— 任务已被调度器接手，删定义不影响它执行。
+        let _ = std::process::Command::new("schtasks")
+            .args(["/Delete", "/TN", &task, "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (path, dir);
+    }
 }
 
 /// 当前是否处于「卸载器模式」（安装器以 --uninstall 参数启动）
