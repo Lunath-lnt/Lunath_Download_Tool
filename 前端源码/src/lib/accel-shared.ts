@@ -12,6 +12,7 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { explainErrorText } from "@/lib/error-explain";
 
 export interface SegmentDto {
   index: number;
@@ -41,30 +42,13 @@ export const STATUS_COMPLETED = 3;
 export const STATUS_ERROR = 4;
 export const STATUS_PREPARING = 5;
 
-/** accel_start 失败的原始报错 → 用户可读短句；原始错误进 console 便于排查 */
+/**
+ * accel_start 失败的原始报错 → 用户可读明文（是什么错 + 为什么 + 怎么办）。
+ * 统一走 lib/error-explain 的规则表；原始错误仍进 console 便于排查。
+ */
 export function friendlyStartError(raw: unknown): string {
-  const s = String(raw ?? "");
-  console.error("[accel_start]", s);
-  const lower = s.toLowerCase();
-  if (lower.includes("invalid url") || lower.includes("relative url") || lower.includes("parse")) {
-    return "链接格式不正确，请检查后重试";
-  }
-  if (lower.includes("unsupported") || lower.includes("scheme")) {
-    return "暂不支持该链接类型";
-  }
-  if (lower.includes("denied") || lower.includes("permission") || lower.includes("os error 5")) {
-    return "磁盘写入被拒绝，请尝试更换下载位置";
-  }
-  if (lower.includes("no space") || lower.includes("os error 112")) {
-    return "磁盘空间不足，请清理后重试";
-  }
-  if (lower.includes("timeout") || lower.includes("timed out")) {
-    return "连接超时，请检查网络后重试";
-  }
-  if (lower.includes("refused") || lower.includes("unreachable") || lower.includes("reset")) {
-    return "无法连接到下载源";
-  }
-  return "下载启动失败，请稍后重试";
+  console.error("[accel_start]", raw);
+  return explainErrorText(raw);
 }
 
 export function formatBytes(n: number): string {
@@ -133,7 +117,11 @@ export function useAccelTasks(taskId?: string) {
       });
       if (cancelled) return;
       // 已有任务快照（应用重启后弹窗恢复等场景）；监听已在位，拉取期间的事件不会丢
-      const list = await invoke<AccelTask[] | null>("accel_list").catch(() => null);
+      const list = await invoke<AccelTask[] | null>("accel_list").catch((e) => {
+        // 拿不到既有任务不是致命的（监听已在位，后续事件照样更新），但要留痕
+        console.error("[accel-shared] accel_list 失败：", e);
+        return null;
+      });
       if (cancelled) return;
       if (Array.isArray(list)) {
         setTasks((prev) => {
@@ -145,7 +133,8 @@ export function useAccelTasks(taskId?: string) {
         });
       }
       setReady(true);
-    })().catch(() => {
+    })().catch((e) => {
+      console.error("[accel-shared] 订阅下载任务流失败：", e);
       if (!cancelled) setReady(true);
     });
 

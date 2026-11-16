@@ -57,6 +57,7 @@ pub fn show_task_popup(
     app: &tauri::AppHandle,
     task_id: &str,
     file_name: &str,
+    url: &str,
     source: &str,
 ) {
     let mode = progress_mode(app);
@@ -66,7 +67,7 @@ pub fn show_task_popup(
     if !should_show_popup(app, source) {
         return;
     }
-    if let Err(e) = ensure_popup_window(app, task_id, file_name) {
+    if let Err(e) = ensure_popup_window(app, task_id, file_name, url) {
         log::warn!("[dl-popup] 打开下载弹窗失败: {}", e);
     }
 }
@@ -75,6 +76,7 @@ fn ensure_popup_window(
     app: &tauri::AppHandle,
     task_id: &str,
     file_name: &str,
+    url: &str,
 ) -> Result<(), String> {
     use tauri::{WebviewUrl, WebviewWindowBuilder};
 
@@ -86,7 +88,30 @@ fn ensure_popup_window(
         return Ok(());
     }
 
-    let query = format!("/dl-popup?id={}", urlencoding::encode(task_id));
+    // t0：窗口创建时刻（epoch 毫秒）。弹窗页据此回报「窗口出现 → 内容可见」的耗时，
+    // 真机验证脚本直接读打点文件，不用靠外部工具掐表。
+    let t0 = now_ms();
+    let query = format!(
+        "/dl-popup?id={}&name={}&t0={}",
+        urlencoding::encode(task_id),
+        urlencoding::encode(file_name),
+        t0
+    );
+    // 骨架：不依赖主前端产物（i18n/主题那套要几百毫秒），WebView 首次绘制就有
+    // 文件名/来源/状态，窗口不再是白屏。弹窗页首帧把它移除。
+    let (label_url, label_status, label_size, status_text) = skeleton_labels(app);
+    let meta = serde_json::json!({
+        "id": task_id,
+        "name": file_name,
+        "url": url,
+        "labelUrl": label_url,
+        "labelStatus": label_status,
+        "labelSize": label_size,
+        "statusText": status_text,
+    });
+    let script = SKELETON_JS
+        .replace("__T0__", &t0.to_string())
+        .replace("__META__", &meta.to_string());
     // 级联偏移用递增序号：窗口关掉后序号不回退，位置不会跳
     let idx = POPUP_SEQ.fetch_add(1, Ordering::Relaxed) as f64;
     let builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::App(query.into()))
@@ -98,6 +123,8 @@ fn ensure_popup_window(
         .maximizable(false)
         .skip_taskbar(false)
         .shadow(true)
+        .background_color(popup_bg(app))
+        .initialization_script(script)
         .additional_browser_args(WINDOW_BROWSER_ARGS);
 
     let builder = if idx > 0.0 {
@@ -139,7 +166,8 @@ pub fn accel_popup_open(app: tauri::AppHandle, id: String, file_name: String) ->
     if mode == "off" {
         return Err("下载进度展示已设为「不展示」，请先在设置里开启".into());
     }
-    ensure_popup_window(&app, &id, &file_name)
+    // 手动开窗场景（下载器页预览按钮）只有 id 与文件名，来源留空
+    ensure_popup_window(&app, &id, &file_name, "")
 }
 
 /// 手动关闭某个任务的弹窗
@@ -157,6 +185,155 @@ pub fn accel_progress_mode_set(app: tauri::AppHandle, mode: String) -> Result<()
     }
     crate::settings::save_settings_value(&app, "accel_progress_mode", serde_json::json!(mode));
     Ok(())
+}
+
+/// 弹窗骨架注入脚本（在页面任何脚本之前执行）。
+///
+/// 独立弹窗走的是主前端产物（含 i18n/主题等一整套初始化），首帧要等几百毫秒；
+/// 骨架让「窗口出现到看见任务信息」压缩到 WebView 首次绘制，随后由弹窗页首帧移除。
+/// 占位符：__T0__ 开窗时刻（epoch 毫秒）、__META__ 任务元信息。
+const SKELETON_JS: &str = r##"(function () {
+  try {
+    var T0 = __T0__;
+    var META = __META__;
+    window.__DLP = { t0: T0, skelMs: -1 };
+    function esc(s) {
+      return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
+        return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+      });
+    }
+    function hostOf(u) {
+      try { return new URL(u).host; } catch (e) { return ""; }
+    }
+    function isDark() {
+      try { return localStorage.getItem("chakra-ui-color-mode") === "dark"; } catch (e) { return false; }
+    }
+    function paint() {
+      if (document.getElementById("dlp-skel")) return;
+      var dark = isDark();
+      var bg = dark ? "#1c1e24" : "#ffffff";
+      var fg = dark ? "#f2f4f8" : "#2d3748";
+      var sub = dark ? "#a0aec0" : "#718096";
+      var card = dark ? "rgba(255,255,255,0.04)" : "rgba(0,0,0,0.03)";
+      var line = dark ? "rgba(255,255,255,0.09)" : "rgba(0,0,0,0.08)";
+      var track = dark ? "#2a2d36" : "#edf2f7";
+      var accent = "#3B82F6";
+      var css =
+        "#dlp-skel{position:fixed;left:0;top:0;right:0;bottom:0;z-index:2147483647;background:" + bg +
+        ";color:" + fg + ";font:13px/1.5 'Segoe UI','Microsoft YaHei',system-ui,sans-serif;display:flex;flex-direction:column;user-select:none}" +
+        "#dlp-skel .tb{height:40px;display:flex;align-items:center;gap:8px;padding:0 12px;border-bottom:1px solid " + line + ";background:" + card + "}" +
+        "#dlp-skel .nm{font-weight:600;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}" +
+        "#dlp-skel .bd{flex:1;padding:16px;box-sizing:border-box}" +
+        "#dlp-skel .row{background:" + card + ";border-radius:10px;padding:12px;display:flex;flex-direction:column;gap:8px;box-sizing:border-box}" +
+        "#dlp-skel .l{display:flex;justify-content:space-between;gap:10px}" +
+        "#dlp-skel .l span{color:" + sub + ";min-width:104px;flex-shrink:0}" +
+        "#dlp-skel .l b{font-weight:500;color:" + fg + ";overflow:hidden;text-overflow:ellipsis;white-space:nowrap}" +
+        "#dlp-skel .bar{height:16px;border-radius:6px;background:" + track + ";overflow:hidden;margin-top:14px}" +
+        "#dlp-skel .bar i{display:block;height:100%;width:30%;background:linear-gradient(90deg," + accent + "88," + accent + ");animation:dlp 1.2s ease-in-out infinite}" +
+        "@keyframes dlp{0%{transform:translateX(-110%)}100%{transform:translateX(340%)}}";
+      var st = document.createElement("style");
+      st.textContent = css;
+      (document.head || document.documentElement).appendChild(st);
+      var d = document.createElement("div");
+      d.id = "dlp-skel";
+      d.setAttribute("aria-hidden", "true");
+      d.innerHTML =
+        '<div class="tb"><div class="nm">' + esc(META.name) + "</div></div>" +
+        '<div class="bd"><div class="row">' +
+        '<div class="l"><span>' + esc(META.labelUrl) + "</span><b>" + esc(hostOf(META.url)) + "</b></div>" +
+        '<div class="l"><span>' + esc(META.labelStatus) + "</span><b style=\"color:" + accent + "\">" + esc(META.statusText) + "</b></div>" +
+        '<div class="l"><span>' + esc(META.labelSize) + "</span><b>&mdash;</b></div>" +
+        "</div><div class=\"bar\"><i></i></div></div>";
+      document.body.appendChild(d);
+      window.__DLP.skelMs = Date.now() - T0;
+      reportSkel(window.__DLP.skelMs);
+    }
+    // 把「窗口创建 -> 骨架可见」的毫秒数回报后端打点（IPC 可能还没就绪，轮询重试）
+    function reportSkel(ms) {
+      var tries = 0;
+      function attempt() {
+        try {
+          var inv = window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke;
+          if (inv) {
+            inv("accel_popup_timing", { id: META.id, phase: "skeleton", ms: ms }).catch(function () {});
+            return;
+          }
+        } catch (e) {}
+        if (++tries < 80) { setTimeout(attempt, 50); }
+      }
+      attempt();
+    }
+    function whenBody() {
+      if (document.body) { paint(); return; }
+      var mo = new MutationObserver(function () {
+        if (document.body) { mo.disconnect(); paint(); }
+      });
+      try { mo.observe(document.documentElement, { childList: true, subtree: true }); } catch (e) {}
+      var n = 0;
+      var iv = setInterval(function () {
+        if (document.body) { clearInterval(iv); paint(); }
+        else if (++n > 100) { clearInterval(iv); }
+      }, 30);
+    }
+    if (document.readyState === "loading") { whenBody(); } else { paint(); }
+    // 兜底：页面异常时不让骨架一直盖着（正常路径由页面首帧移除）
+    setTimeout(function () {
+      var el = document.getElementById("dlp-skel");
+      if (el) { el.parentNode.removeChild(el); }
+    }, 12000);
+  } catch (e) {}
+})();"##;
+
+/// 弹窗骨架用的界面文案（跟随设置里的界面语言）。
+fn skeleton_labels(app: &tauri::AppHandle) -> (&'static str, &'static str, &'static str, &'static str) {
+    let en = crate::settings::read_settings_value(app, "ui_language")
+        .and_then(|v| v.as_str().map(|s| s.to_string()))
+        .map(|s| s == "en")
+        .unwrap_or(false);
+    if en {
+        ("Link", "Status", "Size", "Preparing\u{2026}")
+    } else {
+        ("\u{94FE}\u{63A5}", "\u{72B6}\u{6001}", "\u{5927}\u{5C0F}", "\u{6B63}\u{5728}\u{51C6}\u{5907}\u{2026}")
+    }
+}
+
+/// 弹窗首帧底色：读设置里的主题模式，避免深色主题下先闪一下白。
+fn popup_bg(app: &tauri::AppHandle) -> tauri::window::Color {
+    let dark = crate::settings::read_settings_value(app, "theme-mode")
+        .and_then(|v| v.as_str().map(|s| s.to_string()))
+        .map(|s| s == "dark")
+        .unwrap_or(false);
+    if dark {
+        tauri::window::Color(28, 30, 36, 255)
+    } else {
+        tauri::window::Color(255, 255, 255, 255)
+    }
+}
+
+/// 当前 Unix 毫秒时间戳。
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// 弹窗加载耗时打点（真机验证用）：前端把「窗口创建 → 各阶段」的毫秒数回报，
+/// 这里同时写普通日志与 %TEMP%/lunath-popup-timing.log，便于自动化脚本直接读取。
+#[tauri::command]
+pub fn accel_popup_timing(id: String, phase: String, ms: f64) {
+    let at = now_ms();
+    log::info!("[popup-timing] task={id} phase={phase} ms={ms:.1} at={at}");
+    let path = std::env::temp_dir().join("lunath-popup-timing.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        use std::io::Write;
+        // at 与 ms 一起写出：at-ms 即窗口创建时刻，可与提交下载的墙钟时间对齐
+        let _ = writeln!(f, "{} {} {:.1} {}", id, phase, ms, at);
+    }
 }
 
 /// 任务移除广播（弹窗页据此关闭自己）

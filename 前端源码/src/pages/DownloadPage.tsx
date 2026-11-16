@@ -29,7 +29,6 @@ import {
   CheckCircle2,
   AlertCircle,
   Loader2,
-  RotateCcw,
   FileCheck2,
   FolderOpen,
   History,
@@ -42,8 +41,10 @@ import {
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { store } from "@/lib/store";
 import { Panel } from "@/components/ui/panel";
+import { averageSpeed, flushSpeedStats, getSpeedStats, recordSpeed } from "@/lib/speed-stats";
 import { CustomSelect } from "@/components/special/custom-select";
 import { friendlyStartError } from "@/lib/accel-shared";
+import { explainErrorText } from "@/lib/error-explain";
 import { useThemeColor } from "@/contexts/theme-color-context";
 import {
   ACCEL_THREAD_OPTIONS,
@@ -136,7 +137,8 @@ export default function DownloadPage() {
   const [tasks, setTasks] = useState<Record<string, AccelTask>>({});
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState("");
-  const [resetDone, setResetDone] = useState(false);
+  // 失败任务：展开查看原始报错（同一时间只展开一条，null = 全部收起）
+  const [expandedErrorRaw, setExpandedErrorRaw] = useState<string | null>(null);
   const prevSegmentsRef = useRef<Record<string, SegmentDto[]>>({});
 
   // 历史下载记录
@@ -211,6 +213,10 @@ export default function DownloadPage() {
 
   // 终态外的空分段快照不覆盖已有布局（暂停/错误/重启扫描等场景）
   const upsertTask = useCallback((snap: AccelTask) => {
+    // 速度统计（峰值/最低/平均）：只在真正下载中采样，准备/暂停帧不算
+    if (snap.status === STATUS_DOWNLOADING) recordSpeed(snap.id, snap.speedBps);
+    // 终态帧落一次盘：已完成 / 失败（取消的任务直接从列表移除，不在这里）
+    if (snap.status === STATUS_COMPLETED || snap.status === STATUS_ERROR) flushSpeedStats();
     setTasks((prev) => {
       const old = prev[snap.id];
       const segs =
@@ -496,6 +502,8 @@ export default function DownloadPage() {
     const pct =
       task.totalBytes > 0 ? Math.min(100, (task.downloadedBytes / task.totalBytes) * 100) : 0;
     const active = task.status === STATUS_DOWNLOADING;
+    // 引擎给的原始报错 -> 明文说明（是什么错 + 为什么 + 怎么办）
+    const failureText = task.errorMessage ? explainErrorText(task.errorMessage) : "";
     return (
       <VStack align="stretch" spacing={3}>
         <HStack justify="space-between">
@@ -552,7 +560,7 @@ export default function DownloadPage() {
                         await invoke("accel_open_file", { path: p });
                       } catch (e) {
                         toast({
-                          title: String(e),
+                          title: explainErrorText(e),
                           status: "error",
                           duration: 2500,
                           isClosable: true,
@@ -573,7 +581,7 @@ export default function DownloadPage() {
                         await invoke("accel_reveal_file", { path: p });
                       } catch (e) {
                         toast({
-                          title: String(e),
+                          title: explainErrorText(e),
                           status: "error",
                           duration: 2500,
                           isClosable: true,
@@ -645,11 +653,61 @@ export default function DownloadPage() {
                 {t("downloadAccel.activeConnections")} ≈{task.activeConns}
               </Text>
             )}
+            {/* 峰值 / 最低：用户要看的是"稳不稳"，所以实时把这两个数摆在速度旁边 */}
+            {(() => {
+              const s = getSpeedStats(task.id);
+              if (!s) return null;
+              return (
+                <>
+                  {s.peak > 0 && (
+                    <Text fontSize="xs" color={subTextColor}>
+                      {t("downloadAccel.historyDetail.peak")} {formatSpeed(s.peak)}
+                    </Text>
+                  )}
+                  {s.low > 0 && (
+                    <Text fontSize="xs" color={subTextColor}>
+                      {t("downloadAccel.historyDetail.low")} {formatSpeed(s.low)}
+                    </Text>
+                  )}
+                </>
+              );
+            })()}
           </HStack>
           {task.errorMessage && (
-            <Text fontSize="xs" color="red.400" isTruncated maxW="380px">
-              {task.errorMessage}
-            </Text>
+            <VStack align="flex-end" spacing={1} maxW="460px">
+              <Text fontSize="xs" color="red.400" textAlign="right" lineHeight="1.6">
+                {failureText}
+              </Text>
+              <Button
+                size="2xs"
+                h="16px"
+                px={1}
+                minW={0}
+                fontWeight="normal"
+                variant="ghost"
+                color={subTextColor}
+                onClick={() =>
+                  setExpandedErrorRaw((prev) => (prev === task.id ? null : task.id))
+                }
+              >
+                {expandedErrorRaw === task.id
+                  ? t("downloadAccel.errorHideRaw")
+                  : t("downloadAccel.errorShowRaw")}
+              </Button>
+              {expandedErrorRaw === task.id && (
+                <Text
+                  fontSize="10px"
+                  color={subTextColor}
+                  textAlign="right"
+                  wordBreak="break-all"
+                  whiteSpace="pre-wrap"
+                  lineHeight="1.6"
+                >
+                  {t("downloadAccel.errorRawPrefix")}
+                  {task.errorMessage}
+                </Text>
+              )}
+            </VStack>
           )}
         </HStack>
       </VStack>
@@ -698,12 +756,32 @@ export default function DownloadPage() {
           {t("downloadAccel.historyStatus.failed")}
         </Badge>
       );
+    // 速度统计是本机采样出来的（后端只存终态），有就展示，没有就给「—」
+    const stats = getSpeedStats(item.id);
+    const avgBps =
+      averageSpeed(stats) > 0
+        ? averageSpeed(stats)
+        : item.elapsedSec > 0
+          ? item.size / item.elapsedSec
+          : 0;
     const detailRows: Array<{ label: string; value: string; mono?: boolean }> = [
-      { label: t("downloadAccel.historyDetail.link"), value: item.url },
+      {
+        label: t("downloadAccel.historyDetail.avg"),
+        value: avgBps > 0 ? formatSpeed(avgBps) : "—",
+      },
+      {
+        label: t("downloadAccel.historyDetail.peak"),
+        value: stats && stats.peak > 0 ? formatSpeed(stats.peak) : "—",
+      },
+      {
+        label: t("downloadAccel.historyDetail.low"),
+        value: stats && stats.low > 0 ? formatSpeed(stats.low) : "—",
+      },
       { label: t("downloadAccel.historyDetail.size"), value: formatHistorySize(item.size) },
       { label: t("downloadAccel.historyDetail.elapsed"), value: formatHistoryElapsed(item.elapsedSec) },
       { label: t("downloadAccel.historyDetail.finishedAt"), value: formatHistoryTime(item.finishedAt) },
       { label: t("downloadAccel.historyDetail.saveDir"), value: item.saveDir },
+      { label: t("downloadAccel.historyDetail.link"), value: item.url },
     ];
     return (
       <Box
@@ -852,22 +930,6 @@ export default function DownloadPage() {
         <Heading size="lg" color={textColor} letterSpacing="-0.01em">
           {t("sidebar.downloadAccelerator")}
         </Heading>
-        <Tooltip label={t("downloadAccel.resetLearnedTip")} hasArrow>
-          <Button
-            ml="auto"
-            size="xs"
-            variant="ghost"
-            color={subTextColor}
-            leftIcon={<RotateCcw size={12} />}
-            onClick={async () => {
-              await invoke("accel_clear_learned").catch(() => {});
-              setResetDone(true);
-              setTimeout(() => setResetDone(false), 2000);
-            }}
-          >
-            {resetDone ? t("downloadAccel.resetLearnedDone") : t("downloadAccel.resetLearned")}
-          </Button>
-        </Tooltip>
       </HStack>
 
       {/* 下载位置：应用内统一配置，浏览器扩展交来的任务也落在这里 */}

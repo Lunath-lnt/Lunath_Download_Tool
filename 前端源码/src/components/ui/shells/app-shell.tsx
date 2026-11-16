@@ -1,9 +1,11 @@
 import { Box, Flex, Text, useColorMode } from "@chakra-ui/react";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { ReactNode } from "react";
 import { useEffect, useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { useThemeColor } from "@/contexts/theme-color-context";
 import { TitleBar } from "@/components/ui/title-bar";
+import { ExitAskDialog } from "@/components/ui/exit-ask-dialog";
 import { WallpaperLayer, BG_BLUR_KEY } from "@/components/ui/wallpaper-layer";
 
 /**
@@ -133,8 +135,38 @@ export function AppShell({ children }: { children: ReactNode }) {
     };
   }, []);
 
+  /**
+   * 托盘菜单导航：后端发 "ldt:navigate"，payload 是字符串路径（如 "/settings"）。
+   * 卸载时 unlisten，避免热更新/卸载后事件打到已销毁的组件上。
+   */
+  useEffect(() => {
+    let unlisten: UnlistenFn | null = null;
+    let cancelled = false;
+
+    listen<string>("ldt:navigate", (event) => {
+      const path = typeof event.payload === "string" ? event.payload.trim() : "";
+      if (path) navigate(path);
+    })
+      .then((fn) => {
+        if (cancelled) {
+          fn();
+          return;
+        }
+        unlisten = fn;
+      })
+      .catch((error) => console.error("监听 ldt:navigate 失败:", error));
+
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [navigate]);
+
   return (
     <>
+      {/* 退出询问弹窗：后端在「每次询问」模式下点关闭按钮时发 ldt:ask-exit */}
+      <ExitAskDialog />
+
       {/* 壁纸层：zIndex 0，内容区在其上 */}
       <WallpaperLayer blur={wallpaperBlur} />
 

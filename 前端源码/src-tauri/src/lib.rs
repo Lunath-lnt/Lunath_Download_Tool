@@ -13,9 +13,11 @@
 pub mod bridge_server;
 pub mod dl_popup;
 pub mod download_accelerator;
+pub mod extension_install;
 pub mod locale;
 pub mod main_window;
 pub mod settings;
+pub mod tray;
 pub mod url_norm;
 
 use tauri::Manager;
@@ -80,6 +82,12 @@ pub fn run() {
                 }
             });
 
+            // 托盘：无条件创建。用户把「退出时」设成「最小化到托盘」后，
+            // 没有托盘就再也叫不回窗口；静默启动也必须先有托盘入口。
+            if let Err(e) = tray::init(app.handle()) {
+                log::warn!("[tray] 创建托盘失败: {e}");
+            }
+
             // 静默启动（开机自启 --silent）：不弹主窗口，只在后台跑桥接服务与下载。
             // 需要显式开窗口时，用户再点托盘图标或直接运行程序。
             let silent = settings::is_silent_mode();
@@ -127,6 +135,7 @@ pub fn run() {
             dl_popup::accel_popup_open,
             dl_popup::accel_popup_close,
             dl_popup::accel_progress_mode_set,
+            dl_popup::accel_popup_timing,
             // ── 浏览器扩展桥接 ──
             bridge_server::bridge_get_port,
             bridge_server::bridge_set_port,
@@ -141,6 +150,12 @@ pub fn run() {
             settings::is_silent_mode,
             settings::get_ui_language,
             settings::set_ui_language,
+            settings::get_exit_behavior,
+            settings::set_exit_behavior,
+            main_window::resolve_exit_choice,
+            // ── 浏览器扩展 ──
+            extension_install::install_browser_extension,
+            extension_install::extension_status,
         ])
         .build(tauri::generate_context!())
         .expect("启动 Lunath Download Tool 失败")

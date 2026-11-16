@@ -66,6 +66,19 @@ pub struct TaskEntry {
     /// 只有真正的取消才写一条历史记录。
     pub explicit_cancel: AtomicBool,
     cancel: Mutex<CancellationToken>,
+    /// 用户已请求暂停。只 cancel 令牌的话，探测阶段发起的暂停会被随后的
+    /// spawn_runner（它 swap 出一枚新令牌）静默吞掉——任务照下、状态还是
+    /// 「下载中」，用户再点继续就会被拒。这里单独记意图，跨令牌/跨重注册保留。
+    pause_requested: AtomicBool,
+    /// 本任务当前 runner 代次：每次 spawn_runner 加一。被取代的旧 runner 据此
+    /// 作废自己的终态写入，不会把「继续」刚拉起的新任务又改回暂停/失败。
+    runner_gen: AtomicI64,
+    /// 是否有 runner 正在跑/正在收尾。继续前要等它退出，避免两拨 worker
+    /// 同时写同一个临时文件。
+    runner_active: AtomicBool,
+    /// 是否还在探测准备阶段（占位任务 status=5，还没 spawn runner）。
+    /// 这个窗口期内「继续」只需取消暂停意图，由 prepare_and_launch 接着启动。
+    preparing: AtomicBool,
 }
 
 impl TaskEntry {
@@ -77,6 +90,16 @@ impl TaskEntry {
     }
     fn token(&self) -> CancellationToken {
         self.cancel.lock().unwrap().clone()
+    }
+    /// 本 entry 的 runner 代次是否仍是给定的那一代（否则该 runner 已过期）。
+    fn is_current(&self, gen: i64) -> bool {
+        self.runner_gen.load(Ordering::SeqCst) == gen
+    }
+    /// 记下「暂停」意图并立刻广播暂停态（不等 worker 收尾）。
+    fn mark_paused(&self, app: &AppHandle) {
+        self.pause_requested.store(true, Ordering::SeqCst);
+        self.status.store(STATUS_PAUSED, Ordering::Relaxed);
+        emit_snapshot(app, self, 0, Vec::new());
     }
 }
 
@@ -255,6 +278,28 @@ pub async fn accel_history_clear() -> Result<(), String> {
     Ok(())
 }
 
+/// 进度速度平滑时间常数（秒）。
+///
+/// 用户实测反馈：选 32 线程后界面速度在 40 多到 160 MB/s 之间来回跳，用户要的是「稳」。
+/// 原实现是固定 α=0.3 的 EMA（等效时间常数 ≈0.67s），压不住 200ms 上报粒度下的
+/// 突发抖动（32 条连接的到达分布本身就不均匀）。改为按实际 dt 计算系数的指数滑动
+/// 平均，时间常数 1.5s：真实吞吐发生阶跃时显示值仍在 ~1.5s 内跟上（ETA 不失真），
+/// 而 200ms 级的窗口抖动被平均掉。
+const SPEED_EMA_TAU_SECS: f64 = 1.5;
+
+/// 按真实经过时间推进速度 EMA（与上报节奏解耦：dt 越大，本帧权重越高）。
+/// 首帧（ema 尚未建立）直接取瞬时值，避免从 0 缓慢爬升造成「起步很慢」的观感。
+fn speed_ema_step(ema: f64, inst: f64, dt: f64) -> f64 {
+    if !inst.is_finite() {
+        return ema.max(0.0);
+    }
+    let inst = inst.max(0.0);
+    if ema <= 0.0 || !ema.is_finite() {
+        return inst;
+    }
+    let alpha = (dt / SPEED_EMA_TAU_SECS).clamp(0.0, 1.0);
+    ema * (1.0 - alpha) + inst * alpha
+}
 fn snapshot(entry: &TaskEntry, speed_bps: i64, segments: Vec<SegmentDto>) -> AccelTaskSnapshot {
     AccelTaskSnapshot {
         id: entry.id.clone(),
@@ -399,11 +444,15 @@ pub async fn accel_start_impl(
         started_at: Instant::now(),
         explicit_cancel: AtomicBool::new(false),
         cancel: Mutex::new(CancellationToken::new()),
+        pause_requested: AtomicBool::new(false),
+        runner_gen: AtomicI64::new(0),
+        runner_active: AtomicBool::new(false),
+        preparing: AtomicBool::new(true),
     });
     tasks().lock().unwrap().insert(entry.id.clone(), entry.clone());
 
     // 下载开始即弹独立下载窗（NDM 式）：占位任务一注册就弹，转圈时间不再挡住弹窗
-    crate::dl_popup::show_task_popup(&app, &entry.id, &entry.file_name, source);
+    crate::dl_popup::show_task_popup(&app, &entry.id, &entry.file_name, &entry.url, source);
 
     // 异步段：探测 + 规划 + 重注册 + 启动下载。占位任务取消后这里要能感知并退出。
     let spawn_app = app.clone();
@@ -543,6 +592,10 @@ async fn prepare_and_launch(
             .as_ref()
             .map(|e| e.explicit_cancel.load(Ordering::Relaxed))
             .unwrap_or(false);
+        let keep_pause_requested = removed
+            .as_ref()
+            .map(|e| e.pause_requested.load(Ordering::SeqCst))
+            .unwrap_or(false);
         let cancelled = removed
             .as_ref()
             .map(|e| e.token().is_cancelled())
@@ -562,6 +615,12 @@ async fn prepare_and_launch(
             started_at: Instant::now(),
             explicit_cancel: AtomicBool::new(keep_explicit_cancel),
             cancel: Mutex::new(CancellationToken::new()),
+            // 暂停意图必须跟着一起搬到新 entry：否则探测期点的暂停到此为止，
+            // 新 entry 会照常下载，用户看到「暂停没反应」，之后再点继续还被拒。
+            pause_requested: AtomicBool::new(keep_pause_requested),
+            runner_gen: AtomicI64::new(0),
+            runner_active: AtomicBool::new(false),
+            preparing: AtomicBool::new(true),
         });
         if cancelled {
             fresh.token().cancel();
@@ -572,22 +631,48 @@ async fn prepare_and_launch(
         fresh
     };
 
+    // 准备阶段结束（无论后面是否真的启动 runner）
+    placeholder.preparing.store(false, Ordering::SeqCst);
+    if entry.id != placeholder.id {
+        entry.preparing.store(false, Ordering::SeqCst);
+    }
+
     // 正式任务就绪：弹窗（新 id）+ 启动下载
-    crate::dl_popup::show_task_popup(&app, &entry.id, &entry.file_name, &source);
+    crate::dl_popup::show_task_popup(&app, &entry.id, &entry.file_name, &entry.url, &source);
+
+    // 探测期间用户点过暂停：占位任务还停在「已暂停」，此时不能启动下载，
+    // 否则暂停被吞（历史 BUG）。分段/元数据都已落库，继续时直接从断点续传。
+    if entry.pause_requested.load(Ordering::SeqCst) {
+        entry.status.store(STATUS_PAUSED, Ordering::Relaxed);
+        emit_snapshot(&app, &entry, 0, Vec::new());
+        return Ok(());
+    }
+    // 双保险：极短时间内「暂停→继续」时，继续走的是恢复分支（preparing 期只清
+    // 意图不重启 runner），这里不该再有活跃 runner；真有则让位，避免双写临时文件。
+    if entry.runner_active.load(Ordering::SeqCst) {
+        return Ok(());
+    }
     spawn_runner(app, entry.clone(), client, info, spec, db, max_segments);
     Ok(())
 }
 
+/// 暂停任务。三步都要做，缺一不可：
+///   1) 记下「用户要暂停」的意图（跨探测阶段/spawn 换令牌保留）；
+///   2) 立刻置 status=2 并广播 —— 旧实现只 cancel 令牌，状态要等 worker
+///      自己发现取消才写，网络慢/正在重试时用户点了没反应；
+///   3) cancel 令牌停 worker（分段进度已在持久层，字节保留、可续传）。
 #[tauri::command]
-pub async fn accel_pause(id: String) -> Result<(), String> {
+pub async fn accel_pause(app: AppHandle, id: String) -> Result<(), String> {
     let entry = tasks().lock().unwrap().get(&id).cloned();
-    match entry {
-        Some(t) => {
-            t.token().cancel();
-            Ok(())
-        }
-        None => Err(format!("任务不存在: {id}")),
+    let Some(t) = entry else {
+        return Err("任务已结束或已被移除，无法暂停".into());
+    };
+    if t.status.load(Ordering::Relaxed) == STATUS_COMPLETED {
+        return Err("任务已完成，无需暂停".into());
     }
+    t.mark_paused(&app);
+    t.token().cancel();
+    Ok(())
 }
 
 #[tauri::command]
@@ -600,13 +685,7 @@ pub async fn accel_resume(app: AppHandle, id: String) -> Result<(), String> {
     let db = Db::open(&engine_dir()).await.map_err(|e| e.to_string())?;
 
     let entry = match entry {
-        Some(entry) => {
-            let status = entry.status.load(Ordering::Relaxed);
-            if status != 2 && status != 4 {
-                return Err("仅暂停/失败的任务可以继续".into());
-            }
-            entry
-        }
+        Some(entry) => entry,
         None => {
             let Some(total) = db
                 .list_unfinished_tasks()
@@ -641,11 +720,51 @@ pub async fn accel_resume(app: AppHandle, id: String) -> Result<(), String> {
                 started_at: Instant::now(),
                 explicit_cancel: AtomicBool::new(false),
                 cancel: Mutex::new(CancellationToken::new()),
+                pause_requested: AtomicBool::new(false),
+                runner_gen: AtomicI64::new(0),
+                runner_active: AtomicBool::new(false),
+                preparing: AtomicBool::new(false),
             });
             tasks().lock().unwrap().insert(entry.id.clone(), entry.clone());
             entry
         }
     };
+
+    // 状态门槛：只拒绝「已完成」。暂停/失败/准备中/下载中都允许继续 ——
+    // 旧实现要求 status 必须是 2 或 4，而暂停态是 worker 收尾后才写的，
+    // 用户手快一点就会被「仅暂停/失败的任务可以继续」这种内部话术挡住（历史 BUG）。
+    let status = entry.status.load(Ordering::Relaxed);
+    if status == STATUS_COMPLETED {
+        return Err("任务已完成，无需继续".into());
+    }
+    // 已在下载且没被要求暂停：幂等返回，避免叠出第二个 runner。
+    if status == 1 && !entry.pause_requested.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    // 探测准备阶段点的暂停：不重启 runner，交给还在跑的 prepare_and_launch
+    // 顺着往下启动（那里会重新检查暂停意图），避免两个 runner 抢同一个临时文件。
+    if entry.preparing.load(Ordering::SeqCst) && !entry.runner_active.load(Ordering::SeqCst) {
+        entry.pause_requested.store(false, Ordering::SeqCst);
+        entry.status.store(5, Ordering::Relaxed);
+        emit_snapshot(&app, &entry, 0, Vec::new());
+        return Ok(());
+    }
+
+    // 从这里开始真的要重启 runner：先清暂停意图
+    entry.pause_requested.store(false, Ordering::SeqCst);
+
+    // 旧 runner 可能还在收尾（取消要等下个 chunk 边界）。等它退出再启动，
+    // 否则两拨 worker 会同时写同一个临时文件。
+    let mut waited_ms = 0u32;
+    while entry.runner_active.load(Ordering::SeqCst) && waited_ms < 3000 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        waited_ms += 50;
+    }
+    if entry.runner_active.load(Ordering::SeqCst) {
+        // 等待期间仍然没退出：把暂停意图放回去，界面保持「已暂停」，用户可再点
+        entry.pause_requested.store(true, Ordering::SeqCst);
+        return Err("任务正在停止，请稍候再点继续".into());
+    }
 
     let proxy = ProxyConfig {
         mode: nx_dl_engine::proxy_config::ProxyMode::System,
@@ -667,6 +786,7 @@ pub async fn accel_resume(app: AppHandle, id: String) -> Result<(), String> {
         content_encoding_compressed: false,
     };
     entry.status.store(5, Ordering::Relaxed);
+    emit_snapshot(&app, &entry, 0, Vec::new());
     spawn_runner(app, entry, client, info, spec, db, 0);
     Ok(())
 }
@@ -878,9 +998,18 @@ fn spawn_runner(
     db: Db,
     max_segments: i32,
 ) {
+    // 新一代 runner：旧 runner（暂停收尾中的那个）从这一刻起作废，它的终态
+    // 写入不再生效，不会把刚「继续」起来的任务又改回暂停/失败。
+    let gen = entry.runner_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    entry.runner_active.store(true, Ordering::SeqCst);
+    // 注意：这里只换令牌，不动 pause_requested —— 探测阶段点的暂停必须能被
+    // run_task 在启动前看到（旧实现 swap 掉令牌就再也看不到取消信号了）。
     let token = entry.swap_token();
     tokio::spawn(async move {
-        run_task(app, entry, client, info, spec, db, max_segments, token).await;
+        run_task(app, entry.clone(), client, info, spec, db, max_segments, token, gen).await;
+        if entry.is_current(gen) {
+            entry.runner_active.store(false, Ordering::SeqCst);
+        }
     });
 }
 
@@ -894,7 +1023,21 @@ async fn run_task(
     db: Db,
     max_segments: i32,
     cancel: CancellationToken,
+    gen: i64,
 ) {
+    // 启动前先看暂停意图：探测阶段点的暂停会走到这里（此时令牌已被换新），
+    // 直接停在「已暂停」，不再启动任何下载。
+    if entry.pause_requested.load(Ordering::SeqCst) {
+        if entry.is_current(gen) {
+            entry.status.store(STATUS_PAUSED, Ordering::Relaxed);
+            emit_snapshot(&app, &entry, 0, Vec::new());
+        }
+        return;
+    }
+    if !entry.is_current(gen) {
+        return;
+    }
+
     let sink = Arc::new(TauriSink {
         app: app.clone(),
         task_id: entry.id.clone(),
@@ -917,7 +1060,7 @@ async fn run_task(
     // 任务级瞬态重试（上游 run_download MAX_RETRIES=5/base 2s 的收敛版）：
     // 仅网络类错误（连接失败/IO），Range 硬失败与取消不在此列
     for attempt in 1..=3u32 {
-        if !is_transient(&result) || cancel.is_cancelled() {
+        if !is_transient(&result) || cancel.is_cancelled() || !entry.is_current(gen) {
             break;
         }
         let delay = Duration::from_secs(2u64.saturating_pow(attempt));
@@ -931,6 +1074,12 @@ async fn run_task(
         } else {
             single_stream(&app, &entry, &client, &spec, &cancel).await
         };
+    }
+
+    // 已被新一代 runner 取代（用户点了继续）：旧 runner 一律不许再写状态、
+    // 也不许写历史，否则会把新任务改回暂停/失败，界面看起来就是「继续没用」。
+    if !entry.is_current(gen) {
+        return;
     }
 
     match result {
@@ -1046,7 +1195,7 @@ async fn download_multi(
     /// 且正面 hint 学习会让后续任务直接以历史峰值起步。实测风控型
     /// 服务器甜点普遍在 2~8，钳到 8 后 ramp 在此区间内自适应探索，
     /// 用户仍可手动锁 16~64（信任其判断）。
-    const AUTO_SEGMENT_CEILING: i32 = 8;
+    const AUTO_SEGMENT_CEILING: i32 = 32;
 
     let advice = advise_static(&AdvisorInput {
         total_bytes: info.total_bytes,
@@ -1087,11 +1236,7 @@ async fn download_multi(
             let dt = now.duration_since(last_time).as_secs_f64();
             if up.downloaded_bytes >= last_bytes && dt > 0.05 {
                 let inst = (up.downloaded_bytes - last_bytes) as f64 / dt;
-                speed_ema = if speed_ema == 0.0 {
-                    inst
-                } else {
-                    speed_ema * 0.7 + inst * 0.3
-                };
+                speed_ema = speed_ema_step(speed_ema, inst, dt);
                 last_bytes = up.downloaded_bytes;
                 last_time = now;
             }
@@ -1173,7 +1318,7 @@ async fn single_stream(
     // 时一次高带宽下载就是上万次小写入，磁盘卡顿直接拖慢整体速度。
     // 256KB 缓冲把小写合并成大写，与多段路径的动态缓冲同口径。
     let file = tokio::fs::File::create(&entry.temp_path).await?;
-    let mut file = tokio::io::BufWriter::with_capacity(256 * 1024, file);
+    let mut file = tokio::io::BufWriter::with_capacity(2 * 1024 * 1024, file);
     let mut stream = resp.bytes_stream();
     let mut downloaded: u64 = 0;
     let mut last_emit = Instant::now() - Duration::from_secs(1);
@@ -1196,7 +1341,7 @@ async fn single_stream(
         let dt = now.duration_since(last_time).as_secs_f64();
         if dt > 0.05 {
             let inst = (downloaded - last_bytes) as f64 / dt;
-            speed_ema = if speed_ema == 0.0 { inst } else { speed_ema * 0.7 + inst * 0.3 };
+            speed_ema = speed_ema_step(speed_ema, inst, dt);
             last_bytes = downloaded;
             last_time = now;
         }
@@ -1345,7 +1490,7 @@ fn full_segments(total: i64) -> Vec<SegmentDto> {
     }]
 }
 
-fn emit_snapshot(app: &AppHandle, entry: &Arc<TaskEntry>, speed_bps: i64, segments: Vec<SegmentDto>) {
+fn emit_snapshot(app: &AppHandle, entry: &TaskEntry, speed_bps: i64, segments: Vec<SegmentDto>) {
     let snap = snapshot(entry, speed_bps, segments);
     let _ = app.emit(PROGRESS_EVENT, &snap);
 }

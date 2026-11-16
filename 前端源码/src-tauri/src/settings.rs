@@ -9,7 +9,7 @@ use tauri::Manager;
 /// 写锁：前端与后端都可能并发改同一份文件。
 static SETTINGS_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
-fn settings_path(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
+fn settings_path<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<std::path::PathBuf> {
     let dir = app.path().app_data_dir().ok()?;
     Some(dir.join("settings.json"))
 }
@@ -24,7 +24,7 @@ fn parse_settings(content: &str) -> Option<Value> {
 }
 
 /// 读取指定 key 的值。
-pub fn read_settings_value(app: &tauri::AppHandle, key: &str) -> Option<Value> {
+pub fn read_settings_value<R: tauri::Runtime>(app: &tauri::AppHandle<R>, key: &str) -> Option<Value> {
     let path = settings_path(app)?;
     let content = std::fs::read_to_string(path).ok()?;
     let json = parse_settings(&content)?;
@@ -32,7 +32,7 @@ pub fn read_settings_value(app: &tauri::AppHandle, key: &str) -> Option<Value> {
 }
 
 /// 写入指定 key（保留文件中的其它 key）。
-pub fn save_settings_value(app: &tauri::AppHandle, key: &str, value: Value) {
+pub fn save_settings_value<R: tauri::Runtime>(app: &tauri::AppHandle<R>, key: &str, value: Value) {
     #[cfg(target_os = "windows")]
     {
         let _guard = SETTINGS_WRITE_LOCK.lock().unwrap();
@@ -180,5 +180,41 @@ pub fn set_ui_language(app: tauri::AppHandle, lang: String) -> Result<(), String
         _ => return Err(format!("未知语言: {lang}")),
     };
     save_settings_value(&app, "ui_language", Value::String(v));
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 退出行为
+// ---------------------------------------------------------------------------
+
+/// 关闭主窗口时的行为：
+/// - `close`：直接退出程序（默认，与旧版本一致）
+/// - `tray` ：最小化到托盘，进程与下载任务继续跑
+/// - `ask`  ：每次询问，由用户当场决定
+pub const EXIT_BEHAVIORS: [&str; 3] = ["close", "tray", "ask"];
+
+/// 读取退出行为；非法或缺省一律按 `close`。
+pub fn read_exit_behavior<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> String {
+    match read_settings_value(app, "exit_behavior").and_then(|v| v.as_str().map(|s| s.to_string())) {
+        Some(v) if EXIT_BEHAVIORS.contains(&v.as_str()) => v,
+        _ => "close".to_string(),
+    }
+}
+
+/// 前端读取退出行为。
+#[tauri::command]
+pub fn get_exit_behavior(app: tauri::AppHandle) -> String {
+    read_exit_behavior(&app)
+}
+
+/// 前端写入退出行为。
+#[tauri::command]
+pub fn set_exit_behavior(app: tauri::AppHandle, behavior: String) -> Result<(), String> {
+    if !EXIT_BEHAVIORS.contains(&behavior.as_str()) {
+        return Err(format!(
+            "退出行为只能是 close / tray / ask 之一，收到的是「{behavior}」"
+        ));
+    }
+    save_settings_value(&app, "exit_behavior", Value::String(behavior));
     Ok(())
 }

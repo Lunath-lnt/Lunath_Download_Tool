@@ -32,7 +32,6 @@ export function CustomSelect({
   const [dropdownPos, setDropdownPos] = useState<{ top?: number; bottom?: number; left: number; width: number } | null>(null);
   const selectRef = useRef<HTMLDivElement>(null);
   const dropdownRef = useRef<HTMLDivElement>(null);
-  const scrollTopRef = useRef(0);
   
   const textColor = useColorModeValue("gray.700", "#ffffff");
   const iconColor = useColorModeValue("gray.500", "#999999");
@@ -81,54 +80,20 @@ export function CustomSelect({
     }
   }, [isOpen, direction]);
 
-  // Follow scroll container via direct DOM manipulation (no re-render)
+  // 浮层是 createPortal 出来的，跟着页面滚会看起来"钉在屏幕中间不走"。
+  // 打开状态下只要发生任何滚动（含任意内层滚动容器）或窗口尺寸变化，
+  // 立刻收起 —— 点空白处由上面的 mousedown 处理。
   useEffect(() => {
-    if (!isOpen || !selectRef.current) return;
-
-    // Find nearest scrollable ancestor
-    let scrollContainer: HTMLElement | null = selectRef.current.parentElement;
-    while (scrollContainer) {
-      const style = window.getComputedStyle(scrollContainer);
-      if (style.overflowY === "auto" || style.overflowY === "scroll") {
-        break;
-      }
-      scrollContainer = scrollContainer.parentElement;
-    }
-    if (!scrollContainer) return;
-
-    scrollTopRef.current = scrollContainer.scrollTop;
-
-    const onScroll = () => {
-      const el = dropdownRef.current;
-      if (!el || !scrollContainer) return;
-      const offset = scrollTopRef.current - scrollContainer.scrollTop;
-      el.style.transform = `translateY(${offset}px)`;
-    };
-
-    const onResize = () => {
-      const el = dropdownRef.current;
-      if (!el || !selectRef.current || !scrollContainer) return;
-      const rect = selectRef.current.getBoundingClientRect();
-      el.style.transform = "";
-      scrollTopRef.current = scrollContainer.scrollTop;
-      if (direction === "up") {
-        el.style.bottom = `${window.innerHeight - rect.top + 4}px`;
-        el.style.top = "";
-      } else {
-        el.style.top = `${rect.bottom + 4}px`;
-        el.style.bottom = "";
-      }
-      el.style.left = `${rect.left}px`;
-      el.style.width = `${rect.width}px`;
-    };
-
-    scrollContainer.addEventListener("scroll", onScroll);
-    window.addEventListener("resize", onResize);
+    if (!isOpen) return;
+    const close = () => setIsOpen(false);
+    // 捕获阶段能收到所有滚动容器的事件（scroll 不冒泡，但会经过捕获阶段）
+    window.addEventListener("scroll", close, true);
+    window.addEventListener("resize", close);
     return () => {
-      scrollContainer?.removeEventListener("scroll", onScroll);
-      window.removeEventListener("resize", onResize);
+      window.removeEventListener("scroll", close, true);
+      window.removeEventListener("resize", close);
     };
-  }, [isOpen, direction]);
+  }, [isOpen]);
 
   const toggleSelect = useCallback(() => {
     setIsOpen((prev) => !prev);

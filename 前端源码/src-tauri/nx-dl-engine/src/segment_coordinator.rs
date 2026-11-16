@@ -38,7 +38,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -413,7 +413,11 @@ pub fn clear_domain_conn_caps(db: &Db) {
 
 /// 最小拆分阈值的默认/上限值（高速连接 >10 MB/s 时使用）。
 /// 低速连接通过 [`dynamic_min_split_bytes`] 自适应降低此阈值。
-const MIN_SPLIT_BYTES: i64 = 2 * 1024 * 1024; // 2 MB
+///
+/// LunathBox 偏差：上游 2 MB → 1 MB。1 MB 在 10 MB/s 连接上只值 100 ms，
+/// TLS 1.3 握手（1 RTT ≈ 30 ms）占比 <30%，而更早拆分能让空闲 worker
+/// 立刻咬住慢段；实测大文件平均吞吐增益明显高于多出来的握手开销。
+const MIN_SPLIT_BYTES: i64 = 1024 * 1024; // 1 MB
 
 /// 尾部相对阈值分母：`remaining < total / 该值` 视为“接近末尾”。50 = 末尾 2%。
 /// 与绝对阈值 `worker_cap × MIN_SPLIT_BYTES` 以 AND 组合构成 [`is_tail`] 判据。
@@ -453,7 +457,7 @@ const MAX_SEGMENTS: i32 = 64;
 /// LunathBox 偏差（上游 2）：对齐 IDM 的体验——容忍型服务器不必从零爬坡，
 /// 首个评估窗即可观察 4 连接的真实基线；惩罚型服务器由 collapse 回滚
 /// （0.65 判据）+ 域名 cap 记忆兜底，起步即 4 的额外风险有限。
-const RAMP_INITIAL_WORKERS: usize = 8;
+const RAMP_INITIAL_WORKERS: usize = 16;
 
 /// ramp 评估窗口间隔（秒）：每窗口测一次总吞吐，决定扩容/冻结。
 const RAMP_TICK_SECS: u64 = 2;
@@ -527,6 +531,14 @@ const RAMP_COLLAPSE_FACTOR: f64 = 0.75;
 /// （alive >= allowed）时计数，下载尾声 worker 自然退休导致的吞吐下降
 /// 不会误触发。
 const RAMP_SHRINK_STRIKES: u32 = 2;
+
+/// 崩塌回滚所需的连续证据窗数：单窗跌破崩塌线**不足以**判定服务器惩罚——
+/// 同链路其它下载器争抢、本地磁盘写回饱和、系统备份/杀毒扫描都会让窗口吞吐
+/// 腰斩（用户实测：链路满速 156MB/s 的下载在收尾被本地整盘 fsync 风暴拖到
+/// 16.8MB/s，旧逻辑据此把 32 连接回滚到 16，越滚越慢）。回滚必须基于可靠
+/// 证据：连续此数量个【无本地写盘停顿】的窗口都跌破崩塌线，或出现 403/429
+/// 等拒绝类证据。
+const RAMP_COLLAPSE_STRIKES: u32 = 2;
 
 /// 峰值吞吐参照的每窗口衰减系数：约 70 个窗口（2 分钟出头）半衰。
 /// 让持续劣化收缩的参照系跟随近期真实速度，而非被启动瞬间的突发窗口
@@ -783,18 +795,19 @@ const TAIL_MIN_SPLIT_BYTES: i64 = 64 * 1024; // 64 KB
 const PROACTIVE_SPLIT_INTERVAL_SECS: u64 = 2;
 
 /// 默认 BufWriter 容量（低速/小段场景）。
-const BUF_WRITER_CAPACITY_SMALL: usize = 256 * 1024; // 256 KB
-/// 中等段（4-32 MB）使用 512 KB 缓冲区，减少系统调用频率。
-const BUF_WRITER_CAPACITY_MEDIUM: usize = 512 * 1024; // 512 KB
-/// 大段（>32 MB）使用 1 MB 缓冲区，充分利用高速连接。
-const BUF_WRITER_CAPACITY_LARGE: usize = 1024 * 1024; // 1 MB
+const BUF_WRITER_CAPACITY_SMALL: usize = 512 * 1024; // 512 KB
+/// 中等段使用 1 MB 缓冲区，减少系统调用频率。
+const BUF_WRITER_CAPACITY_MEDIUM: usize = 1024 * 1024; // 1 MB
+/// 大段使用 4 MB 缓冲区：NVMe 上 1 MB 一次 write 仍有可观测的系统调用占比，
+/// 4 MB 把它压到噪声级；内存代价按并发段数线性增长（32 段 ≈ 128 MB，可接受）。
+const BUF_WRITER_CAPACITY_LARGE: usize = 4 * 1024 * 1024; // 4 MB
 
 /// 根据段剩余字节数动态选择 BufWriter 容量。
 /// 大段使用更大的缓冲区以减少 write 系统调用频率；
 /// 小段使用较小缓冲区避免内存浪费。
 fn buf_writer_capacity_for_segment(remaining_bytes: i64) -> usize {
-    const THRESHOLD_LARGE: i64 = 32 * 1024 * 1024; // 32 MB
-    const THRESHOLD_MEDIUM: i64 = 4 * 1024 * 1024; //  4 MB
+    const THRESHOLD_LARGE: i64 = 16 * 1024 * 1024; // 16 MB
+    const THRESHOLD_MEDIUM: i64 = 2 * 1024 * 1024; //  2 MB
     if remaining_bytes >= THRESHOLD_LARGE {
         BUF_WRITER_CAPACITY_LARGE
     } else if remaining_bytes >= THRESHOLD_MEDIUM {
@@ -858,6 +871,58 @@ const MIN_SYNC_GAP: Duration = Duration::from_secs(2);
 /// 取值略小于落库周期，保证每个落库周期内至少有一次后台 fsync 可供 worker
 /// 认领（否则 durable 水位长期推不动，DB 偏移滞后于真实进度）。
 const BACKGROUND_SYNC_INTERVAL_SECS: u64 = 2;
+
+/// 覆盖式 fdatasync 的最小间隔（毫秒）——段完成路径的合并刷写窗。
+///
+/// 段完成路径必须拿到一次【起始时刻 >= 自身快照时刻】的 fdatasync，才能把
+/// 段完成态写进 DB（BUG-COORD-FSYNC 不变式）。旧实现让每个完成者亲自 fsync：
+/// 收尾阶段 N 个段几乎同时完成时，N 次整盘 FlushFileBuffers 首尾相接——Windows
+/// 上每次都要把该文件的全部脏页推出，并与其它 worker 的 WriteFile 争用同一文件
+/// 的缓存锁。实测（932MB / 32 段 / 链路满速约 156MB/s 的真实 CDN）：
+///   旧路径：16 连接 146MB/s 起步，扩到 32 连接后窗口跌到 16.8MB/s
+///           （write 相位占 46%），ramp 误判为服务器惩罚并回滚 32 -> 16；
+///   诊断开关 LUNATH_DL_NO_FSYNC=1：同一链路全程 156~159MB/s、write 相位 2%、
+///           再无中途停顿与误回滚。
+/// 现在完成者只把快照登记给后台刷盘器并等待其覆盖，两次整盘刷写之间至少间隔
+/// 本值，同一合并窗内的 N 个并发完成被折叠为 1 次刷写。
+const SYNC_COALESCE_GAP_MS: u64 = 800;
+
+/// 段完成（紧急）票据的最小合并窗（毫秒）。
+///
+/// 完成者必须等这次覆盖式 fsync 才能落库并去接下一段，等待时间直接变成
+/// worker 空闲。尾部剩余字节被拆成许多小段、32 个 worker 分两三波吃完，
+/// 常规 800ms 窗会让每波都白等近一个窗（实测尾部 55MB 花了约 2s）。
+/// 紧急窗缩短到 250ms：同一波内几乎同时完成的段仍会被合并成 1 次刷写，
+/// 而等待上限降到 1/3。
+const SYNC_URGENT_GAP_MS: u64 = 250;
+
+/// 覆盖式刷盘等待上限：超过则退回调用方亲自 fsync——绝不无限等待后台任务
+/// （后台任务被取消、句柄失效或磁盘卡死时仍要保持正确性与前进性）。
+const SYNC_COVER_WAIT: Duration = Duration::from_secs(6);
+
+/// 本地写盘停顿事件的判定阈值（毫秒）。
+///
+/// 单次 write/flush 超过该时长即记一次全局停顿事件；ramp tick 若发现本窗口
+/// 有停顿事件，就拒绝把吞吐下降归因于服务器（不回滚、不收缩）——本地磁盘
+/// 写回/杀毒/备份造成的 IO 阻塞与「服务器按连接掐流」在窗口吞吐上无法区分，
+/// 但前者绝不能触发降并发（越降越慢，正是用户实测到的退化路径）。
+const IO_STALL_THRESHOLD_MS: u128 = 150;
+
+/// 本进程内「单次磁盘写/刷超过 IO_STALL_THRESHOLD_MS」的累计次数。
+///
+/// 由 worker 的写路径在发现慢 IO 时自增，coordinator 的 ramp tick 逐窗读取
+/// 增量，作为「本窗口吞吐下降是否可归因于本地 IO」的确凿证据。
+static IO_STALL_EVENTS: AtomicU64 = AtomicU64::new(0);
+
+/// 记录一次本地写盘停顿事件（worker 写路径调用）。
+fn record_io_stall_event() {
+    IO_STALL_EVENTS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// 读取累计停顿事件数（coordinator 逐窗取增量）。
+fn io_stall_events() -> u64 {
+    IO_STALL_EVENTS.load(Ordering::Relaxed)
+}
 
 /// 全局（单文件级）fdatasync 合并闸。
 ///
@@ -934,6 +999,10 @@ struct SyncTicket {
     /// 后台任务用一个**独立打开**的句柄即可把 worker 写入页缓存的字节刷盘，
     /// 无需共享 worker 的 BufWriter（tokio 的 File 不实现 Clone）。
     path: PathBuf,
+    /// 紧急票据：段完成者在等这次覆盖才能落库继续接活，用更短的合并窗
+    /// （[`SYNC_URGENT_GAP_MS`]）；周期落库水位用常规合并窗
+    /// （[`SYNC_COALESCE_GAP_MS`]）。
+    urgent: bool,
 }
 
 impl FileSyncGate {
@@ -960,23 +1029,49 @@ impl FileSyncGate {
     /// 任务在下一轮醒来时发现无活跃票据即退出（不留常驻线程）。
     fn spawn_background_flusher(&self) {
         let flusher = Arc::clone(&self.flusher);
+        // 合并闸共享状态：后台刷盘成功后把本次刷写的【起始时刻】登记进去，
+        // 等待覆盖式 fsync 的段完成者据此复用（见 SYNC_COALESCE_GAP_MS）。
+        let gate_state = Arc::clone(&self.inner);
+        let notify = Arc::clone(&self.notify);
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(BACKGROUND_SYNC_INTERVAL_SECS));
             ticker.tick().await; // 消费立即触发的第一次 tick
+            // 上一次后台整盘 fdatasync 的起始时刻：两次之间强制间隔
+            // SYNC_COALESCE_GAP_MS，把「段完成风暴」（N 个完成者首尾相接要求
+            // 覆盖式 fsync）折叠为每个合并窗至多一次刷写。
+            let mut last_start: Option<Instant> = None;
             loop {
-                ticker.tick().await;
+                // 有票据立刻醒来（段完成者正在等待覆盖），否则按周期兜底刷写。
+                tokio::select! {
+                    biased;
+                    () = flusher.wake.notified() => {}
+                    _ = ticker.tick() => {}
+                }
+                // 合并窗：期间到达的票据由本轮刷写统一覆盖（fsync 覆盖其起始
+                // 时刻之前的全部写入），故完成者只需等待、无需各自触发整盘刷写。
+                // 有段完成票据在等时用更短的紧急窗（见 SYNC_URGENT_GAP_MS）。
+                if let Some(prev) = last_start {
+                    let urgent_pending = {
+                        let q = flusher.queue.lock().unwrap_or_else(|e| e.into_inner());
+                        q.iter().any(|t| t.urgent)
+                    };
+                    let gap_ms = if urgent_pending {
+                        SYNC_URGENT_GAP_MS
+                    } else {
+                        SYNC_COALESCE_GAP_MS
+                    };
+                    let gap = Duration::from_millis(gap_ms);
+                    let elapsed = prev.elapsed();
+                    if elapsed < gap {
+                        tokio::time::sleep(gap - elapsed).await;
+                    }
+                }
                 // 取出本轮的全部票据（同文件只保留最新的一张）。
                 let tickets = {
                     let mut q = flusher.queue.lock().unwrap_or_else(|e| e.into_inner());
                     std::mem::take(&mut *q)
                 };
                 if tickets.is_empty() {
-                    // 无票据：等新票据到达（带超时以免永久挂起任务）。
-                    tokio::select! {
-                        biased;
-                        () = flusher.wake.notified() => {}
-                        () = tokio::time::sleep(Duration::from_secs(1)) => {}
-                    }
                     continue;
                 }
                 // 同文件只刷最新的那张：较早的快照必然也被覆盖（fsync 覆盖
@@ -996,6 +1091,9 @@ impl FileSyncGate {
                     // 用 spawn_blocking 包裹同步的 File::sync_data，避免占用异步
                     // 运行时线程——后台刷盘不该拖慢同进程的其它 IO。
                     let path = ticket.path.clone();
+                    // my_start 取在 fdatasync 之前：它是覆盖判据的时刻锚点，
+                    // 契约要求它对等待者返回的 S 满足 S >= 等待者的 snap_t。
+                    let my_start = Instant::now();
                     let res = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
                         let f = std::fs::OpenOptions::new().write(true).open(&path)?;
                         f.sync_data()
@@ -1003,6 +1101,14 @@ impl FileSyncGate {
                     .await;
                     match res {
                         Ok(Ok(())) => {
+                            // 关键：把本次刷写的起始时刻登记进合并闸并唤醒等待者。
+                            // 等待覆盖式 fsync 的段完成者据此复用——它们等待的是
+                            // 「某次起始时刻晚于自身快照的 fsync」，本轮刷写恰好满足。
+                            {
+                                let mut st = gate_state.lock().unwrap_or_else(|e| e.into_inner());
+                                st.last_completed_start = Some(my_start);
+                            }
+                            notify.notify_waiters();
                             let mut p = flusher.published.lock().unwrap_or_else(|e| e.into_inner());
                             let e = p.entry(file_id).or_insert(0);
                             // 水位只增不减：只认领已被覆盖的偏移。
@@ -1017,6 +1123,7 @@ impl FileSyncGate {
                             log_info!("[sync-bg] 后台 fdatasync 任务异常: {e}");
                         }
                     }
+                    last_start = Some(my_start);
                 }
             }
         });
@@ -1046,6 +1153,7 @@ impl FileSyncGate {
                 snap_t,
                 offset,
                 path: path.to_path_buf(),
+                urgent: false,
             });
         }
         self.flusher.wake.notify_one();
@@ -1116,6 +1224,75 @@ impl FileSyncGate {
         }
     }
 
+    /// 若已有一次【起始时刻 >= snap_t】的已完成 fdatasync，返回其起始时刻。
+    ///
+    /// 这是合并闸的正确性核心：fdatasync 保证刷入其【起始】之前发起的全部写入，
+    /// 故 S >= snap_t 即已覆盖调用方在 snap_t 之前 flush 进页缓存的全部字节。
+    fn completed_start_covering(&self, snap_t: Instant) -> Option<Instant> {
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match st.last_completed_start {
+            Some(s) if s >= snap_t => Some(s),
+            _ => None,
+        }
+    }
+
+    /// 段完成路径的覆盖式 fdatasync（合并版）。
+    ///
+    /// 契约与 [`Self::sync_covering`] 完全一致（返回的已完成 fsync 起始时刻
+    /// 恒 >= snap_t），但**不亲自发起整盘刷写**：把快照登记给后台合并刷盘器后
+    /// 等待其覆盖。N 个段在同一合并窗内完成时只产生 1 次整盘 fdatasync，而旧
+    /// 路径是 N 次首尾相接的整盘刷写（见 [`SYNC_COALESCE_GAP_MS`] 的实测数据）。
+    ///
+    /// 后台超过 [`SYNC_COVER_WAIT`] 仍未覆盖（任务被取消 / 句柄失效 / 磁盘卡死）
+    /// 时回退为亲自 fsync，保证永不无限等待、持久化语义不降级。
+    async fn sync_covering_coalesced(
+        &self,
+        file: &tokio::fs::File,
+        file_id: u64,
+        path: &Path,
+        snap_t: Instant,
+        offset: i64,
+    ) -> std::io::Result<Instant> {
+        // 诊断开关：见 sync_if_stale 的说明。
+        if std::env::var("LUNATH_DL_NO_FSYNC").is_ok() {
+            return Ok(Instant::now());
+        }
+        // 1) 已有覆盖 snap_t 的完成 fsync → 直接复用（与 sync_covering 同判据）。
+        if let Some(s) = self.completed_start_covering(snap_t) {
+            return Ok(s);
+        }
+        // 2) 登记合并票据（同文件只保留最新一张）并等待后台覆盖。
+        {
+            let mut q = self.flusher.queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.retain(|t| t.file_id != file_id);
+            q.push(SyncTicket {
+                file_id,
+                snap_t,
+                offset,
+                path: path.to_path_buf(),
+                // 段完成：worker 正在等这次覆盖，走紧急合并窗。
+                urgent: true,
+            });
+        }
+        self.flusher.wake.notify_one();
+        let deadline = Instant::now() + SYNC_COVER_WAIT;
+        loop {
+            if let Some(s) = self.completed_start_covering(snap_t) {
+                return Ok(s);
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            // 50ms 兜底以规避 notify TOCTOU（与 sync_if_stale 相同处理）。
+            tokio::select! {
+                biased;
+                () = self.notify.notified() => {}
+                () = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+        }
+        // 3) 兜底：后台未能及时覆盖 → 亲自执行一次覆盖式 fsync（语义与旧路径相同）。
+        self.sync_covering(file, snap_t).await
+    }
     /// 覆盖式 fdatasync：返回的已完成 fdatasync 起始时刻 `S` **必须 ≥ `snap_t`**，
     /// 从而覆盖 `snap_t` 前完成的全部写入（其字节在调用前已落入 OS 页缓存）。
     ///
@@ -2093,12 +2270,21 @@ pub async fn run_coordinated_download(
     // 持续劣化计数：连续 RAMP_SHRINK_STRIKES 个窗口跌破峰值 × RAMP_COLLAPSE_FACTOR
     // 时乘性收缩。吞吐恢复即清零。
     let mut shrink_strikes: u32 = 0;
+    // 崩塌回滚的持续证据计数与观察窗状态（目标规模 / 崩塌前吞吐）。
+    // 单窗崩塌只记一次 strike 并进入观察：连续 RAMP_COLLAPSE_STRIKES 个窗口
+    // 都跌破崩塌线才真正回滚；期间吞吐恢复到崩塌线上即撤销观察。
+    let mut collapse_strikes: u32 = 0;
+    let mut collapse_watch_workers: usize = 0;
+    let mut collapse_watch_baseline: f64 = 0.0;
     // 正面学习：任务内【无拒绝窗口】观察到的最大存活连接数。任务无拒绝
     // 成功完成时作为同域名起步提示落盘（见函数末尾第 9 步）。
     let mut proven_scale: usize = 0;
     // ramp 独立采样窗口（与上方 min_split 采样解耦，互不污染窗口边界）。
     let mut ramp_last_bytes = total_downloaded.load(Ordering::Relaxed);
     let mut ramp_last_time = Instant::now();
+    // 本地写盘停顿事件的窗口基线（逐窗取增量，作为「吞吐下降是否可归因于
+    // 本地 IO」的证据，见 IO_STALL_THRESHOLD_MS）。
+    let mut ramp_last_io_stalls = io_stall_events();
     let mut ramp_interval = tokio::time::interval(Duration::from_secs(RAMP_TICK_SECS));
     ramp_interval.tick().await; // consume the immediate first tick
 
@@ -2927,6 +3113,15 @@ pub async fn run_coordinated_download(
                 ramp_last_bytes = bytes;
                 ramp_last_time = now;
 
+                // 本地写盘停顿证据（本窗口增量）：worker 的单次 write/flush 阻塞
+                // 超过 IO_STALL_THRESHOLD_MS 即计一次。有停顿时本窗口的吞吐下降
+                // 不可归因于服务器 —— 它是本地磁盘/页缓存问题，降并发只会让它更慢。
+                let io_stalls_now = io_stall_events();
+                let io_stalled = io_stalls_now > ramp_last_io_stalls;
+                ramp_last_io_stalls = io_stalls_now;
+                // 本 tick 是否刚消费过扩容评估（避免同一窗口对崩塌重复计数）。
+                let mut collapse_handled_this_tick = false;
+
                 // 性能探针：ramp 窗口采样（默认关闭，零开销）。
                 if crate::perf_probe::enabled() {
                     let sample = crate::perf_probe::RampSample {
@@ -2997,6 +3192,9 @@ pub async fn run_coordinated_download(
                     let remaining = (effective_total_bytes - bytes).max(0);
                     let tail = is_tail(remaining, worker_cap, effective_total_bytes);
                     let mut shrunk_this_tick = false;
+                    // 本 tick 判定的崩塌回滚（目标规模, 崩塌前吞吐, 是否有拒绝证据）。
+                    // 与上面同一变量名区分：这是 tick 级待执行动作。
+                    let mut collapse_rollback: Option<(usize, f64, bool)> = None;
                     if tail {
                         // 丢弃待评估的扩容：清 awaiting_ramp_eval 使下方 collapse
                         // 评估短路（不回滚、不写域名缓存、不改 freeze）。
@@ -3054,44 +3252,54 @@ pub async fn run_coordinated_download(
                                     beneficial_scale = allowed_workers;
                                 }
                                 RampVerdict::Collapse => {
-                                    freeze = FreezeState::Hard;
-                                    let old = allowed_workers;
-                                    allowed_workers = pre_grow_workers.max(1);
-                                    beneficial_scale = beneficial_scale.min(allowed_workers);
-                                    // 多余 worker 完成当前段后经 Done 派工的额度检查
-                                    // 自然退休；进行中的连接与已下数据零丢弃。
-                                    //
-                                    // LunathBox 偏差（上游无条件记忆）：域名 cap 持久化
-                                    // 必须有【服务器拒绝类证据】佐证（403/429 拒绝
-                                    // strike 或连接敏感信号）。纯吞吐崩塌不再写缓存——
-                                    // 瓶颈链路上有其它下载器（IDM/浏览器/另一任务）
-                                    // 争抢时，本任务吞吐同样会骤降，误记低值会让同
-                                    // 域名此后 24h 全部以低并发起步（竞争性塌缩被
-                                    // 当成惩罚性限速永久学习，越用越慢）。
+                                    // 崩塌回滚的可靠证据门槛（见 RAMP_COLLAPSE_STRIKES /
+                                    // IO_STALL_THRESHOLD_MS）：本窗口只登记观察证据，真正
+                                    // 回滚由下方 2d 统一执行（与观察窗确认共用一段逻辑）。
                                     let rejection_backed =
                                         reject_strikes > 0 || conn_sensitive.load(Ordering::Relaxed);
-                                    if rejection_backed {
-                                        record_domain_conn_cap_persist(
-                                            url,
-                                            allowed_workers as i32,
-                                            db,
-                                        );
+                                    collapse_watch_workers =
+                                        collapse_watch_workers.max(pre_grow_workers.max(1));
+                                    if collapse_watch_baseline <= 0.0 {
+                                        collapse_watch_baseline = pre_grow_throughput;
                                     }
-                                    log_info!(
-                                        "[adaptive] task {} ramp collapse rollback: {} -> {} \
-                                         conns, throughput {:.0} -> {:.0} B/s{}",
-                                        task_id,
-                                        old,
-                                        allowed_workers,
-                                        pre_grow_throughput,
-                                        throughput,
-                                        if rejection_backed {
-                                            "（回滚并记入域名上限）".to_string()
+                                    collapse_handled_this_tick = true;
+                                    if io_stalled {
+                                        // 本窗口有本地写盘停顿时序证据 → 判决搁置：不计数、
+                                        // 不回滚，等下个干净窗口重新观察（吞吐下降是本地磁盘
+                                        // 造成的，降并发只会更慢）。
+                                        collapse_strikes = 0;
+                                        freeze = freeze_verdict_next_state(soft_probe_task_used);
+                                        log_info!(
+                                            "[adaptive] task {} collapse 判决搁置：本窗口存在本地写盘停顿\
+                                             （write/flush 单次阻塞 >= {}ms），throughput {:.0} B/s，不回滚",
+                                            task_id,
+                                            IO_STALL_THRESHOLD_MS,
+                                            throughput
+                                        );
+                                    } else {
+                                        collapse_strikes += 1;
+                                        if rejection_backed
+                                            || collapse_strikes >= RAMP_COLLAPSE_STRIKES
+                                        {
+                                            collapse_rollback = Some((
+                                                collapse_watch_workers,
+                                                collapse_watch_baseline,
+                                                rejection_backed,
+                                            ));
                                         } else {
-                                            "（回滚；无拒绝证据，疑似链路争抢，不写域名缓存）"
-                                                .to_string()
+                                            freeze =
+                                                freeze_verdict_next_state(soft_probe_task_used);
+                                            log_info!(
+                                                "[adaptive] task {} ramp collapse 观察窗 {}/{}：throughput \
+                                                 {:.0} -> {:.0} B/s，暂不回滚（回滚需连续证据）",
+                                                task_id,
+                                                collapse_strikes,
+                                                RAMP_COLLAPSE_STRIKES,
+                                                collapse_watch_baseline,
+                                                throughput
+                                            );
                                         }
-                                    );
+                                    }
                                 }
                                 RampVerdict::Freeze => {
                                     // 探索期：起步 hint 已被越过时回滚到扩容前规模
@@ -3143,6 +3351,8 @@ pub async fn run_coordinated_download(
                         peak_throughput = throughput;
                         shrink_strikes = 0;
                     } else if !tail
+                        // 本地写盘停顿窗口不作收缩证据（吞吐下降不可归因于服务器）。
+                        && !io_stalled
                         && should_shrink(
                             throughput,
                             peak_throughput,
@@ -3178,6 +3388,87 @@ pub async fn run_coordinated_download(
                         shrink_strikes = 0;
                     }
 
+                    // 2c. 崩塌观察窗的持续确认：扩容后单窗跌破崩塌线不足以回滚，
+                    //     连续 RAMP_COLLAPSE_STRIKES 个【无本地写盘停顿】的窗口都跌破
+                    //     才构成「服务器惩罚性限速」的可靠证据（见 RAMP_COLLAPSE_STRIKES）。
+                    if collapse_watch_workers > 0 && !collapse_handled_this_tick && !tail {
+                        if io_stalled {
+                            collapse_strikes = 0;
+                            log_info!(
+                                "[adaptive] task {} collapse 观察窗撤销：本窗口存在本地写盘停顿（IO 证据）",
+                                task_id
+                            );
+                        } else if throughput < collapse_watch_baseline * RAMP_COLLAPSE_FACTOR {
+                            collapse_strikes += 1;
+                            if collapse_strikes >= RAMP_COLLAPSE_STRIKES {
+                                collapse_rollback = Some((
+                                    collapse_watch_workers,
+                                    collapse_watch_baseline,
+                                    reject_strikes > 0 || conn_sensitive.load(Ordering::Relaxed),
+                                ));
+                            } else {
+                                log_info!(
+                                    "[adaptive] task {} ramp collapse 观察窗 {}/{}：throughput {:.0} B/s \
+                                     < {:.0} x {:.2}，继续观察",
+                                    task_id,
+                                    collapse_strikes,
+                                    RAMP_COLLAPSE_STRIKES,
+                                    throughput,
+                                    collapse_watch_baseline,
+                                    RAMP_COLLAPSE_FACTOR
+                                );
+                            }
+                        } else {
+                            // 吞吐回到崩塌线上 → 单窗抖动，撤销观察，绝不回滚。
+                            collapse_watch_workers = 0;
+                            collapse_watch_baseline = 0.0;
+                            collapse_strikes = 0;
+                            log_info!(
+                                "[adaptive] task {} 单窗抖动已排除：throughput 回到 {:.0} B/s（高于崩塌线），不回滚",
+                                task_id,
+                                throughput
+                            );
+                        }
+                    }
+
+                    // 2d. 执行崩塌回滚（唯一携带域名缓存写入的路径之一，且仅在有
+                    //     拒绝类证据时写缓存）。
+                    if let Some((target, baseline, rejection_backed)) = collapse_rollback {
+                        freeze = FreezeState::Hard;
+                        let old = allowed_workers;
+                        // 只降不升：观察期间若已发生过收缩，绝不因回滚把额度抬回去。
+                        allowed_workers = target.max(1).min(old);
+                        beneficial_scale = beneficial_scale.min(allowed_workers);
+                        // 多余 worker 完成当前段后经 Done 派工的额度检查自然退休；
+                        // 进行中的连接与已下数据零丢弃。
+                        //
+                        // LunathBox 偏差（上游无条件记忆）：域名 cap 持久化必须有
+                        // 【服务器拒绝类证据】佐证（403/429 拒绝 strike 或连接敏感
+                        // 信号）。纯吞吐崩塌不写缓存——瓶颈链路上有其它下载器
+                        // （IDM/浏览器/另一任务）争抢时本任务吞吐同样会骤降，误记
+                        // 低值会让同域名此后 24h 全部以低并发起步（竞争性塌缩被
+                        // 当成惩罚性限速永久学习，越用越慢）。
+                        if rejection_backed {
+                            record_domain_conn_cap_persist(url, allowed_workers as i32, db);
+                        }
+                        log_info!(
+                            "[adaptive] task {} ramp collapse rollback: {} -> {} \
+                             conns, throughput {:.0} -> {:.0} B/s{}",
+                            task_id,
+                            old,
+                            allowed_workers,
+                            baseline,
+                            throughput,
+                            if rejection_backed {
+                                "（回滚并记入域名上限）".to_string()
+                            } else {
+                                "（回滚；连续窗口证据，无拒绝证据，不写域名缓存）".to_string()
+                            }
+                        );
+                        collapse_strikes = 0;
+                        collapse_watch_workers = 0;
+                        collapse_watch_baseline = 0.0;
+                    }
                     // 3.+4. 补充与扩容（顺序敏感）：先把存活数补齐到当前额度，
                     //    再用【补齐后】的存活数判定扩容/软试探，扩容成功后立刻
                     //    补充新增额度。扩容每 tick 至多一次。
@@ -5215,11 +5506,17 @@ async fn do_segment(
                             }
                             offset = end;
                         }
-                        phase.write_us = phase.write_us.saturating_add(write_started.elapsed().as_micros() as u64);
+                        let write_elapsed = write_started.elapsed();
+                        phase.write_us = phase.write_us.saturating_add(write_elapsed.as_micros() as u64);
                         crate::perf_probe::add_phase(
                             crate::perf_probe::PhaseKind::Write,
-                            write_started.elapsed().as_micros() as u64,
+                            write_elapsed.as_micros() as u64,
                         );
+                        // 本地写盘停顿证据：单次 chunk 写入阻塞超过阈值即记事件，
+                        // ramp tick 据此拒绝把吞吐下降归因于服务器（见 IO_STALL_THRESHOLD_MS）。
+                        if write_elapsed.as_millis() >= IO_STALL_THRESHOLD_MS {
+                            record_io_stall_event();
+                        }
 
                         let len = write_len as i64;
                         seg_downloaded += len;
@@ -5260,11 +5557,17 @@ async fn do_segment(
                         if last_db_save.elapsed().as_secs() >= DB_SAVE_INTERVAL_SECS {
                             let flush_started = Instant::now();
                             file.flush().await?;
-                            phase.flush_us = phase.flush_us.saturating_add(flush_started.elapsed().as_micros() as u64);
+                            let flush_elapsed = flush_started.elapsed();
+                            phase.flush_us = phase.flush_us.saturating_add(flush_elapsed.as_micros() as u64);
                             crate::perf_probe::add_phase(
                                 crate::perf_probe::PhaseKind::Flush,
-                                flush_started.elapsed().as_micros() as u64,
+                                flush_elapsed.as_micros() as u64,
                             );
+                            // 本地写盘停顿证据（同写入路径）：flush 阻塞超过阈值
+                            // 说明页缓存/写回已饱和，窗口吞吐下降不可归因于服务器。
+                            if flush_elapsed.as_millis() >= IO_STALL_THRESHOLD_MS {
+                                record_io_stall_event();
+                            }
                             let snap = seg_downloaded;
                             let snap_t = Instant::now();
                             // 登记快照（非阻塞）→ 后台任务周期性 fsync 并发布水位。
@@ -5332,9 +5635,20 @@ async fn do_segment(
     // 持久化，崩溃/掉电后会留下 "DB 完成但磁盘为 0" 的空洞且通过完整性检查。
     // 合并闸把尾部多段同时完成的 fsync 风暴收敛为少数几次整盘刷。
     // 放在下方 fadvise(DONTNEED) 之前，使已落盘的干净页可被安全丢弃。
+    // 【PERF-FIX-2】覆盖式 fsync 走合并闸：完成者只登记快照并等待后台刷盘器
+    // 覆盖，不再各自发起整盘 FlushFileBuffers。旧路径在收尾阶段产生 N 次首尾
+    // 相接的整盘刷写，把链路满速的下载拖到 16.8MB/s（write 相位占 46%）——
+    // 详见 SYNC_COALESCE_GAP_MS 的实测数据。
+    let flush_started = Instant::now();
     file.flush().await?;
+    // 完成路径的 flush 同样可能被写回饱和阻塞（BufWriter 落 OS 页缓存）。
+    if flush_started.elapsed().as_millis() >= IO_STALL_THRESHOLD_MS {
+        record_io_stall_event();
+    }
     let snap_t = Instant::now();
-    sync_gate.sync_covering(file.get_ref(), snap_t).await?;
+    sync_gate
+        .sync_covering_coalesced(file.get_ref(), file_id, dest, snap_t, seg_downloaded)
+        .await?;
 
     // --- Truncation / short-read detection ---------------------------------
     // 若循环并非因抵达段边界而退出（boundary_reached == false），且未被取消，
@@ -5561,10 +5875,12 @@ mod tests {
     }
 
     /// 绝对阈值用严格 <：恰等于 cap×MIN_SPLIT 判非尾部，减 1 才入尾部。
+    /// 阈值以常量表达，MIN_SPLIT_BYTES 调整（2MB → 1MB）后本测试自动跟随。
     #[test]
     fn is_tail_absolute_boundary_excludes_equal() {
-        assert!(!is_tail(32 * MB, 16, 5600 * MB));
-        assert!(is_tail(32 * MB - 1, 16, 5600 * MB));
+        let abs_threshold = 16 * MIN_SPLIT_BYTES;
+        assert!(!is_tail(abs_threshold, 16, 5600 * MB));
+        assert!(is_tail(abs_threshold - 1, 16, 5600 * MB));
     }
 
     /// 中段真实惩罚（59MB/s→2MB/s、已到 cap、alive==allowed）仍应收缩。
@@ -5937,8 +6253,12 @@ mod tests {
     #[test]
     fn split_no_split_when_too_small() {
         let mut segs = BTreeMap::new();
-        // Segment with only 2MB remaining — below MIN_SPLIT_BYTES.
-        segs.insert(0, make_seg(0, 0, 3_000_000, 1_000_001, SegState::Active));
+        // 段总大小恰比 MIN_SPLIT_BYTES 小 1 字节 —— 低于拆分阈值。
+        // 用常量表达，MIN_SPLIT_BYTES 调整后本测试自动跟随。
+        segs.insert(
+            0,
+            make_seg(0, 0, MIN_SPLIT_BYTES - 2, 0, SegState::Active),
+        );
 
         let mut next_idx = 1;
         let result = try_split_largest(&mut segs, &mut next_idx, MIN_SPLIT_BYTES);

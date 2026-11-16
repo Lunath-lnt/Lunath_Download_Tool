@@ -6,10 +6,15 @@
  * 一个任务一个窗口：标题栏文件名、状态/大小/速度/剩余时间、分段块进度条、
  * 暂停/继续/取消。浏览器扩展交来的任务由后端自动开窗，主窗口不被打扰。
  * 任务被移除（accel-task-removed）时窗口自动关闭。
+ *
+ * 加载速度：后端开窗时注入一层极简骨架（见 src-tauri/src/dl_popup.rs），
+ * WebView 首次绘制就有文件名/来源/状态；本页首帧画好后把骨架撤掉。
+ * 模块求值/挂载/内容/首帧四个时刻都会回报后端打点（accel_popup_timing），
+ * 便于真机量化「窗口出现 → 任务信息可见」。
  */
 
 import { Box, Text, VStack, HStack, Button, IconButton, useColorModeValue } from "@chakra-ui/react";
-import { useEffect, useMemo } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { join } from "@tauri-apps/api/path";
@@ -17,6 +22,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useTranslation } from "react-i18next";
 import { Minus, X, Pause, Play, RotateCcw, Trash2, FileCheck2, FolderOpen, Gauge, FileText } from "lucide-react";
 import { useThemeColor } from "@/contexts/theme-color-context";
+import { explainErrorText } from "@/lib/error-explain";
 import {
   useAccelTasks,
   formatBytes,
@@ -28,6 +34,15 @@ import {
   STATUS_PAUSED,
   STATUS_PREPARING,
 } from "@/lib/accel-shared";
+
+/** 本模块（路由页）被求值的时刻：bundle 已下载、解析并执行到这里 */
+const PAGE_EVAL_AT = Date.now();
+
+/** 撤掉后端注入的加载骨架（撤不掉也无妨，它 12s 后自己也会消失） */
+function dropSkeleton() {
+  const el = document.getElementById("dlp-skel");
+  if (el) el.remove();
+}
 
 function Row({ label, value, valueColor, title }: { label: string; value: string; valueColor?: string; title?: string }) {
   const labelColor = useColorModeValue("gray.500", "gray.400");
@@ -58,7 +73,7 @@ function summarizeUrl(raw: string): string {
   try {
     const u = new URL(raw);
     const last = u.pathname.split("/").filter(Boolean).pop();
-    return last ? `${u.host}/…/${last}` : u.host;
+    return last ? u.host + "/…/" + last : u.host;
   } catch {
     return raw;
   }
@@ -68,10 +83,47 @@ export default function DlPopupPage() {
   const { t } = useTranslation();
   const [params] = useSearchParams();
   const taskId = params.get("id") || "";
+  const urlName = params.get("name") || "";
   const { task, ready, onRemoved } = useAccelTasks(taskId || undefined);
   const { getActiveColor, getHoverColor, getContrastTextColor } = useThemeColor();
   const themeColor = getActiveColor();
   const contrastText = getContrastTextColor();
+
+  // 暂停/继续失败必须让用户看见明文原因（旧实现 catch(() => {}) 全吞了）
+  const [busy, setBusy] = useState<"" | "pause" | "resume">("");
+  const [actionError, setActionError] = useState("");
+
+  // 加载耗时打点：t0 由后端开窗时写进 URL
+  const t0 = Number(params.get("t0") || 0) || 0;
+  const tMount = useMemo(() => Date.now(), []);
+  const timingSent = useRef(false);
+  useEffect(() => {
+    if (!t0) return;
+    void invoke("accel_popup_timing", { id: taskId, phase: "bundle", ms: PAGE_EVAL_AT - t0 }).catch(() => {});
+    void invoke("accel_popup_timing", { id: taskId, phase: "mount", ms: tMount - t0 }).catch(() => {});
+  }, [t0, taskId, tMount]);
+  useEffect(() => {
+    if (!t0 || !task || timingSent.current) return;
+    timingSent.current = true;
+    requestAnimationFrame(() =>
+      requestAnimationFrame(() => {
+        void invoke("accel_popup_timing", { id: taskId, phase: "content", ms: Date.now() - t0 }).catch(() => {});
+      }),
+    );
+  }, [t0, taskId, task]);
+
+  // 首帧画好（真实界面已在屏上）→ 撤掉后端注入的骨架，并记下撤骨架的时刻
+  useEffect(() => {
+    const raf = requestAnimationFrame(() =>
+      requestAnimationFrame(() => {
+        dropSkeleton();
+        if (t0) {
+          void invoke("accel_popup_timing", { id: taskId, phase: "paint", ms: Date.now() - t0 }).catch(() => {});
+        }
+      }),
+    );
+    return () => cancelAnimationFrame(raf);
+  }, [t0, taskId]);
 
   const bg = useColorModeValue("#ffffff", "#1c1e24");
   const cardBg = useColorModeValue("rgba(0,0,0,0.03)", "rgba(255,255,255,0.04)");
@@ -85,6 +137,23 @@ export default function DlPopupPage() {
   const win = useMemo(() => getCurrentWindow(), []);
   const closeWin = () => void win.close();
   const minimizeWin = () => void win.minimize();
+
+  /** 统一动作入口：失败一律翻成明文原因挂到界面上，console 留原文便于排查 */
+  const runAction = useCallback(
+    async (kind: "pause" | "resume" | "cancel" | "open" | "reveal", fn: () => Promise<unknown>) => {
+      if (kind === "pause" || kind === "resume") setBusy(kind);
+      setActionError("");
+      try {
+        await fn();
+      } catch (e) {
+        console.error("[dl-popup] " + kind + " failed:", e);
+        setActionError(explainErrorText(e));
+      } finally {
+        if (kind === "pause" || kind === "resume") setBusy("");
+      }
+    },
+    [],
+  );
 
   // 任务被移除（取消）→ 自动关窗；已完成停留，让用户打开文件
   useEffect(() => {
@@ -122,6 +191,8 @@ export default function DlPopupPage() {
       ? formatEta((task.totalBytes - task.downloadedBytes) / task.speedBps)
       : "--";
   const segs = task?.segments ?? [];
+  // 标题：任务快照还没回来时先用后端写进 URL 的文件名，避免标题栏空着
+  const titleName = task?.fileName || urlName || taskId || "Lunath Download Tool";
 
   const statusText = (() => {
     if (!task) return t("downloadAccel.status.preparing");
@@ -150,6 +221,11 @@ export default function DlPopupPage() {
           ? themeColor
           : "#e8a33d";
 
+  // 准备中也能暂停：后端把暂停意图跨探测阶段保留，不会出现"点了没反应"
+  const canPause =
+    !!task && (task.status === STATUS_DOWNLOADING || task.status === STATUS_PREPARING);
+  const canResume = !!task && (task.status === STATUS_PAUSED || task.status === STATUS_ERROR);
+
   return (
     <Box w="100vw" h="100vh" bg={bg} overflow="hidden" userSelect="none" display="flex" flexDirection="column">
       {/* 自绘标题栏：可拖拽 + 最小化 + 关闭 */}
@@ -173,9 +249,9 @@ export default function DlPopupPage() {
           flex={1}
           isTruncated
           data-tauri-drag-region
-          title={task?.fileName || taskId}
+          title={titleName}
         >
-          {task?.fileName || taskId || "Lunath Download Tool"}
+          {titleName}
         </Text>
         <IconButton
           aria-label="minimize"
@@ -220,8 +296,8 @@ export default function DlPopupPage() {
                 value={
                   task
                     ? task.totalBytes > 0
-                      ? `${formatBytes(task.downloadedBytes)} / ${formatBytes(task.totalBytes)}`
-                      : `${formatBytes(task.downloadedBytes)} · ${t("downloadAccel.popupSizeUnknown")}`
+                      ? formatBytes(task.downloadedBytes) + " / " + formatBytes(task.totalBytes)
+                      : formatBytes(task.downloadedBytes) + " · " + t("downloadAccel.popupSizeUnknown")
                     : "—"
                 }
               />
@@ -235,9 +311,8 @@ export default function DlPopupPage() {
                 label={t("downloadAccel.popupSegments")}
                 value={
                   segs.length > 0 && active
-                    ? `${t("downloadAccel.popupSegmentsCount", { count: segs.length })}${
-                        task?.activeConns ? ` · ${t("downloadAccel.activeConnections")} ≈${task.activeConns}` : ""
-                      }`
+                    ? t("downloadAccel.popupSegmentsCount", { count: segs.length }) +
+                      (task?.activeConns ? " · " + t("downloadAccel.activeConnections") + " ≈" + task.activeConns : "")
                     : segs.length > 0
                       ? t("downloadAccel.popupSegmentsCount", { count: segs.length })
                       : "--"
@@ -250,8 +325,8 @@ export default function DlPopupPage() {
               <Box h="16px" w="100%" bg={trackBg} borderRadius="6px" overflow="hidden" className={task && task.totalBytes <= 0 ? "accel-indeterminate" : undefined}>
                 <Box
                   h="100%"
-                  w={task && task.totalBytes > 0 ? `${pct}%` : "30%"}
-                  background={`linear-gradient(90deg, ${getHoverColor()}, ${themeColor})`}
+                  w={task && task.totalBytes > 0 ? pct + "%" : "30%"}
+                  background={"linear-gradient(90deg, " + getHoverColor() + ", " + themeColor + ")"}
                   transition="width 500ms linear"
                 />
               </Box>
@@ -274,7 +349,7 @@ export default function DlPopupPage() {
                         >
                           <Box
                             h="100%"
-                            w={`${fillPct}%`}
+                            w={fillPct + "%"}
                             bg={themeColor}
                             opacity={done ? 1 : 0.7}
                             transition="width 500ms linear"
@@ -286,33 +361,49 @@ export default function DlPopupPage() {
                 </>
               )}
               <Text fontSize="xs" color={subText} mt={2} textAlign="center">
-                {task && task.totalBytes > 0 ? `${pct.toFixed(1)}%` : t("downloadAccel.popupSizeUnknown")}
+                {task && task.totalBytes > 0 ? pct.toFixed(1) + "%" : t("downloadAccel.popupSizeUnknown")}
               </Text>
             </Box>
 
             </VStack>
             {/* 操作区：固定在窗口底部，不随内容区滚动 */}
+            {actionError && (
+              <Text
+                fontSize="xs"
+                color="#e05a5a"
+                pt={2}
+                title={actionError}
+                noOfLines={3}
+                textAlign="center"
+              >
+                {t("downloadAccel.actionFailed") + "：" + actionError}
+              </Text>
+            )}
             <HStack spacing={3} justify="center" pt={3} px={1} flexShrink={0}>
-              {task && task.status === STATUS_DOWNLOADING && (
+              {canPause && (
                 <Button
                   size="sm"
                   variant="outline"
                   borderColor={borderColor}
                   color={fg}
                   leftIcon={<Pause size={13} />}
-                  onClick={() => void invoke("accel_pause", { id: task.id }).catch(() => {})}
+                  isLoading={busy === "pause"}
+                  loadingText={t("downloadAccel.pausing")}
+                  onClick={() => void runAction("pause", () => invoke("accel_pause", { id: task.id }))}
                 >
                   {t("downloadAccel.pause")}
                 </Button>
               )}
-              {task && (task.status === STATUS_PAUSED || task.status === STATUS_ERROR) && (
+              {canResume && (
                 <Button
                   size="sm"
                   variant="outline"
                   borderColor={borderColor}
                   color={fg}
                   leftIcon={task.status === STATUS_ERROR ? <RotateCcw size={13} /> : <Play size={13} />}
-                  onClick={() => void invoke("accel_resume", { id: task.id }).catch(() => {})}
+                  isLoading={busy === "resume"}
+                  loadingText={t("downloadAccel.resuming")}
+                  onClick={() => void runAction("resume", () => invoke("accel_resume", { id: task.id }))}
                 >
                   {task.status === STATUS_ERROR ? t("downloadAccel.popupRetry") : t("downloadAccel.resume")}
                 </Button>
@@ -325,11 +416,11 @@ export default function DlPopupPage() {
                     color={contrastText}
                     _hover={{ opacity: 0.85 }}
                     leftIcon={<FileCheck2 size={13} />}
-                    onClick={() => {
-                      void join(task.saveDir, task.fileName)
-                        .then((p) => invoke("accel_open_file", { path: p }))
-                        .catch(() => {});
-                    }}
+                    onClick={() =>
+                      void runAction("open", () =>
+                        join(task.saveDir, task.fileName).then((p) => invoke("accel_open_file", { path: p })),
+                      )
+                    }
                   >
                     {t("downloadAccel.openFile")}
                   </Button>
@@ -339,11 +430,11 @@ export default function DlPopupPage() {
                     borderColor={borderColor}
                     color={fg}
                     leftIcon={<FolderOpen size={13} />}
-                    onClick={() => {
-                      void join(task.saveDir, task.fileName)
-                        .then((p) => invoke("accel_reveal_file", { path: p }))
-                        .catch(() => {});
-                    }}
+                    onClick={() =>
+                      void runAction("reveal", () =>
+                        join(task.saveDir, task.fileName).then((p) => invoke("accel_reveal_file", { path: p })),
+                      )
+                    }
                   >
                     {t("downloadAccel.openFolder")}
                   </Button>
@@ -355,7 +446,7 @@ export default function DlPopupPage() {
                   variant="ghost"
                   color="#e05a5a"
                   leftIcon={<Trash2 size={13} />}
-                  onClick={() => void invoke("accel_cancel", { id: task.id }).catch(() => {})}
+                  onClick={() => void runAction("cancel", () => invoke("accel_cancel", { id: task.id }))}
                 >
                   {t("downloadAccel.cancel")}
                 </Button>

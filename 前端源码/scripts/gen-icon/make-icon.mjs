@@ -5,6 +5,16 @@
  * 这里按同样的比例**矢量重绘**，而不是直接缩放位图 ——
  * 16px 到 512px 都能保持边缘干净，位图缩到 16px 会糊成一团。
  *
+ * 覆盖的图标位（全部同一母版，改一处全跟着变）：
+ *   - src-tauri/icons/icon.ico        16/20/24/32/40/48/64/96/128/256 十档
+ *     （Windows 任务栏在 100%~500% 缩放下会挑 16/20/24/32/40/48/64/96/128/256，
+ *      缺哪一档就由系统拉伸替代，任务栏就糊）
+ *   - src-tauri/icons/*.png           Tauri 窗口/打包用
+ *   - src-tauri/icons/Square*.png     Windows 商店图标系列
+ *   - public/icon.png                 界面「关于」页
+ *   - public/favicon-32.png           页面图标
+ *   - installer-nsis/installer.ico    安装程序 / 卸载程序（与主程序同一母版）
+ *
  * 用法: node scripts/gen-icon/make-icon.mjs
  */
 import fs from "node:fs";
@@ -12,8 +22,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const OUT = path.resolve(HERE, "..", "..", "src-tauri", "icons");
-const PUBLIC = path.resolve(HERE, "..", "..", "public");
+const ROOT = path.resolve(HERE, "..", "..");
+const OUT = path.join(ROOT, "src-tauri", "icons");
+const PUBLIC = path.join(ROOT, "public");
+const NSIS = path.join(ROOT, "installer-nsis");
 
 /**
  * 图标主体：向下箭头 + 底部托盘（U 形）。
@@ -40,56 +52,66 @@ function svg(size, { fg = "#000000", bg = null } = {}) {
 </svg>`;
 }
 
-const sizes = [32, 64, 128, 256, 512];
-fs.mkdirSync(OUT, { recursive: true });
-fs.mkdirSync(PUBLIC, { recursive: true });
-
 const sharp = (await import("sharp")).default;
-
-for (const s of sizes) {
-  const png = await sharp(Buffer.from(svg(s)), { density: 384 })
+const render = (s, opts) =>
+  sharp(Buffer.from(svg(s, opts)), { density: 384 })
     .resize(s, s, { fit: "contain", background: { r: 0, g: 0, b: 0, alpha: 0 } })
     .png()
     .toBuffer();
+
+/** 把若干 PNG 打包成多尺寸 ICO（PNG 压缩的 ICO，Vista 以后全支持）。 */
+async function buildIco(sizes, outPath) {
+  const pngs = await Promise.all(sizes.map((s) => render(s)));
+  const header = Buffer.alloc(6 + 16 * pngs.length);
+  header.writeUInt16LE(0, 0);            // reserved
+  header.writeUInt16LE(1, 2);            // type = icon
+  header.writeUInt16LE(pngs.length, 4);  // count
+  let off = header.length;
+  pngs.forEach((p, i) => {
+    const e = 6 + i * 16;
+    const d = sizes[i] >= 256 ? 0 : sizes[i];
+    header.writeUInt8(d, e);             // width（256 记 0）
+    header.writeUInt8(d, e + 1);         // height
+    header.writeUInt8(0, e + 2);         // 调色板数
+    header.writeUInt8(0, e + 3);         // reserved
+    header.writeUInt16LE(1, e + 4);      // planes
+    header.writeUInt16LE(32, e + 6);     // bpp
+    header.writeUInt32LE(p.length, e + 8);
+    header.writeUInt32LE(off, e + 12);
+    off += p.length;
+  });
+  fs.writeFileSync(outPath, Buffer.concat([header, ...pngs]));
+}
+
+fs.mkdirSync(OUT, { recursive: true });
+fs.mkdirSync(PUBLIC, { recursive: true });
+fs.mkdirSync(NSIS, { recursive: true });
+
+// ── Tauri 打包用 PNG ──
+const sizes = [32, 64, 128, 256, 512];
+for (const s of sizes) {
+  const png = await render(s);
   const name = s === 256 ? "128x128@2x.png" : s === 512 ? "icon.png" : `${s}x${s}.png`;
   fs.writeFileSync(path.join(OUT, name), png);
   console.log("生成", name, `${s}x${s}`);
 }
 
-// 界面用的图标：白底黑标（对齐原图），另出一份黑底白标给深色界面用
-const uiLight = await sharp(Buffer.from(svg(256, { fg: "#000000", bg: "#ffffff" })), { density: 384 })
-  .resize(256, 256).png().toBuffer();
-fs.writeFileSync(path.join(PUBLIC, "icon.png"), uiLight);
-console.log("生成 public/icon.png (白底黑标)");
+// ── 界面用图标：白底黑标（对齐原图）──
+fs.writeFileSync(path.join(PUBLIC, "icon.png"), await render(256, { fg: "#000000", bg: "#ffffff" }));
+console.log("生成 public/icon.png (白底黑标 256)");
+fs.writeFileSync(path.join(PUBLIC, "favicon-32.png"), await render(32, { fg: "#000000", bg: "#ffffff" }));
+console.log("生成 public/favicon-32.png (白底黑标 32)");
 
-// ICO：16/32/48/64/128/256
-const icoSizes = [16, 32, 48, 64, 128, 256];
-const pngs = await Promise.all(
-  icoSizes.map((s) => sharp(Buffer.from(svg(s)), { density: 384 })
-    .resize(s, s, { fit: "contain", background: { r: 0, g: 0, b: 0, alpha: 0 } })
-    .png().toBuffer())
-);
-const header = Buffer.alloc(6 + 16 * pngs.length);
-header.writeUInt16LE(0, 0);
-header.writeUInt16LE(1, 2);
-header.writeUInt16LE(pngs.length, 4);
-let off = header.length;
-pngs.forEach((p, i) => {
-  const e = 6 + i * 16;
-  header.writeUInt8(icoSizes[i] === 256 ? 0 : icoSizes[i], e);
-  header.writeUInt8(icoSizes[i] === 256 ? 0 : icoSizes[i], e + 1);
-  header.writeUInt8(0, e + 2);
-  header.writeUInt8(0, e + 3);
-  header.writeUInt16LE(1, e + 4);
-  header.writeUInt16LE(32, e + 6);
-  header.writeUInt32LE(p.length, e + 8);
-  header.writeUInt32LE(off, e + 12);
-  off += p.length;
-});
-fs.writeFileSync(path.join(OUT, "icon.ico"), Buffer.concat([header, ...pngs]));
-console.log("生成 icon.ico");
+// ── ICO：任务栏在 100%~500% 缩放下会挑这十档 ──
+const icoSizes = [16, 20, 24, 32, 40, 48, 64, 96, 128, 256];
+await buildIco(icoSizes, path.join(OUT, "icon.ico"));
+console.log("生成 icon.ico", icoSizes.join("/"));
 
-// Windows 商店图标系列
+// 安装程序与卸载程序用同一母版（NSIS 需要独立文件，避免路径耦合）
+await buildIco(icoSizes, path.join(NSIS, "installer.ico"));
+console.log("生成 installer-nsis/installer.ico");
+
+// ── Windows 商店图标系列 ──
 const storeTargets = [
   ["Square30x30Logo.png", 30], ["Square44x44Logo.png", 44],
   ["Square71x71Logo.png", 71], ["Square89x89Logo.png", 89],
@@ -98,10 +120,7 @@ const storeTargets = [
   ["Square310x310Logo.png", 310], ["StoreLogo.png", 50],
 ];
 for (const [name, s] of storeTargets) {
-  const png = await sharp(Buffer.from(svg(s)), { density: 384 })
-    .resize(s, s, { fit: "contain", background: { r: 0, g: 0, b: 0, alpha: 0 } })
-    .png().toBuffer();
-  fs.writeFileSync(path.join(OUT, name), png);
+  fs.writeFileSync(path.join(OUT, name), await render(s));
 }
 console.log("生成商店图标", storeTargets.length, "个");
 console.log("完成");

@@ -81,10 +81,24 @@ export default function AboutPage() {
           分发本项目或其修改版本时，请保留 LICENSE 文件与本说明。
         </Text>
         <Text fontSize="12px" color={subTextColor} lineHeight="1.7" mt={2}>
-          下载引擎中的部分文件源自第三方开源项目 FluxDown（AGPL-3.0），
-          这些文件在源码头部保留原始许可声明，并按其许可条款继续授权。
-          完整清单见仓库根目录的《版权与开源许可说明.md》。
+          SPDX 标识：<b>GPL-3.0-only</b>。许可全文在安装目录的 LICENSE 与
+          LICENSES/GPL-3.0.txt（与 gnu.org 官方文本逐字一致）。
         </Text>
+        <Text fontSize="12px" color={subTextColor} lineHeight="1.7" mt={2}>
+          下载引擎中的部分文件源自第三方开源项目 FluxDown（AGPL-3.0-only），
+          这些文件在源码头部保留原始许可声明，并按其许可条款继续授权；
+          AGPL-3.0 全文见 LICENSES/AGPL-3.0.txt，逐项清单见 NOTICE。
+        </Text>
+        <Box borderTop="1px solid" borderColor={divider} mt={3} pt={3}>
+          <Text fontSize="12px" color={subTextColor} lineHeight="1.7">
+            <b>最终用户使用协议</b>：安装目录 文档/使用协议.txt（十五条，含许可授予、
+            合法使用限制、免责声明与责任限制）。协议与 GPL-3.0 全文冲突时，以许可全文为准。
+          </Text>
+          <Text fontSize="12px" color={subTextColor} lineHeight="1.7" mt={2}>
+            本软件按「按原样」提供，不附带任何明示或默示担保；
+            请仅用于合法用途，下载你有权获取的内容。
+          </Text>
+        </Box>
       </Panel>
     </VStack>
   );

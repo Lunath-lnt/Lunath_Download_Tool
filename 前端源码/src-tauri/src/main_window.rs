@@ -3,7 +3,8 @@
 //! 与设置项共用 settings.json 的 `main-window` 键（保留其它 key）：
 //! 关闭/退出时保存位置与客户区尺寸，下次启动恢复。
 
-use tauri::{AppHandle, Manager, Runtime};
+use std::sync::atomic::{AtomicU64, Ordering};
+use tauri::{AppHandle, Emitter, Manager, Runtime};
 
 /// 读取保存的主窗口位置（物理坐标）。
 pub fn read_saved_position<R: Runtime>(app: &AppHandle<R>) -> Option<(i32, i32)> {
@@ -166,7 +167,47 @@ pub fn enforce_min_size<R: Runtime>(app: &AppHandle<R>) {
     }
 }
 
-/// 主窗口接线：关闭 → 保存位置并退出（下载器是独立工具，没有托盘常驻）；
+/// 「每次询问」的一次性序号：用户选择 / 超时兜底都要让旧序号失效，
+/// 否则连续点两次关闭会留下一个过期的兜底定时器把窗口藏掉。
+static EXIT_ASK_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// 询问一次「关闭程序还是最小化到托盘」。
+///
+/// 前端监听 `ldt:ask-exit` 弹询问框，用户点完调用 `resolve_exit_choice`。
+/// 8 秒没人应答（例如前端崩了）就按最小化到托盘处理：窗口一定关得掉，
+/// 进程也一定不会变成叫不回来的后台幽灵。
+pub fn request_exit_choice<R: Runtime>(app: &AppHandle<R>) {
+    let generation = EXIT_ASK_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    if app.emit("ldt:ask-exit", ()).is_err() {
+        log::warn!("[exit] 询问事件发不出去，按最小化到托盘处理");
+        crate::tray::hide_main(app);
+        return;
+    }
+    let app2 = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+        if EXIT_ASK_GEN.load(Ordering::SeqCst) == generation {
+            log::info!("[exit] 询问超时无人应答，按最小化到托盘处理");
+            crate::tray::hide_main(&app2);
+        }
+    });
+}
+
+/// 前端回答「每次询问」的结果：`close` 退出程序，`tray` 收进托盘。
+#[tauri::command]
+pub fn resolve_exit_choice(app: AppHandle, action: String) {
+    // 让可能存在的超时兜底失效
+    EXIT_ASK_GEN.fetch_add(1, Ordering::SeqCst);
+    if action == "tray" {
+        log::info!("[exit] 用户选择最小化到托盘");
+        crate::tray::hide_main(&app);
+    } else {
+        log::info!("[exit] 用户选择关闭程序");
+        app.exit(0);
+    }
+}
+
+/// 主窗口接线：关闭 → 按设置的退出行为处理（关闭程序 / 最小化到托盘 / 每次询问）；
 /// 尺寸变化 → 纠正下限。
 pub fn wire_main_window<R: Runtime>(app: &AppHandle<R>) {
     let Some(window) = app.get_webview_window("main") else {
@@ -177,7 +218,17 @@ pub fn wire_main_window<R: Runtime>(app: &AppHandle<R>) {
         tauri::WindowEvent::CloseRequested { api, .. } => {
             save_current_position(win.app_handle());
             api.prevent_close();
-            win.app_handle().exit(0);
+            match crate::settings::read_exit_behavior(win.app_handle()).as_str() {
+                "tray" => {
+                    log::info!("[exit] 退出行为=最小化到托盘");
+                    crate::tray::hide_main(win.app_handle());
+                }
+                "ask" => request_exit_choice(win.app_handle()),
+                _ => {
+                    log::info!("[exit] 退出行为=关闭程序");
+                    win.app_handle().exit(0);
+                }
+            }
         }
         tauri::WindowEvent::Resized(_) => {
             enforce_min_size(win.app_handle());
