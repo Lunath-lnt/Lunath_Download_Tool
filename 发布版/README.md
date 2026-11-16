@@ -12,7 +12,7 @@
 | `Lunath Download Tool v<版本> 安装程序.exe` | NSIS 标准安装向导，含《最终用户使用协议》与「关于 / 开源许可」页 |
 | `Lunath Download Tool v<版本> 绿色版.zip` | 解压即用，含主程序、浏览器扩展与全部许可文件 |
 
-构建方法见仓库根 `文档/README.md`；一条命令出成品：
+构建方法见仓库根 `README.md`；一条命令出成品：
 
 ```bash
 cd 前端源码
