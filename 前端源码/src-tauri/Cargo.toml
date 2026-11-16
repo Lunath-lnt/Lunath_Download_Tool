@@ -1,0 +1,66 @@
+[package]
+name = "lunath-download-tool"
+version = "1.0.0"
+description = "Lunath Download Tool - 多线程动态分段下载工具"
+authors = ["Lunath"]
+license = "GPL-3.0"
+repository = ""
+edition = "2021"
+rust-version = "1.85"
+
+# 工作区：nx-dl-engine 为独立 crate（edition 2024，承载下载引擎源码，
+# 隔离其 let-chains 等新语法对主工程 edition 的影响）
+[workspace]
+members = ["nx-dl-engine"]
+
+# Tauri v2：custom-protocol 特性决定前端资源是走内嵌 dist 还是开发服务器。
+# `tauri dev` 不启用（走 devUrl），`tauri build` 会自动带上。
+[features]
+custom-protocol = ["tauri/custom-protocol"]
+
+[lib]
+name = "lunath_download_tool_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2.5", features = [] }
+
+[dependencies]
+nx-dl-engine = { path = "nx-dl-engine" }
+tokio-util = { version = "0.7", features = ["io"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+serde = { version = "1.0", features = ["derive"] }
+log = "0.4"
+filetime = "0.2"
+tauri = { version = "2.10", features = ["protocol-asset", "tray-icon", "unstable"] }
+tauri-plugin-log = "2"
+tauri-plugin-shell = "2"
+tauri-plugin-fs = "2"
+tauri-plugin-store = "2"
+tauri-plugin-http = "2"
+tauri-plugin-os = "2"
+tauri-plugin-single-instance = "2"
+reqwest = { version = "0.11", features = ["stream", "json", "blocking", "cookies"] }
+tokio = { version = "1", features = ["full"] }
+futures-util = "0.3"
+dirs = "5.0"
+chrono = "0.4"
+env_logger = "0.11"
+uuid = { version = "1", features = ["v4", "serde"] }
+tauri-plugin-dialog = "2"
+urlencoding = "2.1"
+url = "2"
+axum = "0.7"
+tower-http = { version = "0.5", features = ["cors", "trace"] }
+sha2 = "0.10"
+tauri-plugin-opener = "2"
+tauri-plugin-clipboard-manager = "2"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.52"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
