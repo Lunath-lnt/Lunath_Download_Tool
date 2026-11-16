@@ -129,7 +129,7 @@ copy(path.join(WORKSPACE, "LICENSE"), path.join(STAGE, "LICENSE"));
 copy(path.join(WORKSPACE, "NOTICE"), path.join(STAGE, "NOTICE"));
 copy(path.join(WORKSPACE, "版权与开源许可说明.md"), path.join(STAGE, "版权与开源许可说明.md"));
 copy(path.join(WORKSPACE, "LICENSES"), path.join(STAGE, "LICENSES"));
-copy(path.join(WORKSPACE, "文档", "README.md"), path.join(STAGE, "README.md"));
+copy(path.join(WORKSPACE, "README.md"), path.join(STAGE, "README.md"));
 copy(path.join(WORKSPACE, "文档", "使用协议.md"), path.join(STAGE, "使用协议.txt"));
 copy(
   path.join(WORKSPACE, "文档", `Lunath_Download_Tool_v${VERSION}更新日志.txt`),
@@ -205,7 +205,7 @@ copy(path.join(WORKSPACE, "LICENSE"), path.join(portableDir, "LICENSE"));
 copy(path.join(WORKSPACE, "NOTICE"), path.join(portableDir, "NOTICE"));
 copy(path.join(WORKSPACE, "版权与开源许可说明.md"), path.join(portableDir, "版权与开源许可说明.md"));
 copy(path.join(WORKSPACE, "LICENSES"), path.join(portableDir, "LICENSES"));
-copy(path.join(WORKSPACE, "文档", "README.md"), path.join(portableDir, "README.md"));
+copy(path.join(WORKSPACE, "README.md"), path.join(portableDir, "README.md"));
 copy(path.join(STAGE, "使用协议.txt"), path.join(portableDir, "使用协议.txt"));
 copy(path.join(WORKSPACE, "文档", `Lunath_Download_Tool_v${VERSION}更新日志.txt`), path.join(portableDir, "更新日志.txt"));
 
