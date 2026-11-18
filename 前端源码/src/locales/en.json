@@ -191,7 +191,6 @@
     "extVerifyTitle": "Verification",
     "extVerifyOk": "All checks passed",
     "extVerifyPartial": "Partially passed",
-    "extReused": "Same version intact, rewrite skipped",
     "extManualBtn": "Manual install (open extensions page)",
     "extManualOpened": "Opened the {{browser}} extensions page; folder path copied",
     "extManualCopied": "Folder path copied; open the extensions page manually",
@@ -223,18 +222,7 @@
     "guideStep5": "Connect the extension to the desktop app",
     "guideStep5Desc": "Open Lunath Download Tool (or Lunath Box), click the extension icon in the browser toolbar — it shows \"Connected\". Browser downloads are then handed to the desktop downloader automatically.",
     "guideClose": "Close",
-    "guideAutoTitle": "Automatic preparation (already running)",
-    "guideAutoStep1": "Extract the built-in extension to a deep folder in the program directory (and open it)",
-    "guideAutoStep2": "Copy the extension folder path to clipboard",
-    "guideAutoStep3": "Open the browser extensions page",
-    "guideAutoPending": "Waiting",
-    "guideAutoRunning": "Running…",
-    "guideAutoDone": "Done",
-    "guideAutoFailed": "Failed — retry manually",
-    "guideRetryCopy": "Copy path again",
-    "guideExportDesktop": "Export guide to Desktop",
-    "guideFinishBtn": "Done, open the downloader",
-    "guideConnected": "Extension connected — download takeover is active"
+    "guideExportDesktop": "Export guide to Desktop"
   },
   "speedLimit": {
     "unlimited": "Unlimited",

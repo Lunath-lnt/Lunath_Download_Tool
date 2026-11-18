@@ -495,14 +495,29 @@ fn update_xml_text(ext_id: &str, port: u16) -> String {
 }
 
 /// 期望的 CRX 字节（同一密钥 + 同一版本 + 同一内嵌资源 → 字节级可复现）。
+///
+/// 结果进程内缓存：状态页每 5 秒轮询一次，重复打包+RSA 签名纯属浪费 CPU。
+/// 密钥是机器一次性生成的，版本/资源编译期固定，缓存不会失效；
+/// 仅当密钥文件缺失重建（理论上同进程内不会发生）时无需处理。
 fn expected_crx(app: &tauri::AppHandle) -> Result<(String, Vec<u8>, Vec<u8>), String> {
-    let private_blob = load_or_create_key(app)?;
-    let spki = extension_pack::spki_from_private_blob(&private_blob)
-        .map_err(|e| format!("解析扩展公钥失败：{e}"))?;
-    let ext_id = extension_pack::extension_id(&spki);
-    let zip = extension_pack::build_zip(extension_pack::EXT_FILES);
-    let crx = extension_pack::build_crx(&zip, &spki, &private_blob, &ext_id)?;
-    Ok((ext_id, crx, private_blob))
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<(String, Vec<u8>, Vec<u8>)>> = Mutex::new(None);
+    if let Ok(mut g) = CACHE.lock() {
+        if let Some(cached) = g.as_ref() {
+            return Ok(cached.clone());
+        }
+        let private_blob = load_or_create_key(app)?;
+        let spki = extension_pack::spki_from_private_blob(&private_blob)
+            .map_err(|e| format!("解析扩展公钥失败：{e}"))?;
+        let ext_id = extension_pack::extension_id(&spki);
+        let zip = extension_pack::build_zip(extension_pack::EXT_FILES);
+        let crx = extension_pack::build_crx(&zip, &spki, &private_blob, &ext_id)?;
+        let out = (ext_id, crx, private_blob);
+        *g = Some(out.clone());
+        Ok(out)
+    } else {
+        Err("扩展缓存锁异常".into())
+    }
 }
 
 #[tauri::command]
@@ -824,11 +839,12 @@ pub async fn extension_prepare_manual(app: tauri::AppHandle) -> Result<ManualIns
 
 /// 打开浏览器的扩展管理页（Edge 优先，其次 Chrome）。
 ///
-/// 难点：Edge/Chrome 会忽略命令行里的 `edge://extensions/`（只开空白页），
-/// 且 UIA 直接改地址栏在“窗口刚创建、未获得焦点”时经常失灵。
-/// 所以这里用键盘路径：AppActivate 激活窗口 → Ctrl+L 聚焦地址栏 →
-/// SendKeys 输入 URL 回车，然后用窗口标题回读（「扩展」）确认真的跳过去了；
-/// 失败再退回 UIA Omnibox SetValue。全过程写诊断日志，出问题可追溯。
+/// 用户要求“直接跳转、不要打字机式输入”。实测（2026-11-18）四种外部直达机制
+/// 全部被 Edge 剥成空白页：`microsoft-edge:` 协议、命令行直传 `edge://extensions/`、
+/// rundll32 FileProtocolHandler、explorer 协议转发——Chromium 拦截外部启动的内部地址，
+/// 系统层面没有真直达。这里取系统限制下的唯一“无动画”通道：
+///   开窗口 → 激活一次 → UIA ValuePattern 瞬时写入地址栏值（无逐字输入）→ 一次回车。
+/// 无循环重试、无反复激活、无 SendKeys 逐字输入。
 #[tauri::command]
 pub fn extension_open_manager() -> Result<String, String> {
     let browser = installed_browsers()
@@ -846,84 +862,72 @@ pub fn extension_open_manager() -> Result<String, String> {
     {
         use std::os::windows::process::CommandExt;
 
-        let child = std::process::Command::new(&path)
+        std::process::Command::new(&path)
             .arg("--new-window")
             .arg("about:blank")
             .spawn()
             .map_err(|e| format!("打开 {name} 失败：{e}"))?;
-        // 窗口创建需要时间；太短 AppActivate 找不到句柄，太长用户等得久
-        std::thread::sleep(std::time::Duration::from_millis(2200));
+        std::thread::sleep(std::time::Duration::from_millis(1200));
 
-        const SCRIPT_BODY: &str = r#"$ErrorActionPreference = 'SilentlyContinue'
+        // 脚本只含 ASCII：Edge 已在运行时 spawn 的进程是秒退转发存根，
+        // 不能按 pid 找窗口；改为按标题前缀 about:blank 全局定位我们刚开的窗口。
+        // 导航=UIA 瞬时写地址栏值 + 一次回车，无逐字输入、无循环。
+        const SCRIPT: &str = r#"$ErrorActionPreference = 'SilentlyContinue'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
-$log = "$env:TEMP\ldt-ext-open.log"
-"start url=$env:LDT_EXT_URL pid=$env:LDT_EXT_PID" | Out-File $log -Encoding utf8
-# 「扩展」用 Unicode 码点拼出来，脚本本身保持纯 ASCII，
-# 这样无论 PowerShell 按哪种编码读脚本，标题匹配都不会失效。
-$extWord = [string][char]0x6269 + [char]0x5C55
-$ws = New-Object -ComObject WScript.Shell
-function Try-UiaOmnibox($w) {
-  try {
-    $root = [System.Windows.Automation.AutomationElement]::FromHandle($w.MainWindowHandle)
-    $cond = New-Object System.Windows.Automation.PropertyCondition(
-      [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
-      [System.Windows.Automation.ControlType]::Edit)
-    $edits = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
-    foreach ($e in $edits) {
-      if ($e.Current.ClassName -eq 'OmniboxViewViews') {
-        $vp = $e.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
-        $vp.SetValue($env:LDT_EXT_URL)
-        $e.SetFocus()
-        Start-Sleep -Milliseconds 300
-        $ws.SendKeys('{ENTER}')
-        return $true
-      }
-    }
-  } catch {}
-  return $false
+Add-Type @"
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+public class W {
+  public delegate bool EnumProc(IntPtr h, IntPtr l);
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr l);
+  [DllImport("user32.dll")] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  public static IntPtr FindByPrefix(string prefix) {
+    IntPtr found = IntPtr.Zero;
+    EnumWindows(delegate(IntPtr h, IntPtr l) {
+      var sb = new StringBuilder(256);
+      GetWindowText(h, sb, 256);
+      if (sb.ToString().StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) { found = h; return false; }
+      return true;
+    }, IntPtr.Zero);
+    return found;
+  }
 }
-for ($i = 0; $i -lt 15; $i++) {
-  $w = Get-Process -Id ([int]$env:LDT_EXT_PID) -ErrorAction SilentlyContinue
-  if (-not $w -or $w.MainWindowHandle -eq 0) {
-    $w = Get-Process msedge, chrome -ErrorAction SilentlyContinue |
-         Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+"@
+$ws = New-Object -ComObject WScript.Shell
+$hwnd = [IntPtr]::Zero
+for ($i = 0; $i -lt 20; $i++) {
+  $hwnd = [W]::FindByPrefix('about:blank')
+  if ($hwnd -ne [IntPtr]::Zero) { break }
+  Start-Sleep -Milliseconds 350
+}
+if ($hwnd -eq [IntPtr]::Zero) { exit 3 }
+[void][W]::SetForegroundWindow($hwnd)
+Start-Sleep -Milliseconds 250
+$root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+$cond = New-Object System.Windows.Automation.PropertyCondition(
+  [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+  [System.Windows.Automation.ControlType]::Edit)
+$edits = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
+foreach ($e in $edits) {
+  if ($e.Current.ClassName -eq 'OmniboxViewViews') {
+    $vp = $e.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+    $vp.SetValue($env:LDT_EXT_URL)
+    $e.SetFocus()
+    Start-Sleep -Milliseconds 200
+    $ws.SendKeys('{ENTER}')
+    Start-Sleep -Milliseconds 1300
+    exit 0
   }
-  if ($w -and $w.MainWindowHandle -ne 0) {
-    $act = $ws.AppActivate($w.Id)
-    Start-Sleep -Milliseconds 450
-    # 路径 A：键盘流（Ctrl+L 聚焦地址栏，输入 URL 回车）——不依赖 UIA 内部结构
-    $null = $ws.SendKeys('^l')
-    Start-Sleep -Milliseconds 300
-    $ws.SendKeys("$env:LDT_EXT_URL{ENTER}")
-    Start-Sleep -Milliseconds 1200
-    $wNow = Get-Process -Id $w.Id -ErrorAction SilentlyContinue
-    $title = $wNow.MainWindowTitle
-    "loop=$i act=$act title=[$title]" | Out-File $log -Append -Encoding utf8
-    if ($title -match "$extWord|extensions") { exit 0 }
-    # 路径 B：UIA 直接改地址栏（AppActivate 之后命中率很高）
-    if (Try-UiaOmnibox $wNow) {
-      Start-Sleep -Milliseconds 1200
-      $title2 = (Get-Process -Id $w.Id -ErrorAction SilentlyContinue).MainWindowTitle
-      "uia title=[$title2]" | Out-File $log -Append -Encoding utf8
-      if ($title2 -match "$extWord|extensions") { exit 0 }
-    }
-  } else {
-    "loop=$i nowin" | Out-File $log -Append -Encoding utf8
-  }
-  Start-Sleep -Milliseconds 600
 }
 exit 4
 "#;
 
-        // 脚本落盘成带 BOM 的 UTF-8 临时文件再 -File 执行：
-        // `-Command -`（stdin）在中文系统上按 GBK 解码，含中文的脚本会乱码失效。
         let script_path = std::env::temp_dir().join("ldt-ext-open.ps1");
         let mut bytes = vec![0xEF, 0xBB, 0xBF];
-        bytes.extend_from_slice(SCRIPT_BODY.as_bytes());
+        bytes.extend_from_slice(SCRIPT.as_bytes());
         std::fs::write(&script_path, &bytes).map_err(|e| format!("写打开脚本失败：{e}"))?;
-
-        let log_path = std::env::temp_dir().join("ldt-ext-open.log");
-        let _ = std::fs::write(&log_path, "");
 
         let mut ps = std::process::Command::new("powershell")
             .args([
@@ -935,7 +939,6 @@ exit 4
                 "-File",
                 &script_path.to_string_lossy(),
             ])
-            .env("LDT_EXT_PID", child.id().to_string())
             .env("LDT_EXT_URL", url)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -943,26 +946,19 @@ exit 4
             .creation_flags(0x0800_0000)
             .spawn()
             .map_err(|e| format!("调用 PowerShell 打开扩展页失败：{e}"))?;
-        // 最多等 15 轮 × ~1.5s ≈ 22s；浏览器没起来也不能挂死调用方
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(28);
-        let status = loop {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let ok = loop {
             match ps.try_wait() {
-                Ok(Some(s)) => break Ok(s),
+                Ok(Some(st)) => break st.success(),
                 Ok(None) if std::time::Instant::now() > deadline => {
                     let _ = ps.kill();
-                    break Err("超时".to_string());
+                    break false;
                 }
-                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(200)),
-                Err(e) => break Err(e.to_string()),
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(150)),
+                Err(_) => break false,
             }
         };
-        let ok = match status {
-            Ok(s) => s.success(),
-            Err(_) => false,
-        };
         if !ok {
-            let log = std::fs::read_to_string(&log_path).unwrap_or_default();
-            log::error!("[ext] open_manager failed; diag log: {}", log.trim());
             return Err(format!(
                 "已打开 {name}，但自动跳到扩展页失败。请手动在地址栏输入 {url}"
             ));
@@ -974,7 +970,7 @@ exit 4
         return Err("仅支持 Windows".into());
     }
 
-    log::info!("[ext] opened {} extensions page", name);
+    log::info!("[ext] opened {} extensions page (instant omnibox write)", name);
     Ok(name)
 }
 

@@ -191,7 +191,6 @@
     "extVerifyTitle": "安装核验",
     "extVerifyOk": "全部通过",
     "extVerifyPartial": "部分通过",
-    "extReused": "同版本完整，已跳过重写",
     "extManualBtn": "手动安装（打开扩展页）",
     "extManualOpened": "已打开 {{browser}} 扩展页，路径已复制",
     "extManualCopied": "路径已复制，请手动打开扩展页",
@@ -223,18 +222,7 @@
     "guideStep5": "让扩展连上桌面端",
     "guideStep5Desc": "打开 Lunath Download Tool（或 Lunath Box），点浏览器右上角的扩展图标，弹窗显示「已连接」即接管生效。之后浏览器下载会自动交给桌面下载器。",
     "guideClose": "关闭",
-    "guideAutoTitle": "自动准备（程序已自动执行）",
-    "guideAutoStep1": "解压内置扩展到程序目录的深层文件夹，并打开该文件夹",
-    "guideAutoStep2": "复制扩展文件夹路径到剪贴板",
-    "guideAutoStep3": "打开浏览器扩展管理页",
-    "guideAutoPending": "等待中",
-    "guideAutoRunning": "进行中…",
-    "guideAutoDone": "完成",
-    "guideAutoFailed": "失败，可手动重试",
-    "guideRetryCopy": "重新复制路径",
-    "guideExportDesktop": "释放教程到桌面",
-    "guideFinishBtn": "完成，进入下载器",
-    "guideConnected": "扩展已连接，下载接管已生效"
+    "guideExportDesktop": "释放教程到桌面"
   },
   "speedLimit": {
     "unlimited": "不限速",
