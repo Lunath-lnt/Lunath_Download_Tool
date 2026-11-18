@@ -11,38 +11,8 @@
   .accel-indeterminate > div { animation: none; width: 100% !important; opacity: 0.35; }
 }
 
-/* 自定义字体 */
-@font-face {
-  font-family: "Sinter-Regular";
-  src: url("/fonts/Sinter-Regular.otf") format("opentype");
-  font-weight: normal;
-  font-style: normal;
-  font-display: swap;
-}
-
-@font-face {
-  font-family: "MiSans";
-  src: url("/fonts/MiSansVF.ttf") format("truetype");
-  font-weight: normal;
-  font-style: normal;
-  font-display: swap;
-}
-
-@font-face {
-  font-family: "AiDianFengYaHei";
-  src: url("/fonts/AiDianFengYaHei.ttf") format("truetype");
-  font-weight: normal;
-  font-style: normal;
-  font-display: swap;
-}
-
-@font-face {
-  font-family: "Cubic";
-  src: url("/fonts/Cubic.ttf") format("truetype");
-  font-weight: normal;
-  font-style: normal;
-  font-display: swap;
-}
+/* 自定义字体：仅保留字体文件在源码 assets\fonts\ 备查，不再打进安装包
+   （界面实际使用系统字体，@font-face 从未被任何 font-family 引用，占 33 MB）。 */
 
 /* 思源宋体 Heavy（沉浸式歌词专用） */
 :root {
@@ -139,6 +109,11 @@ body {
   to {
     transform: rotate(360deg);
   }
+}
+
+/* 扩展向导页：步骤「进行中」图标旋转 */
+.ldt-spin {
+  animation: vinylSpin 0.9s linear infinite;
 }
 
 /* MiniMusicPlayer 按钮慢速旋转动画 */
@@ -1144,6 +1119,33 @@ input.lyrics-vol-slider::-webkit-slider-thumb {
   --ldt-dur-fast: 150ms;
   --ldt-dur: 220ms;
   --ldt-dur-slow: 300ms;
+  --ldt-dur-bar: 320ms;
+}
+
+/* ── 进度条：宽度用缓出跟随，不用线性（线性看起来"卡住再跳"）──── */
+.ldt-bar {
+  transition: width var(--ldt-dur-bar) var(--ldt-ease);
+  will-change: width;
+}
+
+/* 进行中的总进度条加一道柔和扫光，表示"在动"，不改变配色 */
+.ldt-progress-active {
+  position: relative;
+  overflow: hidden;
+}
+.ldt-progress-active::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(100deg, transparent 20%, rgba(255, 255, 255, 0.26) 50%, transparent 80%);
+  transform: translateX(-100%);
+  animation: ldt-sheen 1.8s ease-in-out infinite;
+  pointer-events: none;
+}
+@keyframes ldt-sheen {
+  to {
+    transform: translateX(100%);
+  }
 }
 
 /* ── 入场：卡片 / 面板 ───────────────────────────────────── */
@@ -1284,14 +1286,16 @@ textarea:focus-visible,
 @media (prefers-reduced-motion: reduce) {
   .ldt-enter,
   .ldt-stagger,
-  .ldt-pop {
+  .ldt-pop,
+  .ldt-progress-active::after {
     animation: none !important;
   }
   .ldt-card,
   .ldt-button,
   .ldt-nav-item,
   .ldt-input,
-  .ldt-row {
+  .ldt-row,
+  .ldt-bar {
     transition-duration: 1ms !important;
   }
   .ldt-card:hover,
@@ -1306,14 +1310,16 @@ textarea:focus-visible,
 /* 动效档位关掉时（设置项 data-motion="off"）同样静止 */
 :root[data-motion="off"] .ldt-enter,
 :root[data-motion="off"] .ldt-stagger,
-:root[data-motion="off"] .ldt-pop {
+:root[data-motion="off"] .ldt-pop,
+:root[data-motion="off"] .ldt-progress-active::after {
   animation: none !important;
 }
 :root[data-motion="off"] .ldt-card,
 :root[data-motion="off"] .ldt-button,
 :root[data-motion="off"] .ldt-nav-item,
 :root[data-motion="off"] .ldt-input,
-:root[data-motion="off"] .ldt-row {
+:root[data-motion="off"] .ldt-row,
+:root[data-motion="off"] .ldt-bar {
   transition-duration: 1ms !important;
 }
 :root[data-motion="off"] .ldt-card:hover,

@@ -14,10 +14,12 @@ pub mod bridge_server;
 pub mod dl_popup;
 pub mod download_accelerator;
 pub mod extension_install;
+pub mod extension_pack;
 pub mod locale;
 pub mod main_window;
 pub mod settings;
 pub mod tray;
+pub mod tutorial;
 pub mod url_norm;
 
 use tauri::Manager;
@@ -88,6 +90,14 @@ pub fn run() {
                 log::warn!("[tray] 创建托盘失败: {e}");
             }
 
+            // 断点续传（被动）：启动后自动接续上次没下完的任务。
+            // 静默启动也跑 —— 开机自启的意义就是接着下。
+            let resume_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+                download_accelerator::auto_resume_unfinished(resume_app).await;
+            });
+
             // 静默启动（开机自启 --silent）：不弹主窗口，只在后台跑桥接服务与下载。
             // 需要显式开窗口时，用户再点托盘图标或直接运行程序。
             let silent = settings::is_silent_mode();
@@ -105,7 +115,21 @@ pub fn run() {
                 let _ = win.unminimize();
             }
             main_window::ensure_visible_geometry(app.handle());
-            if let Some(win) = app.get_webview_window(APP_LABEL) {
+
+            // 错峰启动（--startup-delay N）：开机后先让桌面起来，等 N 秒再露面。
+            // 托盘已经创建，用户想立刻用可以点托盘图标。
+            let delay = settings::startup_delay_secs();
+            if delay > 0 {
+                log::info!("[BOOT] 错峰启动：{delay} 秒后显示主窗口");
+                let win_app = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+                    if let Some(win) = win_app.get_webview_window(APP_LABEL) {
+                        let _ = win.show();
+                        let _ = win.set_focus();
+                    }
+                });
+            } else if let Some(win) = app.get_webview_window(APP_LABEL) {
                 let _ = win.show();
                 let _ = win.set_focus();
             }
@@ -145,6 +169,7 @@ pub fn run() {
             settings::get_autostart,
             settings::set_autostart,
             settings::get_autostart_silent,
+            settings::get_autostart_delay,
             settings::get_keep_open_after_download,
             settings::set_keep_open_after_download,
             settings::is_silent_mode,
@@ -154,8 +179,14 @@ pub fn run() {
             settings::set_exit_behavior,
             main_window::resolve_exit_choice,
             // ── 浏览器扩展 ──
-            extension_install::install_browser_extension,
             extension_install::extension_status,
+            extension_install::extension_install,
+            extension_install::extension_verify,
+            extension_install::extension_set_takeover,
+            extension_install::extension_prepare_manual,
+            extension_install::extension_open_manager,
+            tutorial::extension_guide_export,
+            tutorial::guide_open_folder,
         ])
         .build(tauri::generate_context!())
         .expect("启动 Lunath Download Tool 失败")

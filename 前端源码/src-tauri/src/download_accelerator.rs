@@ -671,6 +671,7 @@ pub async fn accel_pause(app: AppHandle, id: String) -> Result<(), String> {
         return Err("任务已完成，无需暂停".into());
     }
     t.mark_paused(&app);
+    set_paused_flag(&app, &id, true);
     t.token().cancel();
     Ok(())
 }
@@ -752,6 +753,7 @@ pub async fn accel_resume(app: AppHandle, id: String) -> Result<(), String> {
 
     // 从这里开始真的要重启 runner：先清暂停意图
     entry.pause_requested.store(false, Ordering::SeqCst);
+    set_paused_flag(&app, &id, false);
 
     // 旧 runner 可能还在收尾（取消要等下个 chunk 边界）。等它退出再启动，
     // 否则两拨 worker 会同时写同一个临时文件。
@@ -803,6 +805,7 @@ pub async fn accel_cancel(app: AppHandle, id: String) -> Result<(), String> {
             entry.status.store(4, Ordering::Relaxed);
             // 标记为「用户主动取消」：worker 的暂停分支据此不写历史记录
             entry.explicit_cancel.store(true, Ordering::Relaxed);
+            set_paused_flag(&app, &id, false);
             // 写一条「已取消」历史（写盘失败不影响取消流程）
             let done = entry.downloaded_bytes.load(Ordering::Relaxed);
             record_history(&entry, HISTORY_STATUS_CANCELLED, done);
@@ -986,6 +989,78 @@ async fn remove_state_rows(task_id: &str) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------
+// 跨重启续传
+// ---------------------------------------------------------------------------
+
+/// 记录「用户主动暂停」的任务 id（settings.json 的 `paused_tasks`）。
+///
+/// 自动续传只跳过这里列出的任务：暂停是用户意图，重启后不该自作主张继续；
+/// 崩溃/关机留下的未完成任务则直接接着下（断点续传的"被动"语义）。
+fn set_paused_flag<R: tauri::Runtime>(app: &tauri::AppHandle<R>, id: &str, paused: bool) {
+    let mut list: Vec<String> = crate::settings::read_settings_value(app, "paused_tasks")
+        .and_then(|v| v.as_array().cloned())
+        .map(|arr| {
+            arr.into_iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let has = list.iter().any(|x| x == id);
+    if paused && !has {
+        list.push(id.to_string());
+    } else if !paused && has {
+        list.retain(|x| x != id);
+    } else {
+        return;
+    }
+    crate::settings::save_settings_value(
+        app,
+        "paused_tasks",
+        serde_json::json!(list),
+    );
+}
+
+/// 启动后自动接续上次未完成的下载。
+///
+/// 触发条件：持久层有分段行 + 临时文件仍在 + 不是用户主动暂停。
+/// 这是"被动功能"：没有开关，用户不用先打开下载器页面。
+pub async fn auto_resume_unfinished(app: AppHandle) {
+    let Ok(db) = Db::open(&engine_dir()).await else {
+        return;
+    };
+    let Ok(rows) = db.list_unfinished_tasks().await else {
+        return;
+    };
+    for (id, _url, save_dir, file_name, total, _done) in rows {
+        let final_path = PathBuf::from(&save_dir).join(&file_name);
+        if final_path.exists() {
+            continue;
+        }
+        let temp_path = PathBuf::from(format!("{}{}", final_path.display(), TEMP_EXT));
+        if !temp_path.exists() {
+            continue;
+        }
+        if tasks().lock().unwrap().contains_key(&id) {
+            continue;
+        }
+        let paused = crate::settings::read_settings_value(&app, "paused_tasks")
+            .and_then(|v| v.as_array().cloned())
+            .map(|arr| arr.iter().any(|x| x.as_str() == Some(id.as_str())))
+            .unwrap_or(false);
+        if paused {
+            log::info!("[accel] 自动续传跳过（用户暂停过）: {id} total={total}");
+            continue;
+        }
+        match accel_resume(app.clone(), id.clone()).await {
+            Ok(()) => log::info!("[accel] 自动续传已启动: {id}"),
+            Err(e) => log::info!("[accel] 自动续传失败 {id}: {e}"),
+        }
+        // 逐个启动，避免开机瞬间同时打满连接
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 下载执行
 // ---------------------------------------------------------------------------
 
@@ -1054,7 +1129,17 @@ async fn run_task(
         )
         .await
     } else {
-        single_stream(&app, &entry, &client, &spec, &cancel).await
+        let resume = resume_offset(&entry, info.supports_range).await;
+        single_stream(
+            &app,
+            &entry,
+            &client,
+            &spec,
+            &cancel,
+            resume,
+            if info.etag.is_empty() { &info.last_modified } else { &info.etag },
+        )
+        .await
     };
 
     // 任务级瞬态重试（上游 run_download MAX_RETRIES=5/base 2s 的收敛版）：
@@ -1072,7 +1157,17 @@ async fn run_task(
             )
             .await
         } else {
-            single_stream(&app, &entry, &client, &spec, &cancel).await
+            let resume = resume_offset(&entry, info.supports_range).await;
+            single_stream(
+                &app,
+                &entry,
+                &client,
+                &spec,
+                &cancel,
+                resume,
+                if info.etag.is_empty() { &info.last_modified } else { &info.etag },
+            )
+            .await
         };
     }
 
@@ -1105,6 +1200,7 @@ async fn run_task(
                 apply_server_mtime(&entry.final_path, &info.last_modified);
             }
             // 写一条「已完成」历史（写盘失败不影响下载结果）
+            set_paused_flag(&app, &entry.id, false);
             record_history(&entry, HISTORY_STATUS_COMPLETED, entry.downloaded_bytes.load(Ordering::Relaxed));
             emit_snapshot(&app, &entry, 0, full_segments(done));
             prune_finished_tasks();
@@ -1143,7 +1239,7 @@ async fn run_task(
                 );
                 let _ = tokio::fs::remove_file(&entry.temp_path).await;
                 let _ = db.delete_segments(&entry.id).await;
-                match single_stream(&app, &entry, &client, &spec, &cancel).await {
+                match single_stream(&app, &entry, &client, &spec, &cancel, 0, "").await {
                     Ok(bytes) => {
                         if info.total_bytes > 0 && bytes != info.total_bytes as u64 {
                             finish_error(
@@ -1297,32 +1393,72 @@ async fn download_multi(
     result.map(|b| b as u64)
 }
 
-/// 单流回退（不支持 Range / Range 硬失败时）。
+/// 单流下载（不支持 Range / Range 硬失败时）。
+///
+/// `resume_from` > 0 时用 `Range: bytes=N-` 断点续传；服务器若忽略 Range 返回 200，
+/// 自动截断临时文件从头写，绝不产生"旧字节 + 新全文"的脏文件。
+/// `validator`（ETag / Last-Modified）通过 `If-Range` 发送：文件在服务器上变了
+/// 就不续传，避免把两个版本拼在一起。
 async fn single_stream(
     app: &AppHandle,
     entry: &Arc<TaskEntry>,
     client: &nx_dl_engine::reqwest::Client,
     spec: &RequestSpec,
     cancel: &CancellationToken,
+    resume_from: u64,
+    validator: &str,
 ) -> Result<u64, DownloadError> {
-    let resp = nx_dl_engine::downloader::build_request(client, &entry.url, spec.method.clone(), spec)
-        .send()
-        .await?;
+    let mut req_spec = spec.clone();
+    if resume_from > 0 {
+        req_spec
+            .extra_headers
+            .insert("Range".to_string(), format!("bytes={resume_from}-"));
+        if !validator.is_empty() {
+            req_spec
+                .extra_headers
+                .insert("If-Range".to_string(), validator.to_string());
+        }
+    }
+    let resp = nx_dl_engine::downloader::build_request(
+        client,
+        &entry.url,
+        req_spec.method.clone(),
+        &req_spec,
+    )
+    .send()
+    .await?;
     if !resp.status().is_success() {
         return Err(DownloadError::Other(format!("HTTP {}", resp.status())));
     }
-    let total = resp.content_length().unwrap_or(0);
+    // 206 = 服务器接受了续传；200 = 忽略 Range（或文件已变），必须从头写
+    let partial = resp.status().as_u16() == 206 && resume_from > 0;
+    let start = if partial { resume_from } else { 0 };
+    let body_len = resp.content_length().unwrap_or(0);
+    let total = if partial { resume_from + body_len } else { body_len };
     entry.total_bytes.store(total as i64, Ordering::Relaxed);
+    entry.downloaded_bytes.store(start as i64, Ordering::Relaxed);
+    if !partial && resume_from > 0 {
+        log::info!(
+            "[accel] task {} 服务器忽略 Range（HTTP {}），单流改为从头下载",
+            entry.id,
+            resp.status()
+        );
+    }
 
-    // 单流回退也要走 BufWriter：裸 File 逐 chunk 落盘，网络 chunk 只有十几 KB
+    // 单流也要走 BufWriter：裸 File 逐 chunk 落盘，网络 chunk 只有十几 KB
     // 时一次高带宽下载就是上万次小写入，磁盘卡顿直接拖慢整体速度。
-    // 256KB 缓冲把小写合并成大写，与多段路径的动态缓冲同口径。
-    let file = tokio::fs::File::create(&entry.temp_path).await?;
+    let file = tokio::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(!partial)
+        .append(partial)
+        .open(&entry.temp_path)
+        .await?;
     let mut file = tokio::io::BufWriter::with_capacity(2 * 1024 * 1024, file);
     let mut stream = resp.bytes_stream();
-    let mut downloaded: u64 = 0;
+    let mut downloaded: u64 = start;
     let mut last_emit = Instant::now() - Duration::from_secs(1);
-    let mut last_bytes: u64 = 0;
+    let mut last_bytes: u64 = start;
     let mut last_time = Instant::now();
     let mut speed_ema: f64 = 0.0;
 
@@ -1364,6 +1500,18 @@ async fn single_stream(
 
 fn err_is_cancel(e: &DownloadError) -> bool {
     matches!(e, DownloadError::Cancelled)
+}
+
+/// 单流续传起点：只有服务器支持 Range 且临时文件还在时，才从已有字节接着下。
+/// 文件大小由文件系统给出，不信任内存计数（崩溃/被杀进程后内存计数已丢）。
+async fn resume_offset(entry: &TaskEntry, supports_range: bool) -> u64 {
+    if !supports_range {
+        return 0;
+    }
+    tokio::fs::metadata(&entry.temp_path)
+        .await
+        .map(|m| m.len())
+        .unwrap_or(0)
 }
 
 /// 网络类瞬态错误（可安全整任务重试，续传接续进度）。

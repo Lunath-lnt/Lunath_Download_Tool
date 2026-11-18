@@ -91,12 +91,26 @@ pub fn get_autostart() -> bool {
 ///
 /// 静默自启动：注册时带 `--silent` 参数，启动后不弹主窗口，
 /// 只在后台跑桥接服务与下载任务。
+///
+/// `delay_sec`：错峰启动秒数（0–300）。开机时先让桌面/托盘起来，再延迟启动，
+/// 避免和系统启动项抢磁盘与 CPU。
 #[tauri::command]
-pub fn set_autostart(app: tauri::AppHandle, enable: bool, silent: bool) -> Result<(), String> {
+pub fn set_autostart(
+    app: tauri::AppHandle,
+    enable: bool,
+    silent: bool,
+    delay_sec: Option<u32>,
+) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         use winreg::enums::HKEY_CURRENT_USER;
         use winreg::RegKey;
+        let delay = delay_sec.unwrap_or_else(|| {
+            read_settings_value(&app, "autostart_delay_sec")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u32
+        });
+        let delay = delay.min(300);
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
         let (run, _) = hkcu
             .create_subkey(RUN_KEY)
@@ -107,18 +121,22 @@ pub fn set_autostart(app: tauri::AppHandle, enable: bool, silent: bool) -> Resul
             if silent {
                 cmd.push_str(" --silent");
             }
+            if delay > 0 {
+                cmd.push_str(&format!(" --startup-delay {delay}"));
+            }
             run.set_value(RUN_ENTRY, &cmd)
                 .map_err(|e| format!("设置开机自启失败：{e}"))?;
         } else {
             let _ = run.delete_value(RUN_ENTRY);
         }
-        // 把静默选项同步写进 settings，前端启动时据此判断要不要弹窗
+        // 把静默/延迟选项同步写进 settings，前端启动时据此判断要不要弹窗
         save_settings_value(&app, "autostart_silent", Value::Bool(silent));
+        save_settings_value(&app, "autostart_delay_sec", Value::from(delay));
         Ok(())
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (app, enable, silent);
+        let _ = (app, enable, silent, delay_sec);
         Err("仅支持 Windows".into())
     }
 }
@@ -129,6 +147,31 @@ pub fn get_autostart_silent(app: tauri::AppHandle) -> bool {
     read_settings_value(&app, "autostart_silent")
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
+}
+
+/// 错峰启动秒数（0 = 立即启动）。
+#[tauri::command]
+pub fn get_autostart_delay(app: tauri::AppHandle) -> u32 {
+    read_settings_value(&app, "autostart_delay_sec")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+        .min(300) as u32
+}
+
+/// 启动参数里的错峰秒数（`--startup-delay N`）。
+pub fn startup_delay_secs() -> u64 {
+    let args: Vec<String> = std::env::args().collect();
+    for (i, a) in args.iter().enumerate() {
+        if let Some(v) = a.strip_prefix("--startup-delay=") {
+            return v.parse::<u64>().unwrap_or(0).min(300);
+        }
+        if a == "--startup-delay" {
+            if let Some(v) = args.get(i + 1) {
+                return v.parse::<u64>().unwrap_or(0).min(300);
+            }
+        }
+    }
+    0
 }
 
 // ---------------------------------------------------------------------------

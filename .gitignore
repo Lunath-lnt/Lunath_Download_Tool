@@ -38,3 +38,6 @@ auth.db
 *.AppImage
 *.deb
 *.rpm
+
+# 发布版成品不入库（成品走 GitCode 发行版页面）
+发布版/*.exe

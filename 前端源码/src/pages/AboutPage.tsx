@@ -1,12 +1,21 @@
 "use client";
 
 import { Box, HStack, Text, VStack, useColorModeValue } from "@chakra-ui/react";
+import { useEffect, useState } from "react";
+import { getVersion } from "@tauri-apps/api/app";
 import { Panel } from "@/components/ui/panel";
 
 export default function AboutPage() {
   const textColor = useColorModeValue("gray.800", "#f2f4f8");
   const subTextColor = useColorModeValue("gray.500", "gray.400");
   const divider = useColorModeValue("gray.200", "rgba(255,255,255,0.10)");
+  // 版本号从应用元数据读取，不再手写（历史版本出现过关于页写死 1.0.0）
+  const [version, setVersion] = useState("");
+  useEffect(() => {
+    getVersion()
+      .then((v) => setVersion(v))
+      .catch(() => setVersion(""));
+  }, []);
 
   const features = [
     ["动态分段", "按文件大小与站点实际表现自适应分段数，不是固定线程数硬拉"],
@@ -42,7 +51,7 @@ export default function AboutPage() {
             Lunath Download Tool
           </Text>
           <Text fontSize="12px" color={subTextColor}>
-            多线程动态分段下载工具 · v1.0.0
+            多线程动态分段下载工具{version ? ` · v${version}` : ""}
           </Text>
         </Box>
       </HStack>

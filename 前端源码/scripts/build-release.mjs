@@ -33,7 +33,10 @@ const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"))
 const VERSION = pkg.version;
 const APP_EXE = "Lunath Download Tool.exe";
 const INSTALLER_NAME = `Lunath Download Tool v${VERSION} 安装程序.exe`;
-const PORTABLE_NAME = `Lunath Download Tool v${VERSION} 绿色版`;
+const PORTABLE_NAME = `Lunath Download Tool v${VERSION} 绿色版.exe`;
+// ⚠️ 本机路径含中文（前端源码），MSVC 编译 ring 的 C 文件时会在中文路径下失败。
+// 构建目标目录固定到纯 ASCII 路径；可用 CARGO_TARGET_DIR 覆盖。
+const TARGET_DIR = process.env.CARGO_TARGET_DIR || "D:/cargo-target-ldt";
 
 const MAKENSIS =
   process.env.NSIS_MAKENSIS || "C:/Program Files (x86)/NSIS/makensis.exe";
@@ -51,9 +54,14 @@ const skipIcon = process.argv.includes("--no-icon");
 // 只重打安装包/绿色版，复用上一次的 release 产物（改 NSIS 脚本或许可文本时用，省 2 分钟编译）
 const skipCargo = process.argv.includes("--no-cargo");
 
-function sh(cmd, args, cwd) {
+function sh(cmd, args, cwd, env) {
   console.log(`> ${cmd} ${args.join(" ")}`);
-  execFileSync(cmd, args, { cwd, stdio: "inherit", shell: false });
+  execFileSync(cmd, args, {
+    cwd,
+    stdio: "inherit",
+    shell: false,
+    env: env ? { ...process.env, ...env } : process.env,
+  });
 }
 
 function exists(p) {
@@ -111,10 +119,15 @@ if (skipCargo) {
     const now = new Date();
     fs.utimesSync(buildRs, now, now);
   }
-  sh("cargo", ["build", "--release", "--features", "custom-protocol", "-j", "8"], TAURI_DIR);
+  sh(
+    "cargo",
+    ["build", "--release", "--features", "custom-protocol", "-j", "8"],
+    TAURI_DIR,
+    { CARGO_TARGET_DIR: TARGET_DIR }
+  );
 }
 
-const payloadSrc = path.join(TAURI_DIR, "target", "release", "lunath-download-tool.exe");
+const payloadSrc = path.join(TARGET_DIR, "release", "lunath-download-tool.exe");
 if (!exists(payloadSrc)) {
   console.error("主程序构建产物不存在:", payloadSrc);
   process.exit(1);
@@ -195,29 +208,12 @@ const installerOut = path.join(OUT, INSTALLER_NAME);
 fs.copyFileSync(builtInstaller, installerOut);
 console.log("✓ 安装程序:", installerOut);
 
-// ── 6. 绿色版 ────────────────────────────────────────────────────────────
-console.log("\n[6/7] 组装绿色版…");
-const portableDir = path.join(OUT, PORTABLE_NAME);
-fs.mkdirSync(portableDir, { recursive: true });
-copy(payloadSrc, path.join(portableDir, APP_EXE));
-copy(path.join(WORKSPACE, "浏览器扩展"), path.join(portableDir, "浏览器扩展"));
-copy(path.join(WORKSPACE, "LICENSE"), path.join(portableDir, "LICENSE"));
-copy(path.join(WORKSPACE, "NOTICE"), path.join(portableDir, "NOTICE"));
-copy(path.join(WORKSPACE, "版权与开源许可说明.md"), path.join(portableDir, "版权与开源许可说明.md"));
-copy(path.join(WORKSPACE, "LICENSES"), path.join(portableDir, "LICENSES"));
-copy(path.join(WORKSPACE, "README.md"), path.join(portableDir, "README.md"));
-copy(path.join(STAGE, "使用协议.txt"), path.join(portableDir, "使用协议.txt"));
-copy(path.join(WORKSPACE, "文档", `Lunath_Download_Tool_v${VERSION}更新日志.txt`), path.join(portableDir, "更新日志.txt"));
-
-const zipPath = path.join(OUT, `${PORTABLE_NAME}.zip`);
-if (exists(zipPath)) fs.rmSync(zipPath);   // 自己的临时产物，允许覆盖
-sh("powershell", [
-  "-NoProfile",
-  "-Command",
-  `Compress-Archive -Path '${portableDir}' -DestinationPath '${zipPath}' -Force`,
-], OUT);
-console.log("✓ 绿色版:", portableDir);
-console.log("✓ 绿色版压缩包:", zipPath);
+// ── 6. 绿色版（单个 exe）─────────────────────────────────────────────────
+// 扩展、许可文本、图标全部内嵌在 exe 里，绿色版不再是一堆同目录文件。
+console.log("\n[6/7] 组装绿色版（单 exe）…");
+const portableExe = path.join(OUT, PORTABLE_NAME);
+fs.copyFileSync(payloadSrc, portableExe);
+console.log("✓ 绿色版:", portableExe);
 
 // ── 7. 校验 ──────────────────────────────────────────────────────────────
 console.log("\n[7/7] 校验产物…");
@@ -231,7 +227,7 @@ console.log("\n=== 发布版清单 ===");
 console.log(`安装程序 : ${INSTALLER_NAME}`);
 console.log(`  SHA256 : ${sha(installerOut)}`);
 console.log(` 大小   : ${(fs.statSync(installerOut).size / 1048576).toFixed(2)} MB`);
-console.log(`绿色版   : ${PORTABLE_NAME}/`);
-console.log(`  SHA256 : ${sha(path.join(portableDir, APP_EXE))}`);
-console.log(` 大小   : ${(fs.statSync(path.join(portableDir, APP_EXE)).size / 1048576).toFixed(2)} MB`);
+console.log(`绿色版   : ${PORTABLE_NAME}`);
+console.log(`  SHA256 : ${sha(portableExe)}`);
+console.log(` 大小   : ${(fs.statSync(portableExe).size / 1048576).toFixed(2)} MB`);
 console.log("\n完成（暂存目录保留在 " + STAGE + "，可复现复检）");

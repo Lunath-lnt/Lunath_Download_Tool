@@ -2,10 +2,12 @@
 
 **多线程动态分段下载工具** —— 独立的 Windows 桌面程序（Rust + Tauri 2）。
 
-把浏览器与手动粘贴的下载任务交给同一套分段引擎处理：探测 → 动态分段 → 并发拉取 → 落盘改名。
+浏览器与手动粘贴的下载都交给同一套分段引擎：探测 → 动态分段 → 并发拉取 → 落盘改名。
 下载期间可用 NDM 式任务弹窗查看进度，程序可常驻系统托盘。
 
 Windows 10 / 11 · 免管理员权限 · 不需要账号 · 以 **GPL-3.0-only** 开源
+
+当前版本：**1.1.0**
 
 ---
 
@@ -13,26 +15,48 @@ Windows 10 / 11 · 免管理员权限 · 不需要账号 · 以 **GPL-3.0-only**
 
 | 版本 | 文件 | 大小 | SHA256 |
 |---|---|---|---|
-| 安装版 | [Lunath Download Tool v1.0.0 安装程序.exe](https://gitcode.com/Lunath/Lunath_Download_Tool/releases/download/v1.0.0/Lunath%20Download%20Tool%20v1.0.0%20%E5%AE%89%E8%A3%85%E7%A8%8B%E5%BA%8F.exe) | 25.39 MB | `ce767d89f4519cfbc33be64a868697f6d52d6915277daba280bcf429c6524c90` |
-| 绿色版 | [Lunath Download Tool v1.0.0 绿色版.zip](https://gitcode.com/Lunath/Lunath_Download_Tool/releases/download/v1.0.0/Lunath%20Download%20Tool%20v1.0.0%20%E7%BB%BF%E8%89%B2%E7%89%88.zip) | 27.14 MB | `9198312e66c12e6bcf1b4488323ef600916eb2ca7c650ec99f3d66199440b666` |
+| 安装版 | `Lunath Download Tool v1.1.0 安装程序.exe` | 3.45 MB | `41a284a9e7a9df93c7c1ed1ef2cb3c862a9bd067c02f728ede766dcf43fc40a2` |
+| 绿色版 | `Lunath Download Tool v1.1.0 绿色版.exe` | 8.44 MB | `f4820a20b4ea4927aae8c0145bba5c82c0fe2c02d6d5b13a80ffaa7d13d0e87b` |
 
-全部发行版：<https://gitcode.com/Lunath/Lunath_Download_Tool/releases>
+发行版页面：<https://gitcode.com/Lunath/Lunath_Download_Tool/releases>
 
-校验（Windows 自带工具）：
+校验：
 
 ```powershell
-certutil -hashfile "Lunath Download Tool v1.0.0 安装程序.exe" SHA256
+certutil -hashfile "Lunath Download Tool v1.1.0 绿色版.exe" SHA256
 ```
 
 | | 安装版 | 绿色版 |
 |---|---|---|
-| 安装方式 | 标准 Windows 安装向导（NSIS） | 解压即用，不写注册表 |
-| 使用协议页 | 有（不同意无法继续） | 随包 `使用协议.txt` |
+| 安装方式 | Windows 安装向导（NSIS） | 单个 exe，双击即用 |
+| 使用协议页 | 有（不同意无法继续） | 程序内「关于」页可查看 |
 | 快捷方式 | 可勾选桌面（默认勾选）/ 开始菜单（默认不勾选） | 手动创建 |
-| 卸载 | 「应用和功能」里可卸载 | 删目录即可 |
-| 附带 | 浏览器扩展、全部许可文件 | 浏览器扩展、全部许可文件 |
+| 卸载 | 「应用和功能」里卸载 | 删除 exe 即可 |
+| 数据位置 | `%APPDATA%` / `%LOCALAPPDATA%` | 同左 |
 
 安装版默认装到 `%LOCALAPPDATA%\Programs\Lunath Download Tool`，**全程免 UAC**。
+
+---
+
+## v1.1 重点变化
+
+| 变化 | 说明 |
+|---|---|
+| 扩展安装重做 | 签名 CRX + 外部扩展注册表，不再要求开发者模式；托管设备可由策略静默安装 |
+| 安装/启用分离 | 「安装/修复」负责部署与核验；「启用接管」独立开关，扩展经 `/extension/config` 同步 |
+| 安装后核验 | 文件、密钥、CRX、清单、注册表、策略、桥接、心跳 8 项逐条显示 |
+| 与 Box 共用扩展 | 同一份 `Lunath_Download_Expand`（1.2.2）同时服务 Box 与下载器，优先下载器 |
+| 扩展安装向导 | 向导单独页启动自动进入：自动解压扩展到程序目录的深层文件夹并打开 + 复制文件夹路径 + 打开扩展管理页；教程与 3 张实拍截图内嵌进 exe |
+| 包体瘦身 | 移除 33.6 MB 未使用字体，release 启用 LTO/strip/单 codegen；安装包 25.45 → 3.45 MB（含内嵌教程截图） |
+| 绿色版单文件 | 扩展、图标、许可文本全部内嵌进 exe，不再有一堆同目录文件 |
+| 起步更快 | 首个 ramp 评估窗 2s → 500ms，起步连接上限 16 → 24，扩容判据放宽到 1.05 |
+| 断点续传 | 应用重启后自动接续未完成任务（用户主动暂停的除外）；单流也支持 Range 续传 |
+| 错峰启动 | 开机自启可设置延迟秒数，等桌面加载完再启动 |
+| 弹窗更快 | 下载弹窗改为独立轻量入口，不再加载整套主界面框架 |
+| 弹窗行为修正 | 「下载后不关闭窗口」真正生效；不勾选时立即关闭，不再等 1.5 秒 |
+| 记录去重 | 完成的任务只在历史区出现一条，活动区不再重复 |
+| 图标清晰 | 16/20/24/32 小尺寸单独调线宽，任务栏与托盘不再发糊 |
+| 下拉可滚动 | 线程档位展开后可用滚轮选择，不再一滚就收起 |
 
 ---
 
@@ -40,55 +64,56 @@ certutil -hashfile "Lunath Download Tool v1.0.0 安装程序.exe" SHA256
 
 | 功能 | 说明 |
 |---|---|
-| 动态分段 | 引擎按文件大小与服务器实际表现自适应分段数；自动档最多 32 条连接，手动档可锁到 64 |
-| 磁盘写入优化 | 分段预分配 + 后台合并刷盘；实测 932 MB 文件 154.9 MB/s、7.0 秒完成，写相位占比 1%~3% |
-| 站点学习 | 记住各域名最优并发连接数（正面 hint + 负面 cap），下次直接用；可在设置页一键重置 |
-| 连接复用 | 长连接池保活（600s），大文件分段之间不重复握手 |
-| 断点续传 | 任务可暂停 / 继续；暂停即刻生效，应用重启后能扫描未完成任务并重建 |
-| 单流回退 | 服务器不支持 Range 时自动降级为单连接下载，不报错 |
-| 代理支持 | 自动探测系统代理，含 WPAD 探测与失败重试 |
-| 进度展示 | 任务弹窗（NDM 式，一任务一窗）／ 不展示 |
-| 浏览器接管 | 扩展拦截下载交给桌面端引擎处理，桌面端不在时回退浏览器原生下载 |
-| 一键装扩展 | 设置页一个按钮：释放扩展文件、打开浏览器扩展管理页、路径自动进剪贴板，并显示扩展是否已连上 |
-| 下载历史 | 记录完成 / 取消 / 失败的任务，可展开查看平均 / 峰值 / 最低速度、大小、耗时、保存目录与来源链接 |
-| 下载位置 | 应用内统一配置，扩展交来的任务也落到同一目录 |
-| 限速 | 全局限速器（不限速 ~ 10 MB/s 多档），作用于所有任务 |
-| 退出方式 | 关闭程序 / 最小化到托盘 / 每次询问（默认关闭程序） |
-| 系统托盘 | 左键唤回主窗口；右键菜单：显示主窗口 / 设置 / 退出 |
-| 明文报错 | 底层报错自动转成「是什么错 + 为什么 + 怎么办」，原始信息可展开查看 |
+| 动态分段 | 按文件大小与服务器实际表现自适应；自动档上限 32 条连接，手动档可锁到 128 |
+| 磁盘写入优化 | 分段预分配 + 后台合并刷盘；实测 932 MB 文件 154.9 MB/s、7.0 秒完成 |
+| 站点学习 | 记住各域名最优并发（正面 hint + 负面 cap），24h 过期；设置页可重置 |
+| 连接复用 | 600s 连接池保活，分段之间不重复握手 |
+| 断点续传 | 暂停/继续；重启后自动接续；单流 Range 续传带 If-Range 校验 |
+| 单流回退 | 服务器不支持 Range 时自动降级，不报错 |
+| 代理支持 | 系统代理 / WPAD 探测 / 多级回退 |
+| 进度展示 | NDM 式一任务一窗；可设「不展示」 |
+| 浏览器接管 | 扩展拦截下载交给桌面端；桌面端离线时回退浏览器下载 |
+| 下载历史 | 完成/取消/失败；可展开看平均/峰值/最低速度、耗时、目录、来源链接 |
+| 限速 | 全局限速器，作用于所有任务 |
+| 退出方式 | 关闭程序 / 最小化到托盘 / 每次询问 |
+| 开机自启 | 可选静默启动与错峰延迟（0–300 秒） |
+| 明文报错 | 底层报错转成「是什么错 + 为什么 + 怎么办」，可展开看原文 |
 | 多语言 | 简体中文（默认）/ English |
-| 自绘标题栏 | 无系统边框窗口，标题栏可拖动，含主题切换 / 最小化 / 最大化 / 关闭 |
-| 壁纸与主题 | 四张内置壁纸 + 可调模糊，浅色 / 深色 / 跟随系统三态主题 |
 
 ---
 
 ## 快速开始
 
 1. 运行 `Lunath Download Tool.exe`
-2. 在主窗口顶部的输入框粘贴下载链接，回车开始
-3. 右侧「下载线程数」可选「自动」或锁定并发段数
-4. 「设置 → 退出与托盘」决定点关闭按钮后的行为
-5. 「设置 → 全局限速」可随时限制总带宽
+2. 顶部输入框粘贴链接，回车开始
+3. 右侧「下载线程数」可选「自动」或锁定并发数
+4. 设置 → 退出与托盘：决定关闭按钮的行为
+5. 设置 → 全局限速：随时限制总带宽
 
 ---
 
-## 浏览器接管（可选）
+## 浏览器扩展安装
 
-**方式一（推荐）**：程序内 **设置 → 浏览器扩展 → 一键安装浏览器扩展**。
-程序会把扩展释放到 `%APPDATA%\LunathDownloadTool\browser-extension`、把路径复制到剪贴板，
-并打开已安装的 Chrome / Edge 的扩展管理页。你只需：
+**设置 → 浏览器扩展 → 打开开关**。程序会：
 
-1. 打开 `chrome://extensions`（Edge 为 `edge://extensions`）
-2. 右上角开启「开发者模式」
-3. 点「加载已解压的扩展程序」，粘贴刚复制的路径
+1. 把内嵌扩展释放到 `%APPDATA%\LunathDownloadTool\browser-extension`；
+2. 生成本机 RSA 密钥并签名出 CRX3；
+3. 写入浏览器外部扩展注册表（Edge / Chrome 都写）；
+4. 尽力写入企业策略（托管设备可完全静默）；
+5. 自动核验 8 项并显示结果。
 
-**方式二（手动）**：直接对仓库里的 `浏览器扩展/` 目录重复上面第 1~3 步。
+安装完成后用「启用接管」开关控制是否接管浏览器下载（扩展每分钟与下载前同步）。
 
-> 浏览器不允许外部程序静默安装扩展（除企业策略下发或商店签名包），
-> 所以这一步必须由你在浏览器里点一次「加载已解压的扩展程序」。
+之后**完全退出浏览器再打开**。个人电脑上 Chromium 会把非商店扩展标为「未验证」，
+首次需要你在扩展页点一次开关；点过之后一直有效，不会再有开发者模式提示。
 
-装好后，设置页的「扩展状态」会显示 **扩展连接：正常**；扩展弹窗只有一个「启用接管」总开关和一行连接状态。
-桌面端没开时，扩展会自动回退浏览器原生下载，不会卡住下载。
+> 为什么不能做到零提示：Chrome / Edge 137+ 对非商店扩展强制标记未验证；
+> 未加入域、未 MDM 注册的设备上，企业策略强制安装会被浏览器标成 `BLOCKED`。
+> 唯一完全无提示的公开分发方式是发布到 Edge 加载项 / Chrome 应用商店。
+> 本项目不通过篡改浏览器 `Secure Preferences` 来绕过这条安全边界。
+> 详见 [文档/浏览器扩展说明.md](文档/浏览器扩展说明.md)。
+
+桌面端离线时扩展自动回退浏览器原生下载，不会卡住下载。
 
 ---
 
@@ -96,101 +121,127 @@ certutil -hashfile "Lunath Download Tool v1.0.0 安装程序.exe" SHA256
 
 | 内容 | 路径 |
 |---|---|
-| 设置（settings.json） | `%APPDATA%\LunathDownloadTool\settings.json` |
+| 设置 | `%APPDATA%\LunathDownloadTool\settings.json` |
 | 下载历史 | `%LOCALAPPDATA%\LunathDownloadTool\download-history.json` |
-| 引擎状态（站点学习缓存） | `%APPDATA%\LunathDownloadTool\accel-engine\` |
-| 运行日志 | `%LOCALAPPDATA%\LunathDownloadTool\logs\` |
-| 一键安装释放的扩展副本 | `%APPDATA%\LunathDownloadTool\browser-extension\` |
+| 引擎缓存（站点学习） | `%APPDATA%\LunathDownloadTool\accel-engine\` |
+| 扩展工作区（CRX/更新清单/本机密钥） | `%APPDATA%\LunathDownloadTool\` |
+| 实际桥接端口（诊断） | `%LOCALAPPDATA%\LunathDownloadTool\bridge-port.txt` |
+| 运行日志 | `%LOCALAPPDATA%\LunathDownloadTool\lunath-download-tool.log` |
 
-卸载时程序会询问是否一并删除这些数据；选「否」则保留（重装后设置仍在）。
+卸载时程序会询问是否一并删除这些数据；选「否」则保留。
+
+> 扩展私钥 `extension-key.bin` 只在本机生成与使用，不会上传，也不进入仓库。
 
 ---
 
 ## 桥接服务
 
-浏览器扩展通过 `127.0.0.1:5212` 与桌面端通信。**只监听回环地址**，外部网络不可达，
-程序不会连接任何自有服务器。
+扩展通过 `127.0.0.1:5212`（被占用时顺延到 5232）与桌面端通信。**只监听回环地址**，
+外部网络不可达，程序不连接任何自有服务器。
 
 | 路由 | 方法 | 用途 |
 |---|---|---|
 | `/download` | POST | 提交下载任务 |
 | `/status` | GET | 桥接是否在线 + 实际端口 |
 | `/version` | GET | 版本号 |
-| `/extension/ping` | GET | 扩展心跳（设置页据此显示"扩展连接"） |
+| `/extension/ping` | GET | 扩展心跳 |
+| `/ext/update.xml` | GET | 自托管扩展更新清单 |
+| `/ext/extension.crx` | GET | 自托管签名 CRX |
 
-保存目录**不接受扩展指定**，统一走应用内「下载位置」设置 —— 否则任何本地网页都能借扩展之手把文件写到任意路径。
+保存目录**不接受扩展指定**，统一走应用内「下载位置」——否则任何本地网页都能借扩展之手
+把文件写到任意路径。
 
 ---
 
 ## 从源码构建
 
-环境：Rust 1.85+、Bun（或 Node 20+）、**NSIS 3.x**（打安装包，默认找
-`C:\Program Files (x86)\NSIS\makensis.exe`，可用 `NSIS_MAKENSIS` 指定）、Windows 10/11 + WebView2。
-
-一条命令出成品：
+环境：Rust 1.85+、Bun 1.4+（或 Node 20+）、**NSIS 3.x**、Windows 10/11 + WebView2。
 
 ```bash
-cd 前端源码
+cd 客户端
 bun install
-bun run release              # 图标 → 前端 → 主程序 → NSIS 安装包 → 绿色版 + zip
-bun run release -- --no-icon # 只改过代码时跳过图标重绘
+bun run release              # 图标 → 前端 → 主程序 → NSIS 安装包 → 绿色版单 exe
+bun run release -- --no-icon # 只改代码时跳过图标重绘
+bun run release -- --no-cargo --no-icon   # 只改 NSIS/许可文本时复用主程序
 ```
 
-分步构建：
+分步：
 
 ```bash
-cd 前端源码
-bun run icon:build   # 重绘全部图标（同一母版）
-bun run icon:check   # 图标覆盖自检：每个图标位是否存在、ICO 是否十档齐全
-bun run build        # tsc + vite build → dist/
+cd 客户端
+bun run icon:build
+bun run icon:check
+bun run build
 cd src-tauri
 cargo build --release --features custom-protocol -j 8
 ```
 
+#### 构建目录必须在纯 ASCII 路径
+
+`cargo` 的目标目录**不要放在含中文的路径下**。MSVC 编译 `ring` 的 C 文件时，
+输出路径含中文会失败（`cl.exe` 退出码 2）。本机默认目标目录是 `D:\cargo-target-ldt`，
+可用环境变量覆盖：
+
+```powershell
+$env:CARGO_TARGET_DIR = "D:\cargo-target-ldt"
+cargo build --release --features custom-protocol -j 8
+```
+
+`scripts/build-release.mjs` 已默认使用该路径，并把它传给 `cargo` 与产物定位。
+
 > `--features custom-protocol` 不能省：少了它 release 版会去找开发服务器而白屏。
 
-版本号只在 `前端源码/package.json` 里写一次，其余文件由脚本同步：
-`bun run version:set 1.0.1` / `bun run version:check`。
+版本号只在 `客户端/package.json` 写一次，由 `scripts/sync-version.mjs` 同步到
+`tauri.conf.json`、`Cargo.toml`、`Cargo.lock`、扩展 `manifest.json`、`installer.nsi`：
+
+```bash
+bun run version:set 1.1.0
+bun run version:check
+```
 
 ---
 
 ## 项目结构
 
 ```
-├── 前端源码/
-│   ├── src/                          前端（React 19 + Chakra UI 2 + i18next）
-│   │   ├── pages/                    DownloadPage / SettingsPage / AboutPage / DlPopupPage
-│   │   ├── lib/                      错误明文转换、速度统计、格式化、历史、线程配置
-│   │   ├── components/ui/            外壳、标题栏、壁纸层、卡片、退出询问对话框
-│   │   └── locales/                  文案（界面只用 zh / en）
-│   ├── src-tauri/                    Rust 后端（Tauri 2）
-│   │   ├── src/                      任务宿主、任务弹窗、桥接服务、托盘、一键装扩展、设置
-│   │   └── nx-dl-engine/             下载引擎 crate（分段调度核心，独立）
-│   ├── installer-nsis/               安装程序脚本（installer.nsi + installer.ico）
+├── 客户端/            # 工作区目录名 前端源码，同一份
+│   ├── src/                          主界面（React 19 + Chakra UI 2 + i18next）
+│   │   ├── pages/                    DownloadPage / SettingsPage / AboutPage
+│   │   ├── popup/                    下载弹窗的独立轻量入口（不含 Chakra/i18n）
+│   │   ├── lib/                      错误明文、速度统计、历史、线程配置
+│   │   ├── components/               外壳、标题栏、壁纸、卡片、下拉
+│   │   └── locales/                  zh / en
+│   ├── popup.html                    弹窗入口（Vite 多页构建）
+│   ├── src-tauri/
+│   │   ├── src/                      任务宿主、弹窗、桥接、托盘、扩展安装、设置
+│   │   ├── src/extension_pack.rs     ZIP / CRX3 / RSA 签名 / 扩展 ID
+│   │   └── nx-dl-engine/             下载引擎 crate（分段调度核心）
+│   ├── installer-nsis/                NSIS 脚本
 │   └── scripts/                      构建 / 图标 / 版本同步 / 密钥扫描
 ├── 浏览器扩展/                        MV3 扩展（只有一个总开关）
-├── 文档/                             使用协议、更新日志、开发架构说明、交接文档
-├── LICENSES/                         GPL-3.0 / AGPL-3.0 / OFL-1.1 全文
-├── LICENSE · NOTICE · 版权与开源许可说明.md
-└── 发布版/                           构建产物输出目录（不入库）
+├── 文档/                              使用协议、更新日志、架构、扩展说明、交接
+├── LICENSES/                          GPL-3.0 / AGPL-3.0 / OFL-1.1
+└── 发布版/                            构建输出（不入库）
 ```
 
 ---
 
 ## 常见问题
 
-**下载速度上不去？** 先看任务卡上的「峰值 / 最低」：如果最低远低于峰值，多半是链路抖动或目标服务器限速；
-设置页的「全局限速」若不是「不限速」也会压住速度。引擎会自动探测服务器能承受的并发数。
+**下载速度上不去？** 看任务卡的「峰值 / 最低」：最低远低于峰值多半是链路抖动或服务器限速；
+再看设置页「全局限速」是否被压住。引擎会自动探测服务器能承受的并发。
 
-**扩展显示「未连接」？** 确认桌面端在运行（托盘图标在）。设置页「扩展状态」会分别显示
-本机桥接是否在跑、扩展是否上报过心跳、扩展文件是否已释放，卡在哪一步一目了然。
+**扩展装了但显示未连接？** 确认桌面端在运行；浏览器是否已完全重启；
+设置页会分别显示「桥接 / 扩展连接 / 扩展文件」三个状态，卡在哪一步一目了然。
+`%LOCALAPPDATA%\LunathDownloadTool\bridge-port.txt` 里有实际端口。
 
-**关掉窗口程序还在？** 那是「退出时」设成了「最小化到托盘」。托盘图标左键唤回，右键可退出；
-也可以把该项改回「关闭程序」。
+**扩展页显示「未验证」？** 个人电脑的正常表现，点一次启用即可；要彻底消除需发布到商店。
 
-**卸载后设置还在？** 卸载时会询问是否一并删除设置与历史，选「否」就会保留。
+**关掉窗口程序还在？** 「退出时」设成了「最小化到托盘」。托盘左键唤回，右键可退出。
 
-**杀软报毒？** 安装包未做代码签名，属于常见误报。可自行从源码构建比对，或核对上方 SHA256。
+**卸载后设置还在？** 卸载时会询问是否一并删除设置与历史，选「否」就保留。
+
+**杀软报毒？** 安装包未做代码签名，属常见误报。可自行从源码构建比对，或核对发行页 SHA256。
 
 ---
 
@@ -198,17 +249,23 @@ cargo build --release --features custom-protocol -j 8
 
 - 主许可：**GNU General Public License v3.0**（SPDX：`GPL-3.0-only`）
 - 许可全文：[LICENSE](LICENSE)、[LICENSES/GPL-3.0.txt](LICENSES/GPL-3.0.txt)
-- 第三方组件逐项清单：[NOTICE](NOTICE)（含下载引擎中源自 FluxDown 的 AGPL-3.0 文件与随包字体）
+- 第三方清单：[NOTICE](NOTICE)（含下载引擎中源自 FluxDown 的 AGPL-3.0 文件与随包字体）
 - 版权与许可总说明：[版权与开源许可说明.md](版权与开源许可说明.md)
 - 最终用户使用协议：[文档/使用协议.md](文档/使用协议.md)
 
-再分发本程序或其修改版本时，请保留上述文件与源码中的版权、许可声明，
-并按 GPL-3.0 第 6 条提供完整对应源代码。
+再分发时请保留上述文件与源码中的版权、许可声明，并按 GPL-3.0 第 6 条提供完整对应源代码。
 
 ---
 
 ## 反馈
 
-问题与建议请提到 [Issues](https://gitcode.com/Lunath/Lunath_Download_Tool/issues)。
-欢迎 Fork；提交改动前建议先跑一遍 `bun run icon:check`、
-`前端源码/scripts/scan-secrets.ps1`（密钥门禁）与 `cargo test -p nx-dl-engine`。
+Issues：<https://gitcode.com/Lunath/Lunath_Download_Tool/issues>
+
+提交改动前建议运行：
+
+```bash
+bun run icon:check
+powershell -File 客户端/scripts/scan-secrets.ps1
+cargo test -p nx-dl-engine
+cd 客户端/src-tauri && cargo test --lib --features custom-protocol
+```

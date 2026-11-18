@@ -82,7 +82,16 @@ pub fn init<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
             }
         });
 
-    if let Some(icon) = app.default_window_icon().cloned() {
+    // 托盘图标按当前 DPI 取精确尺寸（16×scale），不再让系统缩放 32px 位图。
+    let scale = app
+        .get_webview_window(crate::APP_LABEL)
+        .and_then(|w| w.scale_factor().ok())
+        .unwrap_or(1.0);
+    if let Ok(icon) =
+        tauri::image::Image::from_bytes(crate::main_window::dpi_icon_bytes(scale))
+    {
+        builder = builder.icon(icon);
+    } else if let Some(icon) = app.default_window_icon().cloned() {
         builder = builder.icon(icon);
     }
     builder.build(app)?;

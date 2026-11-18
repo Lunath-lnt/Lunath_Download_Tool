@@ -135,8 +135,22 @@ export default function DlPopupPage() {
   const titlebarBg = useColorModeValue("rgba(0,0,0,0.02)", "rgba(255,255,255,0.03)");
 
   const win = useMemo(() => getCurrentWindow(), []);
-  const closeWin = () => void win.close();
+  // 先 hide 再 close：WebView2 销毁要几百毫秒，等它关完用户看到的就是"点了没反应"。
+  // 先隐藏，视觉上立刻消失；销毁在后台继续，不影响下一次开窗。
+  const closeWin = useCallback(() => {
+    void win.hide();
+    void win.close();
+  }, [win]);
   const minimizeWin = () => void win.minimize();
+
+  // 「下载后不关闭窗口」是后端设置（settings.json 的 accel_keep_window_open）。
+  // 勾选时下载弹窗完成后必须留着，让用户点「打开文件」；取消勾选才自动关。
+  const [keepOpen, setKeepOpen] = useState(true);
+  useEffect(() => {
+    invoke<boolean>("get_keep_open_after_download")
+      .then((v) => setKeepOpen(v !== false))
+      .catch(() => {});
+  }, []);
 
   /** 统一动作入口：失败一律翻成明文原因挂到界面上，console 留原文便于排查 */
   const runAction = useCallback(
@@ -174,12 +188,14 @@ export default function DlPopupPage() {
     return () => window.clearTimeout(timer);
   }, [removed, win]);
 
-  // 下载完成 → 展示 100% 约 1.5 秒后自动关窗（NDM 行为；设置 off 时窗口本就不会弹）
+  // 下载完成 → 勾选「不关闭窗口」时保留弹窗；未勾选时立即关（旧实现固定等
+  // 1.5 秒，导致用户以为关闭慢，且勾选了也照样被关）。
   useEffect(() => {
     if (task?.status !== STATUS_COMPLETED) return;
-    const timer = window.setTimeout(() => { void win.close(); }, 1500);
+    if (keepOpen) return;
+    const timer = window.setTimeout(() => closeWin(), 250);
     return () => window.clearTimeout(timer);
-  }, [task?.status, win]);
+  }, [task?.status, keepOpen, closeWin]);
 
   const pct =
     task && task.totalBytes > 0
