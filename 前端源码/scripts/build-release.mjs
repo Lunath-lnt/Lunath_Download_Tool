@@ -215,6 +215,18 @@ const portableExe = path.join(OUT, PORTABLE_NAME);
 fs.copyFileSync(payloadSrc, portableExe);
 console.log("✓ 绿色版:", portableExe);
 
+// ── 6.5 完整性标签自愈 ───────────────────────────────────────────────────
+// 本机 D:\AI_Workspace 根带 Low Mandatory Label，子树产物会被继承为低完整性，
+// 从该目录运行 Tauri 程序会卡在隐藏的 -siw 窗口、NSIS 解不出临时文件。
+// 打包完成后把 OUT 整树标签洗回 Medium，杜绝再发。
+console.log("\n[6.5/7] 完整性标签自愈（Low → Medium）…");
+try {
+  sh("icacls", [OUT, "/setintegritylevel", "(OI)(CI)M", "/T", "/C", "/Q"], ROOT);
+  console.log("  ✓ 发布版标签已归一");
+} catch (e) {
+  console.warn("  标签归一失败（不阻塞打包）:", e.message);
+}
+
 // ── 7. 校验 ──────────────────────────────────────────────────────────────
 console.log("\n[7/7] 校验产物…");
 const sha = (p) =>
