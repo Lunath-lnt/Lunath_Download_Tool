@@ -15,8 +15,8 @@ Windows 10 / 11 · 免管理员权限 · 不需要账号 · 以 **GPL-3.0-only**
 
 | 版本 | 文件 | 大小 | SHA256 |
 |---|---|---|---|
-| 安装版 | `Lunath Download Tool v1.1.0 安装程序.exe` | 3.45 MB | `41a284a9e7a9df93c7c1ed1ef2cb3c862a9bd067c02f728ede766dcf43fc40a2` |
-| 绿色版 | `Lunath Download Tool v1.1.0 绿色版.exe` | 8.44 MB | `f4820a20b4ea4927aae8c0145bba5c82c0fe2c02d6d5b13a80ffaa7d13d0e87b` |
+| 安装版 | `Lunath Download Tool v1.1.0 安装程序.exe` | 3.49 MB | `1f947fec7bb5c69fe0d76b8ddf6e75853536bd313ed847fd1509fdcccd049316` |
+| 绿色版 | `Lunath Download Tool v1.1.0 绿色版.exe` | 8.44 MB | `d97aaf1475bedfb34e460e498360baa7cc93ca94acac0d67ed104de122abd8d3` |
 
 发行版页面：<https://gitcode.com/Lunath/Lunath_Download_Tool/releases>
 
