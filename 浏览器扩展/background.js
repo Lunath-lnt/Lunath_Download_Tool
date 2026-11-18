@@ -17,24 +17,33 @@
 // - 异步调用 suggest 时必须让监听器 return true，否则回调通道会提前关闭。
 
 const DEFAULT_PORT = 5212;
+/** 桌面端端口回退范围（见 bridge_server：5212 被占时顺延）。 */
+const PORT_RANGE_END = 5232;
 
 /** 读取开关与桥接端口（enabled 默认 true，只认单一总开关） */
 async function getSettings() {
   return new Promise((resolve) => {
-    chrome.storage.local.get({ enabled: true, bridgePort: DEFAULT_PORT }, (cfg) => {
-      const port = Number(cfg.bridgePort) || DEFAULT_PORT;
-      resolve({ enabled: cfg.enabled !== false, bridgePort: port });
-    });
+    chrome.storage.local.get(
+      { enabled: true, extensionEnabled: true, bridgePort: DEFAULT_PORT, maxSegments: 0 },
+      (cfg) => {
+        const port = Number(cfg.bridgePort) || DEFAULT_PORT;
+        resolve({
+          enabled: cfg.enabled !== false && cfg.extensionEnabled !== false,
+          bridgePort: port,
+          maxSegments: Number(cfg.maxSegments) || 0,
+        });
+      },
+    );
   });
 }
 
 /**
- * 探测桥接服务是否在线（固定端口，不扫描其它端口）。
- * 回环请求很快，超时即视为"桌面端未运行"。
+ * 探测桥接服务是否在线。
+ * 回环请求很快，超时即视为"这个端口上没有桌面端"。
  */
 async function probeBridge(port, timeoutMs) {
   const ctrl = typeof AbortController === "function" ? new AbortController() : null;
-  const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs || 1500) : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs || 1200) : null;
   try {
     const res = await fetch(`http://127.0.0.1:${port}/status`, {
       method: "GET",
@@ -50,21 +59,117 @@ async function probeBridge(port, timeoutMs) {
     }
     return alive;
   } catch (e) {
-    // 连不上本地端口 = 桌面端没在运行；异常原文只进 console
-    console.debug("[LunathDownloadTool] 桥接探测失败:", e);
+    // 连不上本地端口 = 这个端口没有桌面端；异常原文只进 console
+    console.debug("[LunathDownloadTool] 桥接探测失败:", port, e);
     return false;
   } finally {
     if (timer) clearTimeout(timer);
   }
 }
 
+/**
+ * 找到桌面端实际在听的端口。
+ *
+ * 旧实现写死 5212：端口被占（上一个实例残留、别的软件占用）时桌面端会绑不上，
+ * 扩展这边探测失败就回退浏览器下载 —— 用户看到的就是"点了下载没反应"。
+ * 桌面端现在会顺延端口，这里按 已记住端口 → 5212 → 5213..5232 顺序找，
+ * 找到后记住，下次直接用。
+ */
+async function discoverBridge(preferred) {
+  const order = [];
+  const push = (p) => {
+    const n = Number(p);
+    if (n >= 1024 && n <= 65535 && !order.includes(n)) order.push(n);
+  };
+  push(preferred);
+  push(DEFAULT_PORT);
+  for (let p = DEFAULT_PORT + 1; p <= PORT_RANGE_END; p++) push(p);
+
+  let firstAlive = null;
+  for (const port of order) {
+    if (!(await probeBridge(port, port === preferred ? 1200 : 450))) continue;
+    if (firstAlive === null) firstAlive = port;
+    // 同一台机可能同时跑 Lunath Box（5212）与下载器（顺延端口）。
+    // 优先选下载器的桥接；只有它不在时才用 Box。
+    let product = "";
+    try {
+      const r = await fetch(`http://127.0.0.1:${port}/version`, { cache: "no-store" });
+      if (r.ok) product = String((await r.json()).product || "");
+    } catch (e) {
+      console.debug("[LunathDownloadTool] 读取桥接标识失败:", port, e);
+    }
+    if (product === "LunathDownloadTool") {
+      if (port !== preferred) {
+        chrome.storage.local.set({ bridgePort: port });
+        console.debug("[LunathDownloadTool] 优先使用下载器桥接端口", port);
+      }
+      return port;
+    }
+  }
+  if (firstAlive !== null) {
+    if (firstAlive !== preferred) chrome.storage.local.set({ bridgePort: firstAlive });
+    return firstAlive;
+  }
+  return null;
+}
+
+/**
+ * 同步桌面端的「启用接管」开关。
+ *
+ * 桌面端设置页的开关是权威；扩展每次下载前、以及每分钟的 alarm 会拉一次
+ * /extension/config，把 storage.enabled 对齐。桌面端离线时保持本地值。
+ */
+async function syncTakeover() {
+  const s = await getSettings();
+  const port = await discoverBridge(s.bridgePort);
+  if (!port) return null;
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/extension/config`, { cache: "no-store" });
+    if (!res.ok) return null;
+    const cfg = await res.json();
+    if (cfg && typeof cfg.enabled === "boolean") {
+      await new Promise((resolve) => chrome.storage.local.set({ enabled: cfg.enabled }, resolve));
+      return cfg.enabled;
+    }
+  } catch (e) {
+    console.debug("[LunathDownloadTool] 读取桌面端配置失败:", e);
+  }
+  return null;
+}
+
+function ensureConfigAlarm() {
+  try {
+    chrome.alarms.create("ldt-config", { periodInMinutes: 1 });
+  } catch (e) {
+    console.debug("[LunathDownloadTool] 创建配置同步定时器失败:", e);
+  }
+}
+
+if (chrome.runtime.onInstalled) {
+  chrome.runtime.onInstalled.addListener(() => {
+    ensureConfigAlarm();
+    void syncTakeover();
+  });
+}
+if (chrome.runtime.onStartup) {
+  chrome.runtime.onStartup.addListener(() => {
+    ensureConfigAlarm();
+    void syncTakeover();
+  });
+}
+if (chrome.alarms && chrome.alarms.onAlarm) {
+  chrome.alarms.onAlarm.addListener((alarm) => {
+    if (alarm && alarm.name === "ldt-config") void syncTakeover();
+  });
+}
+
 /** 把任务交给桌面端。接口协议与字段名保持不变 */
-async function sendToBridge(url, fileName, port) {
+async function sendToBridge(url, fileName, port, maxSegments) {
   const body = {
     url,
     file_name: fileName || null,
     save_dir: null,
-    max_segments: null,
+    max_segments: maxSegments || null,
   };
   const res = await fetch(`http://127.0.0.1:${port}/download`, {
     method: "POST",
@@ -145,6 +250,8 @@ chrome.downloads.onCreated.addListener((downloadItem) => {
 });
 
 async function handleDownload(downloadItem, suggest) {
+  // 下载前先对齐桌面端开关：用户在桌面端点了「停用接管」，这里立即生效。
+  await syncTakeover();
   const settings = await getSettings();
   if (!settings.enabled) {
     acceptDefault(suggest);
@@ -157,14 +264,22 @@ async function handleDownload(downloadItem, suggest) {
     return;
   }
 
-  if (!(await probeBridge(settings.bridgePort, 1500))) {
+  // 端口自动发现 + 一次短等待重试：桌面端刚启动/刚重启时，第一帧探测
+  // 可能正好落在桥接还没 bind 完的窗口里；旧实现直接回退浏览器下载，
+  // 表现就是"点了下载没反应"。
+  let port = await discoverBridge(settings.bridgePort);
+  if (!port) {
+    await new Promise((r) => setTimeout(r, 700));
+    port = await discoverBridge(settings.bridgePort);
+  }
+  if (!port) {
     // 桌面端没开就老实让浏览器自己下，绝不卡住用户的下载
     acceptDefault(suggest);
     return;
   }
 
   try {
-    const result = await sendToBridge(url, pickFileName(downloadItem), settings.bridgePort);
+    const result = await sendToBridge(url, pickFileName(downloadItem), port, settings.maxSegments);
     if (result && result.success) {
       // 桌面端已接管：先让 Chrome 完成命名回调，再取消浏览器自身的下载
       acceptDefault(suggest);
@@ -181,7 +296,25 @@ async function handleDownload(downloadItem, suggest) {
       console.error("[LunathDownloadTool] 桥接返回错误:", result.error);
     }
   } catch (e) {
-    console.error("[LunathDownloadTool] 桥接失败，回退浏览器下载:", e);
+    // 桥接中途掉线：重新发现端口再交一次，仍失败才回退
+    console.error("[LunathDownloadTool] 桥接失败，重试一次:", e);
+    try {
+      const retryPort = await discoverBridge(port);
+      if (retryPort) {
+        const retry = await sendToBridge(url, pickFileName(downloadItem), retryPort, settings.maxSegments);
+        if (retry && retry.success) {
+          acceptDefault(suggest);
+          markTakenOver(url);
+          try {
+            await chrome.downloads.cancel(downloadItem.id);
+            await chrome.downloads.erase({ id: downloadItem.id });
+          } catch {}
+          return;
+        }
+      }
+    } catch (e2) {
+      console.error("[LunathDownloadTool] 重试仍失败，回退浏览器下载:", e2);
+    }
   }
   acceptDefault(suggest);
 }
@@ -200,9 +333,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (!msg || msg.type !== "probe") return;
   getSettings()
     .then(async (s) => {
-      const ok = await probeBridge(s.bridgePort);
-      sendResponse({ ok });
+      const port = await discoverBridge(s.bridgePort);
+      sendResponse({ ok: port !== null, port: port || 0 });
     })
-    .catch(() => sendResponse({ ok: false }));
+    .catch(() => sendResponse({ ok: false, port: 0 }));
   return true; // 异步响应
 });

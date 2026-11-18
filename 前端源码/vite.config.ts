@@ -37,4 +37,15 @@ export default defineConfig(async () => ({
   optimizeDeps: {
     include: ["@tauri-apps/api/core", "@tauri-apps/api/event", "@tauri-apps/api/path"],
   },
+
+  // 两个入口：主界面 index.html；下载弹窗 popup.html 走独立轻量包，
+  // 不再把 Chakra/i18n/主题整套拉进每次开窗的首屏。
+  build: {
+    rollupOptions: {
+      input: {
+        main: path.resolve(__dirname, "index.html"),
+        popup: path.resolve(__dirname, "popup.html"),
+      },
+    },
+  },
 }));

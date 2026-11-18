@@ -18,10 +18,11 @@
 use axum::{
     extract::{Query, State},
     http::{header, Method, StatusCode},
-    response::Json,
+    response::{IntoResponse, Response},
     routing::{get, post},
     Router,
 };
+use axum::Json;
 use tower_http::cors::Any;
 use tower_http::cors::CorsLayer;
 use serde::{Deserialize, Serialize};
@@ -141,6 +142,7 @@ async fn handle_version() -> Json<serde_json::Value> {
         "running": is_running(),
         "port": current_port(),
         "app_version": env!("CARGO_PKG_VERSION"),
+        "product": "LunathDownloadTool",
     }))
 }
 
@@ -151,12 +153,22 @@ struct ExtensionPingQuery {
     port: Option<u16>,
 }
 
-async fn handle_extension_ping(Query(query): Query<ExtensionPingQuery>) -> Json<serde_json::Value> {
+async fn handle_extension_ping(
+    State(state): State<BridgeState>,
+    Query(query): Query<ExtensionPingQuery>,
+) -> Json<serde_json::Value> {
     LAST_EXTENSION_PING_MS.store(now_ms(), Ordering::SeqCst);
     LAST_EXTENSION_PING_PORT.store(
         u64::from(query.port.unwrap_or(current_port())),
         Ordering::SeqCst,
     );
+    // 扩展真实连上了 = 安装引导的目的已达成，写一次完成标记，
+    // 启动门下次就不再自动弹向导页（页面上的「完成」按钮是另一条写入路径）。
+    static GUIDE_DONE_WRITTEN: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    if !GUIDE_DONE_WRITTEN.swap(true, Ordering::SeqCst) {
+        crate::settings::save_settings_value(&state.app, "ext_guide_done", serde_json::json!(true));
+    }
     Json(serde_json::json!({
         "ok": true,
         "port": current_port(),
@@ -203,17 +215,98 @@ pub fn write_custom_port(app: &AppHandle, port: u16) -> Result<(), String> {
     Ok(())
 }
 
-/// 启动桥接服务（优先用户自定义端口；默认 5212）
+/// 自托管扩展更新清单（策略强制安装时浏览器来这里取）。
+async fn handle_ext_update(State(state): State<BridgeState>) -> Response {
+    match crate::extension_install::read_update_xml(&state.app) {
+        Some(xml) => (
+            [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
+            xml,
+        )
+            .into_response(),
+        None => (StatusCode::NOT_FOUND, "extension not installed").into_response(),
+    }
+}
+
+/// 自托管 CRX 包本体。
+async fn handle_ext_crx(State(state): State<BridgeState>) -> Response {
+    match crate::extension_install::read_crx(&state.app) {
+        Some(bytes) => (
+            [(
+                header::CONTENT_TYPE,
+                "application/x-chrome-extension",
+            )],
+            bytes,
+        )
+            .into_response(),
+        None => (StatusCode::NOT_FOUND, "extension not installed").into_response(),
+    }
+}
+
+/// 扩展配置：应用层「启用接管」开关。扩展后台定时/下载时同步。
+async fn handle_ext_config(State(state): State<BridgeState>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "enabled": crate::extension_install::takeover_enabled(&state.app),
+        "app_version": env!("CARGO_PKG_VERSION"),
+    }))
+}
+
+/// 启动桥接服务（优先用户自定义端口；默认 5212）。
+///
+/// 端口被占（另一个实例残留、别的软件抢了 5212）时不再直接失败 ——
+/// 旧实现一失败就静默降级成"点了下载没反应"。现在按 5212..5232 顺序找
+/// 第一个能绑定的端口，并把实际端口写进 bridge-port.txt 供诊断。
 pub async fn start(app: AppHandle) -> Result<u16, String> {
     let custom = read_custom_port(&app);
-    let port = if custom > 0 { custom } else { DEFAULT_BRIDGE_PORT };
     if BRIDGE_RUNNING.load(Ordering::SeqCst) {
-        return Ok(port);
+        return Ok(current_port());
     }
 
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
-        .await
-        .map_err(|e| format!("绑定 127.0.0.1:{} 失败: {}", port, e))?;
+    let mut candidates: Vec<u16> = Vec::new();
+    if custom > 0 {
+        candidates.push(custom);
+    }
+    if !candidates.contains(&DEFAULT_BRIDGE_PORT) {
+        candidates.push(DEFAULT_BRIDGE_PORT);
+    }
+    for p in (DEFAULT_BRIDGE_PORT + 1)..=(DEFAULT_BRIDGE_PORT + 20) {
+        if !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    }
+
+    let mut chosen: Option<(u16, tokio::net::TcpListener)> = None;
+    let mut last_err = String::new();
+    for port in candidates {
+        match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+            Ok(l) => {
+                chosen = Some((port, l));
+                break;
+            }
+            Err(e) => {
+                last_err = format!("绑定 127.0.0.1:{} 失败: {}", port, e);
+                log::warn!("[Bridge] {last_err}，尝试下一个端口");
+            }
+        }
+    }
+    let Some((port, listener)) = chosen else {
+        return Err(format!("找不到可用端口（5212-5232）：{last_err}"));
+    };
+
+    // 保险：把监听句柄标记为不可继承，防止重启瞬间旧句柄被子进程继承、
+    // 端口被孤儿句柄钉死（与 Lunath Box 构建(#)6 同源问题的防御；tokio 的
+    // socket2 底层创建时已带 WSA_FLAG_NO_HANDLE_INHERIT，这里再兜一层）。
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn SetHandleInformation(hobj: usize, dwmask: u32, dwflags: u32) -> i32;
+        }
+        const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+        unsafe {
+            SetHandleInformation(listener.as_raw_socket() as usize, HANDLE_FLAG_INHERIT, 0);
+        }
+    }
 
     let state = BridgeState { app };
     let router = Router::new()
@@ -221,11 +314,20 @@ pub async fn start(app: AppHandle) -> Result<u16, String> {
         .route("/status", get(handle_status))
         .route("/version", get(handle_version))
         .route("/extension/ping", get(handle_extension_ping))
+        .route("/ext/update.xml", get(handle_ext_update))
+        .route("/ext/extension.crx", get(handle_ext_crx))
+        .route("/extension/config", get(handle_ext_config))
         .layer(cors_layer())
         .with_state(state);
 
     BRIDGE_PORT.store(port, Ordering::SeqCst);
     BRIDGE_RUNNING.store(true, Ordering::SeqCst);
+
+    // 诊断文件：扩展/支持人员可直接看到本机实际端口
+    if let Some(dir) = dirs::data_local_dir().map(|d| d.join("LunathDownloadTool")) {
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join("bridge-port.txt"), port.to_string());
+    }
 
     let running = BRIDGE_RUNNING.clone();
     tokio::spawn(async move {

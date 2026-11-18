@@ -80,19 +80,44 @@ export function CustomSelect({
     }
   }, [isOpen, direction]);
 
-  // 浮层是 createPortal 出来的，跟着页面滚会看起来"钉在屏幕中间不走"。
-  // 打开状态下只要发生任何滚动（含任意内层滚动容器）或窗口尺寸变化，
-  // 立刻收起 —— 点空白处由上面的 mousedown 处理。
+  // 浮层是 createPortal 出来的，跟着页面滚会看起来"钉在屏幕中间不走"，
+  // 所以页面滚动时要收起。但浮层自己在列表里滚动（线程档位列表超过 280px 高）
+  // 不能被当成页面滚动 —— 否则滚轮一滚浮层就关，用户永远滚不到下面的档位。
+  // 判据：scroll 事件的 target 在浮层内部就放行（scroll 不冒泡，但会经过捕获阶段）。
   useEffect(() => {
     if (!isOpen) return;
-    const close = () => setIsOpen(false);
-    // 捕获阶段能收到所有滚动容器的事件（scroll 不冒泡，但会经过捕获阶段）
-    window.addEventListener("scroll", close, true);
-    window.addEventListener("resize", close);
-    return () => {
-      window.removeEventListener("scroll", close, true);
-      window.removeEventListener("resize", close);
+    const onScroll = (event: Event) => {
+      const target = event.target;
+      if (target instanceof Node && dropdownRef.current?.contains(target)) {
+        return;
+      }
+      setIsOpen(false);
     };
+    const onResize = () => setIsOpen(false);
+    window.addEventListener("scroll", onScroll, true);
+    window.addEventListener("resize", onResize);
+    return () => {
+      window.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("resize", onResize);
+    };
+  }, [isOpen]);
+
+  // 列表滚到尽头后不再把滚轮事件交给页面（滚动链），否则列表边界一到
+  // 整页跟着动、浮层被上面的 scroll 收起，用户感知就是"展开后滚不动"。
+  useEffect(() => {
+    if (!isOpen) return;
+    const el = dropdownRef.current;
+    if (!el) return;
+    const onWheel = (event: WheelEvent) => {
+      if (el.scrollHeight <= el.clientHeight) return;
+      const atTop = el.scrollTop <= 0 && event.deltaY < 0;
+      const atBottom =
+        el.scrollTop + el.clientHeight >= el.scrollHeight - 1 && event.deltaY > 0;
+      if (atTop || atBottom) event.preventDefault();
+      event.stopPropagation();
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
   }, [isOpen]);
 
   const toggleSelect = useCallback(() => {

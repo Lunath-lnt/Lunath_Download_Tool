@@ -91,11 +91,22 @@ fn ensure_popup_window(
     // t0：窗口创建时刻（epoch 毫秒）。弹窗页据此回报「窗口出现 → 内容可见」的耗时，
     // 真机验证脚本直接读打点文件，不用靠外部工具掐表。
     let t0 = now_ms();
+    let is_dark = crate::settings::read_settings_value(app, "theme-mode")
+        .and_then(|v| v.as_str().map(|s| s.to_string()))
+        .map(|s| s == "dark")
+        .unwrap_or(false);
+    let is_en = crate::settings::read_settings_value(app, "ui_language")
+        .and_then(|v| v.as_str().map(|s| s.to_string()))
+        .map(|s| s == "en")
+        .unwrap_or(false);
+    // 独立轻量入口：popup.html 只加载 React + tauri api，不再等整套主界面产物。
     let query = format!(
-        "/dl-popup?id={}&name={}&t0={}",
+        "popup.html?id={}&name={}&t0={}&theme={}&lang={}",
         urlencoding::encode(task_id),
         urlencoding::encode(file_name),
-        t0
+        t0,
+        if is_dark { "dark" } else { "light" },
+        if is_en { "en" } else { "zh" }
     );
     // 骨架：不依赖主前端产物（i18n/主题那套要几百毫秒），WebView 首次绘制就有
     // 文件名/来源/状态，窗口不再是白屏。弹窗页首帧把它移除。

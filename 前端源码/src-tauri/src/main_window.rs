@@ -207,8 +207,48 @@ pub fn resolve_exit_choice(app: AppHandle, action: String) {
     }
 }
 
+/// 各 DPI 档位的图标（与 icon.ico 同一母版，按目标像素直接渲染，无二次缩放）。
+const ICON_SETS: &[(u32, &[u8])] = &[
+    (16, include_bytes!("../icons/16x16.png")),
+    (20, include_bytes!("../icons/20x20.png")),
+    (24, include_bytes!("../icons/24x24.png")),
+    (28, include_bytes!("../icons/28x28.png")),
+    (32, include_bytes!("../icons/32x32.png")),
+    (36, include_bytes!("../icons/36x36.png")),
+    (40, include_bytes!("../icons/40x40.png")),
+    (48, include_bytes!("../icons/48x48.png")),
+    (56, include_bytes!("../icons/56x56.png")),
+    (64, include_bytes!("../icons/64x64.png")),
+    (96, include_bytes!("../icons/96x96.png")),
+    (128, include_bytes!("../icons/128x128.png")),
+    (256, include_bytes!("../icons/256x256.png")),
+];
+
+/// 按当前缩放挑最接近的物理像素档，返回 PNG 字节。
+pub fn dpi_icon_bytes(scale: f64) -> &'static [u8] {
+    let target = (16.0 * scale).round().max(16.0) as i64;
+    ICON_SETS
+        .iter()
+        .min_by_key(|(s, _)| (*s as i64 - target).abs())
+        .map(|(_, b)| *b)
+        .unwrap_or(ICON_SETS[0].1)
+}
+
+/// 显式设置窗口图标：Windows 任务栏按钮用的是窗口图标，
+/// 默认给 32px 位图再让系统缩到 16/20/24 会糊；这里按 DPI 直接给精确尺寸。
+pub fn apply_dpi_window_icon<R: Runtime>(app: &AppHandle<R>) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let scale = window.scale_factor().unwrap_or(1.0);
+    if let Ok(img) = tauri::image::Image::from_bytes(dpi_icon_bytes(scale)) {
+        let _ = window.set_icon(img);
+        log::info!("[main-window] icon set for scale {scale:.2}");
+    }
+}
+
 /// 主窗口接线：关闭 → 按设置的退出行为处理（关闭程序 / 最小化到托盘 / 每次询问）；
-/// 尺寸变化 → 纠正下限。
+/// 尺寸变化 → 纠正下限；DPI 变化 → 换对应尺寸图标。
 pub fn wire_main_window<R: Runtime>(app: &AppHandle<R>) {
     let Some(window) = app.get_webview_window("main") else {
         return;
@@ -233,12 +273,16 @@ pub fn wire_main_window<R: Runtime>(app: &AppHandle<R>) {
         tauri::WindowEvent::Resized(_) => {
             enforce_min_size(win.app_handle());
         }
+        tauri::WindowEvent::ScaleFactorChanged { .. } => {
+            apply_dpi_window_icon(win.app_handle());
+        }
         _ => {}
     });
     enforce_min_size(app);
     restore_size(app);
     // 位置恢复必须在尺寸之后：窗口尺寸还是 0 时 set_position 会被 Windows 忽略
     restore_position(app);
+    apply_dpi_window_icon(app);
 }
 
 /// 启动时把窗口放到一个**确定可见**的位置与尺寸。

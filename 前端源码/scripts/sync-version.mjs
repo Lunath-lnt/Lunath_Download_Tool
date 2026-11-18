@@ -18,6 +18,7 @@ const TARGETS = [
   { file: "src-tauri/tauri.conf.json", kind: "json-field", label: "Tauri 配置" },
   { file: "src-tauri/Cargo.toml", kind: "cargo-package", label: "Cargo 清单" },
   { file: "src-tauri/Cargo.lock", kind: "cargo-lock", pkg: "lunath-download-tool", label: "Cargo 锁" },
+  { file: "installer-nsis/installer.nsi", kind: "nsi-define", label: "NSIS 安装脚本" },
 ];
 
 const SEMVER = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
@@ -67,6 +68,10 @@ function readVersion(rel, kind) {
     const m = text.match(lockRe(t.pkg));
     return m ? m[2] : null;   // 组1=前缀，组2=版本号本体
   }
+  if (kind === "nsi-define") {
+    const m = text.match(/^!define APP_VERSION\s+"([^"]+)"/m);
+    return m ? m[1] : null;
+  }
   return null;
 }
 
@@ -85,6 +90,8 @@ function writeVersion(rel, kind, version) {
   } else if (kind === "cargo-lock") {
     const t = TARGETS.find((x) => x.file === rel);
     next = text.replace(lockRe(t.pkg), (_m, head) => `${head}${version}"`);
+  } else if (kind === "nsi-define") {
+    next = text.replace(/^(!define APP_VERSION\s+)"[^"]*"/m, `$1"${version}"`);
   }
   if (next === text) return false;
   fs.writeFileSync(p, next, "utf8");

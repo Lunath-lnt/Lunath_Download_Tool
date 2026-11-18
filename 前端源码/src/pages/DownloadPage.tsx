@@ -211,12 +211,37 @@ export default function DownloadPage() {
     });
   };
 
+  // 历史记录刷新：完成/取消后立刻拉一次，避免"任务卡还在活动区、历史区还没更新"
+  const refreshHistory = useCallback(async () => {
+    try {
+      const rows = await fetchDownloadHistory();
+      setHistory(rows);
+      setHistoryLoading(false);
+    } catch {
+      // 读不到历史不影响下载本身
+    }
+  }, []);
+
   // 终态外的空分段快照不覆盖已有布局（暂停/错误/重启扫描等场景）
   const upsertTask = useCallback((snap: AccelTask) => {
     // 速度统计（峰值/最低/平均）：只在真正下载中采样，准备/暂停帧不算
     if (snap.status === STATUS_DOWNLOADING) recordSpeed(snap.id, snap.speedBps);
     // 终态帧落一次盘：已完成 / 失败（取消的任务直接从列表移除，不在这里）
     if (snap.status === STATUS_COMPLETED || snap.status === STATUS_ERROR) flushSpeedStats();
+    if (snap.status === STATUS_COMPLETED) {
+      // 完成后历史区已经有同一条记录，活动任务区不再保留这张卡（用户截图里
+      // 红圈标出的"多余记录"就是它）。留一个很短的动画时间让 100% 可见。
+      void refreshHistory();
+      window.setTimeout(() => {
+        setTasks((prev) => {
+          if (prev[snap.id]?.status !== STATUS_COMPLETED) return prev;
+          const next = { ...prev };
+          delete next[snap.id];
+          delete prevSegmentsRef.current[snap.id];
+          return next;
+        });
+      }, 400);
+    }
     setTasks((prev) => {
       const old = prev[snap.id];
       const segs =
@@ -241,7 +266,7 @@ export default function DownloadPage() {
       }
       return { ...prev, [snap.id]: { ...enriched, activeConns } };
     });
-  }, []);
+  }, [refreshHistory]);
 
   // 恢复上次选择的线程数（用户手动设过才恢复，没设过保持「自动」）
   useEffect(() => {
@@ -257,16 +282,8 @@ export default function DownloadPage() {
 
   // 历史下载记录：进页面拉一次
   useEffect(() => {
-    let cancelled = false;
-    fetchDownloadHistory().then((rows) => {
-      if (cancelled) return;
-      setHistory(rows);
-      setHistoryLoading(false);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
+    void refreshHistory();
+  }, [refreshHistory]);
 
   useEffect(() => {
     // 后端返回 null（浏览器模式/命令未实现）时按空列表处理，
@@ -343,6 +360,8 @@ export default function DownloadPage() {
       delete prevSegmentsRef.current[id];
       return next;
     });
+    // 取消也会写一条历史，立刻刷新，不然历史区要等下次进页面才更新
+    void refreshHistory();
   };
 
   // 清空历史记录
@@ -472,7 +491,12 @@ export default function DownloadPage() {
         {segs.map((seg) => {
           const span = seg.endByte - seg.startByte + 1;
           const pct = totalSpan > 0 ? (span / totalSpan) * 100 : 0;
-          const fillPct = span > 0 ? Math.min(100, (seg.downloadedBytes / span) * 100) : 0;
+          const fillPct =
+            task.status === STATUS_COMPLETED
+              ? 100
+              : span > 0
+                ? Math.min(100, (seg.downloadedBytes / span) * 100)
+                : 0;
           const done = fillPct >= 99.5;
           return (
             <Box
@@ -485,11 +509,11 @@ export default function DownloadPage() {
               overflow="hidden"
             >
               <Box
+                className="ldt-bar"
                 h="100%"
                 w={`${fillPct}%`}
                 bg={themeColor}
                 opacity={done ? 1 : 0.65}
-                transition="width 500ms linear"
               />
             </Box>
           );
@@ -499,8 +523,13 @@ export default function DownloadPage() {
   };
 
   const taskCard = (task: AccelTask) => {
+    // 已完成一律按 100% 画：避免收尾帧先到、字节帧后到导致"已完成但进度条只到一半"。
     const pct =
-      task.totalBytes > 0 ? Math.min(100, (task.downloadedBytes / task.totalBytes) * 100) : 0;
+      task.status === STATUS_COMPLETED
+        ? 100
+        : task.totalBytes > 0
+          ? Math.min(100, (task.downloadedBytes / task.totalBytes) * 100)
+          : 0;
     const active = task.status === STATUS_DOWNLOADING;
     // 引擎给的原始报错 -> 明文说明（是什么错 + 为什么 + 怎么办）
     const failureText = task.errorMessage ? explainErrorText(task.errorMessage) : "";
@@ -621,6 +650,7 @@ export default function DownloadPage() {
         {segmentBar(task)}
 
         <Progress
+          className={active ? "ldt-progress-active" : undefined}
           value={pct}
           size="sm"
           borderRadius="full"
@@ -913,7 +943,10 @@ export default function DownloadPage() {
     </Panel>
   );
 
-  const taskList = Object.values(tasks).sort((a, b) => {
+  const taskList = Object.values(tasks)
+    // 已完成的任务只在历史区出现一份（活动区再列一张就是重复记录）
+    .filter((t) => t.status !== STATUS_COMPLETED)
+    .sort((a, b) => {
     // 进行中的排前面，新建任务不会被旧进度沉底；同档内按进度
     const rank = (s: number) => (s === STATUS_DOWNLOADING || s === STATUS_PREPARING || s === STATUS_PENDING ? 1 : 0);
     if (rank(b.status) !== rank(a.status)) return rank(b.status) - rank(a.status);

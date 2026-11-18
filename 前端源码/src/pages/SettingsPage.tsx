@@ -3,15 +3,9 @@
 import {
   Box,
   Button,
-  Code,
   Flex,
   HStack,
-  Modal,
-  ModalBody,
-  ModalContent,
-  ModalFooter,
-  ModalHeader,
-  ModalOverlay,
+  Input,
   Switch,
   Text,
   VStack,
@@ -19,34 +13,20 @@ import {
   useToast,
 } from "@chakra-ui/react";
 import { invoke } from "@tauri-apps/api/core";
-import { Puzzle, RotateCcw } from "lucide-react";
+import { BookOpenCheck, ExternalLink, Puzzle, RotateCcw, ShieldCheck } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { useNavigate } from "react-router-dom";
 import { Panel } from "@/components/ui/panel";
 import { CustomSelect } from "@/components/special/custom-select";
 import { useThemeMode } from "@/contexts/theme-mode-context";
-import {
-  explainError,
-  explainErrorText,
-  formatExplainedError,
-  type ExplainedError,
-} from "@/lib/error-explain";
+import { explainErrorText } from "@/lib/error-explain";
 import {
   SPEED_LIMIT_OPTIONS,
   applySpeedLimitOnStartup,
   loadSpeedLimit,
   saveSpeedLimit,
 } from "@/lib/speed-limit";
-
-/** 后端 install_browser_extension 的返回结构（Rust 侧命令契约） */
-interface ExtensionInstallResult {
-  ok: boolean;
-  dir: string;
-  browser: string;
-  browser_path: string;
-  opened: boolean;
-  message: string;
-}
 
 /** 退出行为：close = 直接退出；tray = 最小化到托盘；ask = 每次询问 */
 type ExitBehavior = "close" | "tray" | "ask";
@@ -64,6 +44,7 @@ type ExitBehavior = "close" | "tray" | "ask";
 export default function SettingsPage() {
   const { t } = useTranslation();
   const toast = useToast();
+  const navigate = useNavigate();
   const { themeMode, setThemeMode } = useThemeMode();
 
   const [autostart, setAutostart] = useState(false);
@@ -75,46 +56,69 @@ export default function SettingsPage() {
   const [speedLimit, setSpeedLimit] = useState(0);
   // 「重置站点学习」已从下载页搬到这里：它是一次性维护动作，不该占主界面
   const [resetDone, setResetDone] = useState(false);
-  // 扩展状态（桥接是否在跑 / 扩展有没有连上来 / 扩展文件是否已释放）
+  // 扩展状态（安装/接管/连接分开）
   const [extStatus, setExtStatus] = useState<{
     bridge_running: boolean;
     port: number;
     ping_age_sec: number;
     extracted: boolean;
+    installed: boolean;
+    takeover: boolean;
+    policy_installed: boolean;
+    external_registered: boolean;
+    ext_id: string;
+    version: string;
+    browser: string;
     dir: string;
   } | null>(null);
   // 关闭窗口时的行为
   const [exitBehavior, setExitBehavior] = useState<ExitBehavior>("close");
 
-  // 浏览器扩展：安装结果 / 失败说明 / 弹窗开关
+  // 浏览器扩展：安装与启用拆成两个独立动作
   const [extInstalling, setExtInstalling] = useState(false);
-  const [extOpen, setExtOpen] = useState(false);
-  const [extResult, setExtResult] = useState<ExtensionInstallResult | null>(null);
-  const [extError, setExtError] = useState<ExplainedError | null>(null);
-  const [extCopied, setExtCopied] = useState(false);
+  const [extVerifying, setExtVerifying] = useState(false);
+  const [extManualBusy, setExtManualBusy] = useState(false);
+  const [extResult, setExtResult] = useState<{
+    ok: boolean;
+    message: string;
+    reused: boolean;
+    crx_written: boolean;
+    warnings: string[];
+  } | null>(null);
+  const [extVerify, setExtVerify] = useState<{
+    ok: boolean;
+    checks: { name: string; ok: boolean; detail: string }[];
+  } | null>(null);
+  // 错峰启动秒数（0 = 立即；开机自启时传给 --startup-delay）
+  const [startupDelay, setStartupDelay] = useState(0);
 
   const textColor = useColorModeValue("gray.800", "#f2f4f8");
   const subTextColor = useColorModeValue("gray.500", "gray.400");
   const divider = useColorModeValue("gray.200", "rgba(255,255,255,0.10)");
   const okColor = useColorModeValue("green.600", "green.300");
   const warnColor = useColorModeValue("orange.600", "orange.300");
+  // lucide 的 color 需要真实 CSS 颜色；Chakra 的 "gray.500" 不是合法颜色，
+  // 传进去会导致图标不绘制、只留一块空白（用户截图里的错位就是这个）。
+  const iconMuted = useColorModeValue("#718096", "#a0aec0");
 
   useEffect(() => {
     (async () => {
       try {
-        const [a, s, k, l, eb] = await Promise.all([
+        const [a, s, k, l, eb, d] = await Promise.all([
           invoke<boolean>("get_autostart"),
           invoke<boolean>("get_autostart_silent"),
           invoke<boolean>("get_keep_open_after_download"),
           invoke<string>("get_ui_language"),
           // 单独兜底：老后端没有这条命令时也不能连带其它设置读不出来
           invoke<string>("get_exit_behavior").catch(() => "close"),
+          invoke<number>("get_autostart_delay").catch(() => 0),
         ]);
         setAutostart(a);
         setSilent(s);
         setKeepOpen(k);
         setLang(l === "en" ? "en" : "zh");
         setExitBehavior(eb === "tray" || eb === "ask" ? eb : "close");
+        setStartupDelay(Number.isFinite(Number(d)) ? Number(d) : 0);
         setSpeedLimit(await loadSpeedLimit());
         // 引擎侧的限速器默认不限速，重启后必须把设置推回去
         void applySpeedLimitOnStartup();
@@ -124,14 +128,19 @@ export default function SettingsPage() {
     })();
   }, []);
 
-  /** 开机自启：开关变化时重写注册表，并同步保存静默选项 */
+  /** 开机自启：开关变化时重写注册表，并同步保存静默/错峰选项 */
   const applyAutostart = useCallback(
-    async (enable: boolean, silentMode: boolean) => {
+    async (enable: boolean, silentMode: boolean, delay: number = startupDelay) => {
       setBusy(true);
       try {
-        await invoke("set_autostart", { enable, silent: silentMode });
+        await invoke("set_autostart", {
+          enable,
+          silent: silentMode,
+          delaySec: Math.max(0, Math.min(300, Math.round(delay) || 0)),
+        });
         setAutostart(enable);
         setSilent(silentMode);
+        setStartupDelay(delay);
         toast({
           title: t("settings.autostartSaved"),
           status: "success",
@@ -144,7 +153,7 @@ export default function SettingsPage() {
         setBusy(false);
       }
     },
-    [toast, t]
+    [startupDelay, toast, t]
   );
 
   const applyKeepOpen = useCallback(
@@ -201,11 +210,6 @@ export default function SettingsPage() {
     [exitBehavior, t, toast]
   );
 
-  /**
-   * 一键安装浏览器扩展：后端定位扩展目录（必要时打开资源管理器），
-   * 这里把目录路径自动复制进剪贴板，再用 Modal 告诉用户浏览器里怎么点一下。
-   * 浏览器不允许程序静默装扩展，所以只能"半自动"。
-   */
   /** 查一次扩展状态；后端命令未就绪时保持 null（界面显示 —） */
   const refreshExtStatus = useCallback(async () => {
     try {
@@ -214,6 +218,13 @@ export default function SettingsPage() {
         port: number;
         ping_age_sec: number;
         extracted: boolean;
+        installed: boolean;
+        takeover: boolean;
+        policy_installed: boolean;
+        external_registered: boolean;
+        ext_id: string;
+        version: string;
+        browser: string;
         dir: string;
       }>("extension_status");
       setExtStatus(s);
@@ -229,41 +240,124 @@ export default function SettingsPage() {
     return () => window.clearInterval(timer);
   }, [refreshExtStatus]);
 
-  const handleInstallExtension = useCallback(async () => {
+  /** 安装后核验：文件/密钥/CRX/清单/注册表/策略/桥接/心跳逐项出结果。 */
+  const verifyExtension = useCallback(
+    async (showToast = true) => {
+      setExtVerifying(true);
+      try {
+        const r = await invoke<{
+          ok: boolean;
+          checks: { name: string; ok: boolean; detail: string }[];
+        }>("extension_verify");
+        setExtVerify(r);
+        if (showToast) {
+          toast({
+            title: r?.ok ? t("settings.extVerifyOk") : t("settings.extVerifyPartial"),
+            status: r?.ok ? "success" : "warning",
+            duration: 3200,
+            isClosable: true,
+          });
+        }
+        await refreshExtStatus();
+      } catch (e) {
+        console.error("扩展核验失败:", e);
+        toast({ title: explainErrorText(e), status: "error", duration: 4000, isClosable: true });
+      } finally {
+        setExtVerifying(false);
+      }
+    },
+    [refreshExtStatus, t, toast],
+  );
+
+  /**
+   * 安装 / 修复：释放文件 → 签名 → 同版本完整性检查 → 注册表 → 策略。
+   * 与「启用接管」是两个独立动作；安装完成后自动核验。
+   */
+  const installExtension = useCallback(async () => {
     if (extInstalling) return;
     setExtInstalling(true);
-    setExtError(null);
     setExtResult(null);
-    setExtCopied(false);
     try {
-      const res = await invoke<ExtensionInstallResult>("install_browser_extension");
-      setExtResult(res);
-      setExtOpen(true);
-      const dir = typeof res?.dir === "string" ? res.dir : "";
-      if (dir) {
-        try {
-          const { writeText } = await import("@tauri-apps/plugin-clipboard-manager");
-          await writeText(dir);
-          setExtCopied(true);
-        } catch (copyErr) {
-          console.error("复制扩展目录失败:", copyErr);
-        }
-      }
+      const r = await invoke<{
+        ok: boolean;
+        message: string;
+        reused: boolean;
+        crx_written: boolean;
+        warnings: string[];
+      }>("extension_install");
+      setExtResult(r);
       toast({
-        title: t("settings.extensionInstalled"),
-        status: "success",
-        duration: 2200,
+        title: r?.message || t("settings.extensionInstalled"),
+        status: r?.ok ? "success" : "warning",
+        duration: 4200,
         isClosable: true,
       });
+      await verifyExtension(false);
     } catch (e) {
       console.error("安装浏览器扩展失败:", e);
-      setExtError(explainError(e));
-      setExtOpen(true);
-      toast({ title: explainErrorText(e), status: "error", duration: 4000, isClosable: true });
+      setExtResult({ ok: false, message: explainErrorText(e), reused: false, crx_written: false, warnings: [] });
+      toast({ title: explainErrorText(e), status: "error", duration: 4500, isClosable: true });
     } finally {
       setExtInstalling(false);
     }
-  }, [extInstalling, t, toast]);
+  }, [extInstalling, t, toast, verifyExtension]);
+
+  /**
+   * 手动安装：把内嵌扩展解压到「文档\Lunath Download Tool\手动安装扩展\…」（可见目录），
+   * 复制的是这个文件夹本身的路径，然后打开浏览器扩展页。不生成 zip，也就没有残留压缩包。
+   */
+  const manualInstall = useCallback(async () => {
+    if (extManualBusy) return;
+    setExtManualBusy(true);
+    try {
+      const r = await invoke<{ ok: boolean; dir: string; browser: string }>(
+        "extension_prepare_manual",
+      );
+      let copied = false;
+      try {
+        const { writeText } = await import("@tauri-apps/plugin-clipboard-manager");
+        await writeText(r.dir);
+        copied = true;
+      } catch (e) {
+        console.error("复制扩展路径失败:", e);
+      }
+      const opened = await invoke<string>("extension_open_manager").catch(() => "");
+      toast({
+        title: opened
+          ? t("settings.extManualOpened", { browser: opened })
+          : t("settings.extManualCopied"),
+        description: copied ? r.dir : t("settings.extManualCopyFailed"),
+        status: "success",
+        duration: 6000,
+        isClosable: true,
+      });
+      await refreshExtStatus();
+    } catch (e) {
+      console.error("准备手动安装目录失败:", e);
+      toast({ title: explainErrorText(e), status: "error", duration: 4500, isClosable: true });
+    } finally {
+      setExtManualBusy(false);
+    }
+  }, [extManualBusy, refreshExtStatus, t, toast]);
+
+  /** 启用 / 停用接管：只改应用层开关，扩展后台通过桥接同步，不重装。 */
+  const setExtensionTakeover = useCallback(
+    async (enabled: boolean) => {
+      try {
+        await invoke("extension_set_takeover", { enabled });
+        setExtStatus((s) => (s ? { ...s, takeover: enabled } : s));
+        toast({
+          title: enabled ? t("settings.extensionEnabled") : t("settings.extensionDisabled"),
+          status: "success",
+          duration: 2200,
+          isClosable: true,
+        });
+      } catch (e) {
+        toast({ title: explainErrorText(e), status: "error", duration: 3500, isClosable: true });
+      }
+    },
+    [t, toast],
+  );
 
   const Row = ({
     title,
@@ -321,10 +415,6 @@ export default function SettingsPage() {
     color: selected ? undefined : subTextColor,
   });
 
-  // 扩展管理页地址：检测到 Edge 就给 edge://，其余按 Chrome 处理
-  const extManageUrl =
-    extResult && /edge/i.test(extResult.browser || "") ? "edge://extensions" : "chrome://extensions";
-
   return (
     <>
       <VStack align="stretch" spacing={5} maxW="820px" mx="auto">
@@ -360,6 +450,39 @@ export default function SettingsPage() {
                 onChange={(v) => void applyAutostart(autostart, v)}
                 disabled={busy || !autostart}
               />
+            </Box>
+            {/* 错峰启动：开机后等 N 秒再露面，避免和系统启动项抢资源 */}
+            <Box borderTop="1px solid" borderColor={divider} py={4}>
+              <Flex align="center" justify="space-between" gap={6}>
+                <Box minW={0}>
+                  <Text fontSize="13.5px" fontWeight="500" color={textColor} mb={1}>
+                    {t("settings.startupDelay")}
+                  </Text>
+                  <Text fontSize="12px" color={subTextColor} lineHeight="1.55">
+                    {t("settings.startupDelayDesc")}
+                  </Text>
+                </Box>
+                <HStack spacing={2} flexShrink={0}>
+                  <Input
+                    type="number"
+                    min={0}
+                    max={300}
+                    w="82px"
+                    size="sm"
+                    textAlign="center"
+                    value={startupDelay}
+                    isDisabled={!autostart || busy}
+                    onChange={(e) => setStartupDelay(Math.max(0, Math.min(300, Number(e.target.value) || 0)))}
+                    onBlur={() => void applyAutostart(autostart, silent, startupDelay)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") void applyAutostart(autostart, silent, startupDelay);
+                    }}
+                  />
+                  <Text fontSize="12px" color={subTextColor}>
+                    {t("settings.startupDelayUnit")}
+                  </Text>
+                </HStack>
+              </Flex>
             </Box>
           </Box>
         </Panel>
@@ -478,23 +601,126 @@ export default function SettingsPage() {
             </Text>
           </Box>
           <Box borderTop="1px solid" borderColor={divider} py={4}>
-            <Text fontSize="13.5px" fontWeight="500" color={textColor} mb={1}>
-              {t("settings.extensionTitle")}
+            <HStack spacing={2} mb={1}>
+              <Puzzle size={14} color={iconMuted} />
+              <Text fontSize="13.5px" fontWeight="500" color={textColor}>
+                {t("settings.extensionTitle")}
+              </Text>
+            </HStack>
+            <Text fontSize="12px" color={subTextColor} lineHeight="1.55">
+              {extStatus?.installed
+                ? extStatus.ping_age_sec >= 0 && extStatus.ping_age_sec < 120
+                  ? t("settings.extensionConnectedDesc", { browser: extStatus.browser || "浏览器" })
+                  : t("settings.extensionInstalledDesc", { browser: extStatus.browser || "浏览器" })
+                : t("settings.extensionDesc")}
             </Text>
-            <Text fontSize="12px" color={subTextColor} mb={3} lineHeight="1.55">
-              {t("settings.extensionDesc")}
-            </Text>
-            <Button
-              className="ldt-button"
-              size="sm"
-              leftIcon={<Puzzle size={14} />}
-              isLoading={extInstalling}
-              loadingText={t("settings.extensionInstalling")}
-              onClick={() => void handleInstallExtension()}
+            <Text
+              fontSize="11.5px"
+              mt={1}
+              color={extStatus?.installed ? okColor : warnColor}
             >
-              {t("settings.extensionInstall")}
-            </Button>
+              {extInstalling
+                ? t("settings.extensionInstalling")
+                : extStatus?.installed
+                  ? `${t("settings.extInstalledState")} · ${t("settings.extVersion")} ${extStatus.version} · ${
+                      extStatus.takeover ? t("settings.extTakeoverOn") : t("settings.extTakeoverOff")
+                    }`
+                  : t("settings.extNotInstalled")}
+            </Text>
+            {/* 操作区：横向一排、占满整行，按钮大而明显（不再竖着挤在右边） */}
+            <Flex align="center" gap={3} wrap="wrap" mt={4}>
+              <Button
+                className="ldt-button"
+                size="sm"
+                colorScheme="blue"
+                px={4}
+                leftIcon={<Puzzle size={14} />}
+                isLoading={extInstalling}
+                loadingText={t("settings.extensionInstalling")}
+                onClick={() => void installExtension()}
+              >
+                {extStatus?.installed ? t("settings.extRepair") : t("settings.extInstallBtn")}
+              </Button>
+              <Button
+                className="ldt-button"
+                size="sm"
+                variant="outline"
+                colorScheme="blue"
+                px={4}
+                leftIcon={<BookOpenCheck size={14} />}
+                onClick={() => navigate("/ext-guide")}
+              >
+                {t("settings.guideBtn")}
+              </Button>
+              <Button
+                className="ldt-button"
+                size="sm"
+                variant="outline"
+                px={4}
+                isLoading={extManualBusy}
+                leftIcon={<ExternalLink size={14} />}
+                onClick={() => void manualInstall()}
+              >
+                {t("settings.extManualBtn")}
+              </Button>
+              <Button
+                className="ldt-button"
+                size="sm"
+                variant="outline"
+                px={4}
+                isLoading={extVerifying}
+                leftIcon={<ShieldCheck size={14} />}
+                onClick={() => void verifyExtension()}
+              >
+                {t("settings.extVerifyBtn")}
+              </Button>
+              <HStack spacing={2} ml="auto">
+                <Text fontSize="12px" color={subTextColor}>
+                  {t("settings.extTakeover")}
+                </Text>
+                <Switch
+                  isChecked={extStatus?.installed === true && extStatus?.takeover === true}
+                  isDisabled={!extStatus?.installed}
+                  onChange={(e) => void setExtensionTakeover(e.target.checked)}
+                  colorScheme="blue"
+                  size="md"
+                />
+              </HStack>
+            </Flex>
           </Box>
+
+          {/* 安装/核验结果：让用户一眼看到卡在哪一步 */}
+          {(extResult || extVerify) && (
+            <Box borderTop="1px solid" borderColor={divider} py={3}>
+              {extResult && (
+                <Text fontSize="12px" color={extResult.ok ? textColor : warnColor} mb={extVerify ? 2 : 0}>
+                  {extResult.message}
+                  {extResult.reused ? `（${t("settings.extReused")}）` : ""}
+                  {extResult.warnings?.length ? ` · ${extResult.warnings.join("；")}` : ""}
+                </Text>
+              )}
+              {extVerify && (
+                <VStack align="stretch" spacing={1}>
+                  <Text fontSize="12px" color={extVerify.ok ? okColor : warnColor} fontWeight="500">
+                    {t("settings.extVerifyTitle")}：{extVerify.ok ? t("settings.extVerifyOk") : t("settings.extVerifyPartial")}
+                  </Text>
+                  {extVerify.checks.map((c) => (
+                    <HStack key={c.name} spacing={2} align="flex-start">
+                      <Text fontSize="11.5px" color={c.ok ? okColor : warnColor} flexShrink={0}>
+                        {c.ok ? "✓" : "✗"}
+                      </Text>
+                      <Text fontSize="11.5px" color={textColor} flexShrink={0}>
+                        {c.name}
+                      </Text>
+                      <Text fontSize="11.5px" color={subTextColor} wordBreak="break-all">
+                        {c.detail}
+                      </Text>
+                    </HStack>
+                  ))}
+                </VStack>
+              )}
+            </Box>
+          )}
 
           {/* 扩展状态：把"装了到底连上没有"直接摊开，而不是让用户猜 */}
           <Box borderTop="1px solid" borderColor={divider} py={4}>
@@ -583,129 +809,6 @@ export default function SettingsPage() {
           </Box>
         </Panel>
       </VStack>
-
-      {/* 扩展安装结果 / 失败说明 */}
-      <Modal
-        isOpen={extOpen}
-        onClose={() => setExtOpen(false)}
-        isCentered
-        size="lg"
-        scrollBehavior="inside"
-      >
-        <ModalOverlay bg="rgba(0,0,0,0.55)" />
-        <ModalContent className="ldt-modal" borderRadius="12px">
-          <ModalHeader fontSize="16px" fontWeight="600" color={textColor}>
-            {extError ? t("settings.extensionFailedTitle") : t("settings.extensionModalTitle")}
-          </ModalHeader>
-          <ModalBody>
-            {extError ? (
-              <VStack align="stretch" spacing={3}>
-                <Text fontSize="13px" color={textColor} lineHeight="1.7">
-                  {formatExplainedError(extError)}
-                </Text>
-                {extError.raw ? (
-                  <Box>
-                    <Text fontSize="11px" color={subTextColor} mb={1}>
-                      {t("settings.extensionRawLabel")}
-                    </Text>
-                    <Code
-                      display="block"
-                      p={2}
-                      borderRadius="6px"
-                      fontSize="11px"
-                      whiteSpace="pre-wrap"
-                      wordBreak="break-all"
-                    >
-                      {extError.raw}
-                    </Code>
-                  </Box>
-                ) : null}
-              </VStack>
-            ) : extResult ? (
-              <VStack align="stretch" spacing={4}>
-                <Text fontSize="13px" color={textColor} lineHeight="1.7">
-                  {extResult.message}
-                </Text>
-
-                <HStack spacing={2} align="baseline">
-                  <Text fontSize="12px" color={subTextColor} flexShrink={0}>
-                    {t("settings.extensionBrowser")}
-                  </Text>
-                  <Text fontSize="12.5px" color={textColor} wordBreak="break-all">
-                    {extResult.browser || t("settings.extensionBrowserUnknown")}
-                    {extResult.browser_path ? " · " + extResult.browser_path : ""}
-                  </Text>
-                </HStack>
-
-                <Box>
-                  <HStack justify="space-between" align="center" mb={1}>
-                    <Text fontSize="12px" color={subTextColor}>
-                      {t("settings.extensionPath")}
-                    </Text>
-                    <Text fontSize="11px" color={extCopied ? okColor : warnColor}>
-                      {extCopied
-                        ? t("settings.extensionPathCopied")
-                        : t("settings.extensionPathCopyFailed")}
-                    </Text>
-                  </HStack>
-                  <Code
-                    display="block"
-                    p={2}
-                    borderRadius="6px"
-                    fontSize="11px"
-                    whiteSpace="pre-wrap"
-                    wordBreak="break-all"
-                  >
-                    {extResult.dir}
-                  </Code>
-                </Box>
-
-                <Box borderTop="1px solid" borderColor={divider} pt={3}>
-                  <Text fontSize="12px" fontWeight="500" color={textColor} mb={2}>
-                    {t("settings.extensionHowTo")}
-                  </Text>
-                  <VStack align="stretch" spacing={1}>
-                    <Text fontSize="12px" color={subTextColor} lineHeight="1.6">
-                      1. {t("settings.extensionStep1", { url: extManageUrl })}
-                    </Text>
-                    <Text fontSize="12px" color={subTextColor} lineHeight="1.6">
-                      2. {t("settings.extensionStep2")}
-                    </Text>
-                    <Text fontSize="12px" color={subTextColor} lineHeight="1.6">
-                      3. {t("settings.extensionStep3")}
-                    </Text>
-                  </VStack>
-                </Box>
-
-                <Text fontSize="12px" color={warnColor} lineHeight="1.7">
-                  {t("settings.extensionManualNote")}
-                </Text>
-              </VStack>
-            ) : null}
-          </ModalBody>
-          <ModalFooter gap={2}>
-            <Button
-              className="ldt-button"
-              size="sm"
-              variant="ghost"
-              color={subTextColor}
-              onClick={() => setExtOpen(false)}
-            >
-              {t("settings.extensionClose")}
-            </Button>
-            {extError ? (
-              <Button
-                className="ldt-button"
-                size="sm"
-                isLoading={extInstalling}
-                onClick={() => void handleInstallExtension()}
-              >
-                {t("settings.extensionRetry")}
-              </Button>
-            ) : null}
-          </ModalFooter>
-        </ModalContent>
-      </Modal>
     </>
   );
 }

@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Lunath_Download_Expand 安装教程（图文版）</title>
+<style>
+  body{margin:0;background:#f4f6fa;color:#1a202c;font:16px/1.75 "Microsoft YaHei","Segoe UI",sans-serif}
+  .wrap{max-width:1100px;margin:0 auto;padding:32px 24px 80px}
+  h1{font-size:32px;margin:0 0 8px}
+  .sub{color:#5a6b85;margin-bottom:28px}
+  .card{background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:24px;margin:20px 0;box-shadow:0 2px 8px rgba(15,23,42,.06)}
+  h2{font-size:24px;margin:0 0 12px}
+  .num{display:inline-flex;width:36px;height:36px;border-radius:50%;background:#2f6fed;color:#fff;align-items:center;justify-content:center;font-weight:700;margin-right:10px}
+  .warn{background:#fff4e5;border:1px solid #f6c177;color:#8a4b00;border-radius:10px;padding:14px 18px;margin:16px 0;font-weight:600}
+  .ok{background:#e9f8ef;border:1px solid #7bd39b;color:#11663a;border-radius:10px;padding:14px 18px;margin:16px 0}
+  img{display:block;width:100%;height:auto;border:1px solid #d7dee8;border-radius:8px;margin:10px 0}
+  code{background:#eef2f8;padding:2px 6px;border-radius:4px;font-family:Consolas,monospace}
+  .big{font-size:20px;font-weight:700}
+  ul{padding-left:24px}
+  .path{background:#1c1e24;color:#fff;padding:12px 16px;border-radius:8px;font-family:Consolas,monospace;word-break:break-all}
+  .footer{color:#718096;font-size:14px;margin-top:30px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Lunath_Download_Expand 安装教程</h1>
+  <div class="sub">本教程由 Lunath Download Tool 释放到桌面，照着做即可，全程约 2 分钟。</div>
+
+  <div class="ok">
+    扩展文件夹已经帮你解压好，路径在下面第 3 步里（也可在 Lunath Download Tool 的
+    「设置 → 浏览器扩展 → 安装教程」里一键复制、一键打开扩展页）。
+  </div>
+
+  <div class="card">
+    <h2><span class="num">1</span>打开 Edge 的扩展页</h2>
+    <p>打开 Microsoft Edge，在最上面的地址栏输入下面这一行，按回车：</p>
+    <div class="path">edge://extensions/</div>
+    <p>提示：在 Lunath Download Tool 里点「打开扩展管理页」可以自动跳到这一步。</p>
+    <img src="images/01-address.png" alt="在地址栏输入 edge://extensions/">
+  </div>
+
+  <div class="card">
+    <h2><span class="num">2</span>打开「开发人员模式」</h2>
+    <p>页面左下角有一个 <span class="big">开发人员模式</span> 开关，点一下让它变成蓝色（打开）。</p>
+    <p>打开后，页面顶部会出现一排按钮，其中有一个 <span class="big">加载解压缩的扩展</span>。</p>
+    <img src="images/02-load-unpacked.png" alt="打开开发人员模式并点击加载解压缩的扩展">
+  </div>
+
+  <div class="card">
+    <h2><span class="num">3</span>选择扩展文件夹</h2>
+    <p>点击 <span class="big">加载解压缩的扩展</span>，会弹出一个选择文件夹的窗口。</p>
+    <p>把下面这个文件夹的完整路径复制到窗口上方的地址栏，按回车，然后点 <span class="big">选择文件夹</span>：</p>
+    <div class="path">{EXT_DIR}</div>
+    <div class="warn">
+      注意：要选 <b>Lunath_Download_Expand_1.2.2 这个文件夹本身</b>（里面有 manifest.json），
+      不要选它里面的 icons 文件夹，也不要多选一层。
+    </div>
+    <img src="images/03-select-folder.png" alt="把路径粘贴到文件夹选择窗口">
+  </div>
+
+  <div class="card">
+    <h2><span class="num">4</span>确认安装成功</h2>
+    <p>选择文件夹后，扩展列表里会出现 <span class="big">Lunath_Download_Expand</span>，右边开关默认是打开的。</p>
+    <ul>
+      <li>如果列表里没有，回到第 3 步重新选一次，确认选的是带 <code>manifest.json</code> 的文件夹。</li>
+      <li>浏览器提示「不是来自已知来源」是正常的，这是解压安装的固定提示，不影响使用。</li>
+    </ul>
+    <div class="ok">看到 Lunath_Download_Expand 卡片，并且开关是蓝色，就安装完成了。</div>
+  </div>
+
+  <div class="card">
+    <h2><span class="num">5</span>让扩展连上桌面端</h2>
+    <p>打开 Lunath Download Tool 桌面程序（或 Lunath Box）。点浏览器右上角的扩展图标，
+    弹窗显示 <span class="big">已连接</span> 就说明接管生效。</p>
+    <p>之后浏览器下载会自动交给桌面下载器；桌面端没开时会自动用浏览器原生下载，不会卡住。</p>
+  </div>
+
+  <div class="card">
+    <h2>常见问题</h2>
+    <ul>
+      <li><b>看不到「开发人员模式」或「加载解压缩的扩展」？</b><br>
+        把 Edge 窗口拉大一些，开关在左下角；如果是公司/学校电脑，可能被管理员策略禁用，需要用个人电脑。</li>
+      <li><b>提示「无法加载扩展」或「清单文件缺失」？</b><br>
+        选错文件夹了。重新点「加载解压缩的扩展」，选中第 3 步的路径（里面应直接看到 manifest.json）。</li>
+      <li><b>扩展弹窗显示「未连接」？</b><br>
+        先启动 Lunath Download Tool 桌面程序；再点弹窗里的刷新/重试。仍不行就看桌面端设置页的桥接端口。</li>
+      <li><b>想卸载？</b><br>
+        回到 <code>edge://extensions/</code>，在 Lunath_Download_Expand 卡片上点「删除」。</li>
+    </ul>
+  </div>
+
+  <div class="footer">
+    隐私说明：扩展只与本机 127.0.0.1 的桌面下载器通信，不上传浏览记录、下载内容或个人信息，无广告与远程代码。
+  </div>
+</div>
+</body>
+</html>

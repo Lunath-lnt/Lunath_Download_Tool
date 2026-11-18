@@ -457,7 +457,7 @@ const MAX_SEGMENTS: i32 = 64;
 /// LunathBox 偏差（上游 2）：对齐 IDM 的体验——容忍型服务器不必从零爬坡，
 /// 首个评估窗即可观察 4 连接的真实基线；惩罚型服务器由 collapse 回滚
 /// （0.65 判据）+ 域名 cap 记忆兜底，起步即 4 的额外风险有限。
-const RAMP_INITIAL_WORKERS: usize = 16;
+const RAMP_INITIAL_WORKERS: usize = 24;
 
 /// ramp 评估窗口间隔（秒）：每窗口测一次总吞吐，决定扩容/冻结。
 const RAMP_TICK_SECS: u64 = 2;
@@ -511,7 +511,7 @@ const RANGE_FAMILY_DISCARD_MAX: i64 = 8 * 1024 * 1024;
 /// 新连接建立时的突发额度会让紧随其后的 2s 评估窗虚高，1.05 判据被
 /// 突发噪声骗过、一路爬进惩罚区。提高到 1.25 要求"持续显著增益"
 /// 才继续扩容，代价是甜点估计略保守（可接受：宁少勿罚）。
-const RAMP_IMPROVE_FACTOR: f64 = 1.08;
+const RAMP_IMPROVE_FACTOR: f64 = 1.05;
 
 /// 扩容崩塌判据：扩容后窗口吞吐 < 扩容前吞吐 × 此系数，说明服务器对新增
 /// 连接施加了惩罚性限速（按连接均分带宽并压低单连接速率）。此时仅冻结是
@@ -792,7 +792,7 @@ const TAIL_MIN_SPLIT_BYTES: i64 = 64 * 1024; // 64 KB
 ///
 /// 定时预拆分最大 Active 段为 Pending，使下一个完成的 worker 无需在 Done
 /// 处理的关键路径上计算拆分 + DB 持久化，直接从 Pending 队列取任务。
-const PROACTIVE_SPLIT_INTERVAL_SECS: u64 = 2;
+const PROACTIVE_SPLIT_INTERVAL_SECS: u64 = 1;
 
 /// 默认 BufWriter 容量（低速/小段场景）。
 const BUF_WRITER_CAPACITY_SMALL: usize = 512 * 1024; // 512 KB
@@ -2285,8 +2285,14 @@ pub async fn run_coordinated_download(
     // 本地写盘停顿事件的窗口基线（逐窗取增量，作为「吞吐下降是否可归因于
     // 本地 IO」的证据，见 IO_STALL_THRESHOLD_MS）。
     let mut ramp_last_io_stalls = io_stall_events();
-    let mut ramp_interval = tokio::time::interval(Duration::from_secs(RAMP_TICK_SECS));
-    ramp_interval.tick().await; // consume the immediate first tick
+    // 首个评估窗提前到 500ms：开放式首段必须单独先发（配额型端点的生命线），
+    // 旧实现要等满一个 2s tick 才放出其余 worker —— 用户感知就是"起步慢半拍"。
+    // 500ms 足以观察到首响应（206/200）并让其余连接接上，同时不增加同时开局
+    // 的请求数（第一个 tick 之后仍按正常 2s 节奏评估）。
+    let mut ramp_interval = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_millis(500),
+        Duration::from_secs(RAMP_TICK_SECS),
+    );
 
     // ---- ProxyMode::Auto 热切换状态机（None 时零开销）----
     // 由下方 ramp tick 驱动：守卫命中才 off-loop 采样，采样证明代理显著
@@ -7186,14 +7192,14 @@ mod tests {
     #[test]
     fn initial_allowed_workers_hint_semantics() {
         use super::RAMP_INITIAL_WORKERS;
-        // 无提示 → 保守起步
-        assert_eq!(initial_allowed_workers(16, None), RAMP_INITIAL_WORKERS);
+        // 无提示 → 按默认起步（cap 足够大时就是这个常量）
+        assert_eq!(initial_allowed_workers(64, None), RAMP_INITIAL_WORKERS);
         // 提示直接抬起点，但绝不越过 worker_cap
         assert_eq!(initial_allowed_workers(16, Some(16)), 16);
         assert_eq!(initial_allowed_workers(8, Some(16)), 8);
         // 不高于默认起步的提示不生效（无信息量）
-        assert_eq!(initial_allowed_workers(16, Some(1)), RAMP_INITIAL_WORKERS);
-        assert_eq!(initial_allowed_workers(16, Some(2)), RAMP_INITIAL_WORKERS);
+        assert_eq!(initial_allowed_workers(64, Some(1)), RAMP_INITIAL_WORKERS);
+        assert_eq!(initial_allowed_workers(64, Some(2)), RAMP_INITIAL_WORKERS);
         // 单连接 cap 恒压制
         assert_eq!(initial_allowed_workers(1, Some(16)), 1);
     }
