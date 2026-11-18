@@ -16,9 +16,9 @@ import { invoke } from "@tauri-apps/api/core";
 import { BookOpenCheck, ExternalLink, Puzzle, RotateCcw, ShieldCheck } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { useNavigate } from "react-router-dom";
 import { Panel } from "@/components/ui/panel";
 import { CustomSelect } from "@/components/special/custom-select";
+import { ExtensionGuideModal } from "@/components/special/extension-guide-modal";
 import { useThemeMode } from "@/contexts/theme-mode-context";
 import { explainErrorText } from "@/lib/error-explain";
 import {
@@ -44,7 +44,6 @@ type ExitBehavior = "close" | "tray" | "ask";
 export default function SettingsPage() {
   const { t } = useTranslation();
   const toast = useToast();
-  const navigate = useNavigate();
   const { themeMode, setThemeMode } = useThemeMode();
 
   const [autostart, setAutostart] = useState(false);
@@ -77,6 +76,8 @@ export default function SettingsPage() {
   // 浏览器扩展：安装与启用拆成两个独立动作
   const [extInstalling, setExtInstalling] = useState(false);
   const [extVerifying, setExtVerifying] = useState(false);
+  // 图文教程弹层（设置页按钮展开，不常驻）
+  const [guideOpen, setGuideOpen] = useState(false);
   const [extManualBusy, setExtManualBusy] = useState(false);
   const [extResult, setExtResult] = useState<{
     ok: boolean;
@@ -142,13 +143,15 @@ export default function SettingsPage() {
         setSilent(silentMode);
         setStartupDelay(delay);
         toast({
+          id: "ldt-settings",
+          containerStyle: { maxW: "380px" },
           title: t("settings.autostartSaved"),
           status: "success",
           duration: 1800,
           isClosable: true,
         });
       } catch (e) {
-        toast({ title: explainErrorText(e), status: "error", duration: 3500, isClosable: true });
+        toast({ id: "ldt-settings", containerStyle: { maxW: "380px" }, title: explainErrorText(e), status: "error", duration: 3500, isClosable: true });
       } finally {
         setBusy(false);
       }
@@ -162,7 +165,7 @@ export default function SettingsPage() {
         await invoke("set_keep_open_after_download", { enable });
         setKeepOpen(enable);
       } catch (e) {
-        toast({ title: explainErrorText(e), status: "error", duration: 3000, isClosable: true });
+        toast({ id: "ldt-settings", containerStyle: { maxW: "380px" }, title: explainErrorText(e), status: "error", duration: 3000, isClosable: true });
       }
     },
     [toast]
@@ -183,7 +186,7 @@ export default function SettingsPage() {
         const { default: i18n } = await import("@/lib/i18n");
         await i18n.changeLanguage(next);
       } catch (e) {
-        toast({ title: explainErrorText(e), status: "error", duration: 3000, isClosable: true });
+        toast({ id: "ldt-settings", containerStyle: { maxW: "380px" }, title: explainErrorText(e), status: "error", duration: 3000, isClosable: true });
       }
     },
     [toast]
@@ -197,6 +200,8 @@ export default function SettingsPage() {
       try {
         await invoke("set_exit_behavior", { behavior: next });
         toast({
+          id: "ldt-settings",
+          containerStyle: { maxW: "380px" },
           title: t("settings.exitBehaviorSaved"),
           status: "success",
           duration: 1600,
@@ -204,7 +209,7 @@ export default function SettingsPage() {
         });
       } catch (e) {
         setExitBehavior(prev);
-        toast({ title: explainErrorText(e), status: "error", duration: 3500, isClosable: true });
+        toast({ id: "ldt-settings", containerStyle: { maxW: "380px" }, title: explainErrorText(e), status: "error", duration: 3500, isClosable: true });
       }
     },
     [exitBehavior, t, toast]
@@ -252,6 +257,8 @@ export default function SettingsPage() {
         setExtVerify(r);
         if (showToast) {
           toast({
+            id: "ldt-settings",
+            containerStyle: { maxW: "380px" },
             title: r?.ok ? t("settings.extVerifyOk") : t("settings.extVerifyPartial"),
             status: r?.ok ? "success" : "warning",
             duration: 3200,
@@ -261,7 +268,7 @@ export default function SettingsPage() {
         await refreshExtStatus();
       } catch (e) {
         console.error("扩展核验失败:", e);
-        toast({ title: explainErrorText(e), status: "error", duration: 4000, isClosable: true });
+        toast({ id: "ldt-settings", containerStyle: { maxW: "380px" }, title: explainErrorText(e), status: "error", duration: 4000, isClosable: true });
       } finally {
         setExtVerifying(false);
       }
@@ -296,7 +303,7 @@ export default function SettingsPage() {
     } catch (e) {
       console.error("安装浏览器扩展失败:", e);
       setExtResult({ ok: false, message: explainErrorText(e), reused: false, crx_written: false, warnings: [] });
-      toast({ title: explainErrorText(e), status: "error", duration: 4500, isClosable: true });
+      toast({ id: "ldt-settings", containerStyle: { maxW: "380px" }, title: explainErrorText(e), status: "error", duration: 4500, isClosable: true });
     } finally {
       setExtInstalling(false);
     }
@@ -334,7 +341,7 @@ export default function SettingsPage() {
       await refreshExtStatus();
     } catch (e) {
       console.error("准备手动安装目录失败:", e);
-      toast({ title: explainErrorText(e), status: "error", duration: 4500, isClosable: true });
+      toast({ id: "ldt-settings", containerStyle: { maxW: "380px" }, title: explainErrorText(e), status: "error", duration: 4500, isClosable: true });
     } finally {
       setExtManualBusy(false);
     }
@@ -347,13 +354,15 @@ export default function SettingsPage() {
         await invoke("extension_set_takeover", { enabled });
         setExtStatus((s) => (s ? { ...s, takeover: enabled } : s));
         toast({
+          id: "ldt-settings",
+          containerStyle: { maxW: "380px" },
           title: enabled ? t("settings.extensionEnabled") : t("settings.extensionDisabled"),
           status: "success",
           duration: 2200,
           isClosable: true,
         });
       } catch (e) {
-        toast({ title: explainErrorText(e), status: "error", duration: 3500, isClosable: true });
+        toast({ id: "ldt-settings", containerStyle: { maxW: "380px" }, title: explainErrorText(e), status: "error", duration: 3500, isClosable: true });
       }
     },
     [t, toast],
@@ -648,7 +657,7 @@ export default function SettingsPage() {
                 colorScheme="blue"
                 px={4}
                 leftIcon={<BookOpenCheck size={14} />}
-                onClick={() => navigate("/ext-guide")}
+                onClick={() => setGuideOpen(true)}
               >
                 {t("settings.guideBtn")}
               </Button>
@@ -695,8 +704,6 @@ export default function SettingsPage() {
               {extResult && (
                 <Text fontSize="12px" color={extResult.ok ? textColor : warnColor} mb={extVerify ? 2 : 0}>
                   {extResult.message}
-                  {extResult.reused ? `（${t("settings.extReused")}）` : ""}
-                  {extResult.warnings?.length ? ` · ${extResult.warnings.join("；")}` : ""}
                 </Text>
               )}
               {extVerify && (
@@ -809,6 +816,9 @@ export default function SettingsPage() {
           </Box>
         </Panel>
       </VStack>
+
+      {/* 浏览器扩展图文教程：按钮展开的弹层，不常驻页面 */}
+      <ExtensionGuideModal isOpen={guideOpen} onClose={() => setGuideOpen(false)} />
     </>
   );
 }
