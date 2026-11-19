@@ -339,3 +339,13 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     .catch(() => sendResponse({ ok: false, port: 0 }));
   return true; // 异步响应
 });
+
+
+// v1.2.0：单击图标直接开/关接管，不再展开菜单。
+chrome.action.onClicked.addListener(async () => {
+  const data = await chrome.storage.local.get(['enabled']);
+  const next = !data.enabled;
+  await chrome.storage.local.set({ enabled: next });
+  chrome.action.setBadgeText({ text: next ? '开' : '关' });
+  chrome.action.setBadgeBackgroundColor({ color: next ? '#2f855a' : '#e05a5a' });
+});

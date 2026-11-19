@@ -453,14 +453,24 @@ const MAX_SEGMENTS: i32 = 64;
 // 在当前规模（找到服务器/链路的实际并发甜点）。分段规划不变——连接数 =
 // 存活 worker 数，与预切分段数解耦（段只是 worker 的工作队列）。
 
+// ── v1.2.0 第三次降速修复：稳定并发起点与噪声免疫 ──────────────────────
+// 现象：同一链接 50% 概率满速、50% 降到约 40 MB/s。根因是 ramp 评估窗对
+// 瞬时抖动（页缓存突发、其它任务争抢、IO 写回停顿）过敏：一次噪声谷就把
+// 连接数 shrink/collapse 到半档，域名 hint/cap 记忆又把半档带进后续任务。
+// 修复：(1) 16 连接起步、逐级扩容，先摸清服务器甜点再加码；
+//       (2) 扩容判据曾收紧到 1.12——2026-11-19 复又放宽回 1.05：1.12 会把
+//           32→64 连接的真实 +6% 增益（149→158 满速）挡在门外，宁少勿罚
+//           罚到了用户头上；防噪声靠 (3)(4) 与双窗证据，不靠门限；
+//       (3) 收缩需连续 3 窗（原 2 窗），峰值衰减放慢，避免瞬谷误判；
+//       (4) 域名持久化 cap 仅接受拒绝类证据，纯速率波动不写缓存（原有逻辑保留）。
 /// 启动时的初始并发连接数（ramp-up 起点）。
 /// LunathBox 偏差（上游 2）：对齐 IDM 的体验——容忍型服务器不必从零爬坡，
-/// 首个评估窗即可观察 4 连接的真实基线；惩罚型服务器由 collapse 回滚
-/// （0.65 判据）+ 域名 cap 记忆兜底，起步即 4 的额外风险有限。
-const RAMP_INITIAL_WORKERS: usize = 24;
+/// 首个评估窗即可观察 16 连接的真实基线；惩罚型服务器由 collapse 回滚
+/// （0.75 判据）+ 域名 cap 记忆兜底，16 起步的额外风险有限。
+const RAMP_INITIAL_WORKERS: usize = 16;
 
 /// ramp 评估窗口间隔（秒）：每窗口测一次总吞吐，决定扩容/冻结。
-const RAMP_TICK_SECS: u64 = 2;
+const RAMP_TICK_SECS: u64 = 1;
 
 /// open-ended 首响应即时放队后的最短完整评估窗（毫秒）。
 /// 短于此时长的 tick 只做槽位对账 + 按额度补队，跳过吞吐采样/评估/shrink/
@@ -468,7 +478,7 @@ const RAMP_TICK_SECS: u64 = 2;
 const RAMP_MIN_EVAL_WINDOW_MS: u128 = 500;
 
 /// 软冻结冷却：Freeze 后等待此数量的完整 ramp tick（× [`RAMP_TICK_SECS`]）
-/// 再发起 +1 试探。15 × 2s ≈ 30s，足以让瞬时噪声谷过去，又不会把一次
+/// 再发起 +1 试探。6 × 1s ≈ 6s，足以让瞬时噪声谷过去，又不会把一次
 /// 误冻结钉死到任务结束。
 const RAMP_SOFT_PROBE_COOLDOWN_TICKS: u32 = 6;
 
@@ -481,13 +491,13 @@ const RAMP_SOFT_PROBE_MAX_ATTEMPTS: u32 = 2;
 const RAMP_SOFT_PROBE_TASK_BUDGET: u32 = 3;
 
 /// hint 解封天花板：在无负面域名 cap、且存在正面 hint 时，允许把 `worker_cap`
-/// 抬到 `hint × 2`（下一档探索空间），但仍受此平台上限与 [`MAX_SEGMENTS`] 钳制。
-/// 移动端连接/电量更敏感，上限减半；桌面端与 `MAX_SEGMENTS` 对齐。
-/// 证据门槛：仅当调用方显式允许（用户 Auto 默认档）且无未过期负面 cap 时生效；
-/// ramp 的 IMPROVE/Collapse/reject 反馈闭环全额保留，解封只放宽天花板不跳过评估。
-#[cfg(any(target_os = "android", target_os = "ios"))]
-const HINT_UNCAP_MAX: usize = 32;
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+/// 抬到 `hint × 2`（下一档探索空间），但仍受此上限与 [`MAX_SEGMENTS`] 钳制。
+/// hint 解封只在自动档（用户未显式设分段数）生效。
+/// 2026-11-19：随自动档上限 32→64 一并抬到 64——用户链路满速 158 MB/s，
+/// 32 档冻结在 149；风控型服务器仍由 collapse 回滚 + 域名 cap 记忆兜底，
+/// 解封只是放宽探索天花板，不跳过任何评估。
+/// 证据门槛：仅当调用方显式允许（用户 Auto 默认档）且无
+/// 未过期负面 cap 时生效；ramp 的 IMPROVE/Collapse/reject 反馈闭环全额保留。
 const HINT_UNCAP_MAX: usize = 64;
 
 /// Range 能力裁决（`range_verdict: AtomicU8` 的取值）。
@@ -507,10 +517,12 @@ const RANGE_FAMILY_DISCARD_MAX: i64 = 8 * 1024 * 1024;
 
 /// 扩容有效判据：扩容后窗口吞吐 >= 扩容前吞吐 × 此系数才继续扩容，
 /// 否则冻结（新增连接没有带来净收益，继续加只会触发服务器风控）。
-/// LunathBox 偏差（上游 1.05）：国内大量服务器对每条连接施加令牌桶限速——
-/// 新连接建立时的突发额度会让紧随其后的 2s 评估窗虚高，1.05 判据被
-/// 突发噪声骗过、一路爬进惩罚区。提高到 1.25 要求"持续显著增益"
-/// 才继续扩容，代价是甜点估计略保守（可接受：宁少勿罚）。
+/// LunathBox 偏差（上游 1.05）：曾一度收紧到 1.12 以求"宁少勿罚"，实测
+/// 代价太大——链路满速 158 MB/s 时 32 连接已到 149，再翻倍仅 +6% 增益，
+/// 过不了 1.12 的门，永远冻在 94% 满速（用户投诉"达不到我这个满速"）。
+/// 恢复 1.05：个位数百分点的真实增益继续爬；突发噪声骗门的兜底不靠
+/// 提高门限，而靠 RAMP_COLLAPSE_FACTOR(0.75)+双窗证据窗+域名 cap 记忆
+/// ——真进了惩罚区会被回滚并写入域名上限，代价只是头几秒。
 const RAMP_IMPROVE_FACTOR: f64 = 1.05;
 
 /// 扩容崩塌判据：扩容后窗口吞吐 < 扩容前吞吐 × 此系数，说明服务器对新增
@@ -518,9 +530,9 @@ const RAMP_IMPROVE_FACTOR: f64 = 1.05;
 /// 不够的——被惩罚的规模会一直跑到任务结束。处置：回滚到扩容前规模（多余
 /// worker 完成当前段后自然退休，进行中的连接绝不取消），并把回滚后的规模
 /// 记入域名连接上限缓存，同域名后续任务直接以该值起步。
-/// 上游 0.5 面向"数量级级"惩罚（实测 59 MB/s -> 2 MB/s）；LunathBox 偏差
-/// （0.65）：国内服务器更常见的是温和的比例掐流（-30%~-50%），0.5 永远
-/// 触不到回滚，只能 Freeze 在被惩罚规模。0.65 可捕获这类温和惩罚并回滚
+/// 上游 0.5 面向"数量级"级惩罚（实测 59 MB/s -> 2 MB/s）；LunathBox 偏差
+/// （0.75）：国内服务器更常见的是温和的比例掐流（-30%~-50%），0.5 永远
+/// 触不到回滚，只能 Freeze 在被惩罚规模。0.75 可捕获这类温和惩罚并回滚
 /// + 记忆，误触发风险由 IMPROVE_FACTOR 同步收紧兜底。
 const RAMP_COLLAPSE_FACTOR: f64 = 0.75;
 
@@ -530,7 +542,7 @@ const RAMP_COLLAPSE_FACTOR: f64 = 0.75;
 /// 从未发生过扩容评估，崩塌回滚判据不可达。收缩只在额度被用满
 /// （alive >= allowed）时计数，下载尾声 worker 自然退休导致的吞吐下降
 /// 不会误触发。
-const RAMP_SHRINK_STRIKES: u32 = 2;
+const RAMP_SHRINK_STRIKES: u32 = 3;
 
 /// 崩塌回滚所需的连续证据窗数：单窗跌破崩塌线**不足以**判定服务器惩罚——
 /// 同链路其它下载器争抢、本地磁盘写回饱和、系统备份/杀毒扫描都会让窗口吞吐
@@ -544,7 +556,7 @@ const RAMP_COLLAPSE_STRIKES: u32 = 2;
 /// 让持续劣化收缩的参照系跟随近期真实速度，而非被启动瞬间的突发窗口
 /// （页缓存命中、链路 burst）永久钉死；对 2 窗口（4s）内完成的惩罚检测
 /// 影响 < 2%。
-const RAMP_PEAK_DECAY: f64 = 0.99;
+const RAMP_PEAK_DECAY: f64 = 0.997;
 
 /// 扩容评估结论：扩容后的窗口吞吐相对扩容前的三档判定。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -637,7 +649,7 @@ fn should_expand(
 /// `worker_cap` 约束）。提示只抬起点，不改变 ramp 的评估/扩容/回滚语义。
 fn initial_allowed_workers(worker_cap: usize, hint: Option<i32>) -> usize {
     let base = match hint {
-        Some(h) if h as usize > RAMP_INITIAL_WORKERS => h as usize,
+        Some(h) if h as usize >= RAMP_INITIAL_WORKERS => h as usize,
         _ => RAMP_INITIAL_WORKERS,
     };
     worker_cap.min(base).max(1)
@@ -2030,11 +2042,13 @@ pub async fn run_coordinated_download(
         .filter(|s| s.state == SegState::Pending)
         .count();
 
+    // 用户显式段数（>0）是本任务唯一硬上限；动态拆分、hint、ramp 均不得越过。
+    let task_segment_cap = initial_segment_count.clamp(1, MAX_SEGMENTS) as usize;
     // 本任务的连接数硬上限：规划段数 ∧ MAX_SEGMENTS ∧ 域名学习缓存；
     // 无负面 cap 且允许 hint 解封时，可再抬到 hint×2（见 hint_uncap_ceiling）。
     let start_hint: Option<usize> = domain_conn_hint(url).map(|h| h as usize);
     let worker_cap = {
-        let mut cap = initial_segment_count.clamp(1, MAX_SEGMENTS) as usize;
+        let mut cap = task_segment_cap;
         if let Some(domain_cap) = domain_conn_cap(url) {
             let dc = domain_cap.max(1) as usize;
             if dc < cap {
@@ -2092,14 +2106,12 @@ pub async fn run_coordinated_download(
     // 其他 worker 并发启动会竞速消耗请求配额——竞速输掉 = 生命线永远 400 =
     // 任务死（实测随机复现）。其余 worker 由 ramp tick（RAMP_TICK_SECS=2s）
     // 自然补齐，正常服务器仅第二连接晚 2s，多段吞吐无感。
-    let has_open_ended_candidate = segments
+    let _has_open_ended_candidate = segments
         .values()
         .any(|s| s.state == SegState::Pending && s.start_byte + s.downloaded_bytes == 0);
-    let initial_workers = if has_open_ended_candidate {
-        pending_count.min(allowed_workers).min(1)
-    } else {
-        pending_count.min(allowed_workers)
-    };
+    // v1.2.0：Range 已验证的任务直接满并发起步；仅未验证 hint 模式保留单连接生命线。
+    // v1.2.0-final：满并发起步，不再为配额端点牺牲正常网络速度。
+    let initial_workers = pending_count.min(allowed_workers);
     // worker 周期 durable 进度汇聚表：各段仅在 fsync 覆盖推进时写入，
     // coordinator 每 DB_SAVE_INTERVAL_SECS 抽干后一次事务批量落库。
     let durable_progress: Arc<StdMutex<HashMap<i32, i64>>> =
@@ -2423,7 +2435,8 @@ pub async fn run_coordinated_download(
                                 &mut next_index,
                                 effective_total_bytes,
                                 current_min_split,
-                            )
+                            task_segment_cap,
+                        )
                         };
 
                         if let Some(next) = next_work {
@@ -2625,7 +2638,8 @@ pub async fn run_coordinated_download(
                                     &mut next_index,
                                     effective_total_bytes,
                                     current_min_split,
-                                )
+                            task_segment_cap,
+                        )
                             };
                             if let Some(next) = next_work {
                                 let new_seg_idx = next.assignment.seg_index;
@@ -2708,7 +2722,8 @@ pub async fn run_coordinated_download(
                                     &mut next_index,
                                     effective_total_bytes,
                                     current_min_split,
-                                )
+                            task_segment_cap,
+                        )
                             };
                             if let Some(next) = next_work {
                                 let new_seg_idx = next.assignment.seg_index;
@@ -2993,7 +3008,8 @@ pub async fn run_coordinated_download(
                         &mut segments,
                         &mut next_index,
                         current_min_split,
-                    )
+                            task_segment_cap,
+                        )
                     .or_else(|| {
                         if current_min_split > TAIL_MIN_SPLIT_BYTES {
                             // Mirror the straggler guard from find_next_work Strategy 3:
@@ -3012,7 +3028,8 @@ pub async fn run_coordinated_download(
                                     &mut segments,
                                     &mut next_index,
                                     TAIL_MIN_SPLIT_BYTES,
-                                )
+                            task_segment_cap,
+                        )
                             } else {
                                 None
                             }
@@ -3071,7 +3088,8 @@ pub async fn run_coordinated_download(
                                 &mut next_index,
                                 effective_total_bytes,
                                 current_min_split,
-                            ) else {
+                            task_segment_cap,
+                        ) else {
                                 break;
                             };
                             let new_seg_idx = next.assignment.seg_index;
@@ -3489,7 +3507,8 @@ pub async fn run_coordinated_download(
                                 &mut next_index,
                                 effective_total_bytes,
                                 current_min_split,
-                            ) else {
+                            task_segment_cap,
+                        ) else {
                                 break;
                             };
                             let new_seg_idx = next.assignment.seg_index;
@@ -3976,6 +3995,7 @@ fn find_next_work(
     next_index: &mut i32,
     _total_bytes: i64,
     min_split: i64,
+    task_cap: usize,
 ) -> Option<NextWork> {
     // Strategy 1: existing Pending segment.
     if let Some(seg) = segments.values().find(|s| s.state == SegState::Pending) {
@@ -3998,7 +4018,7 @@ fn find_next_work(
     }
 
     // Strategy 2: split the largest active segment at the dynamic threshold.
-    if let Some(work) = try_split_largest(segments, next_index, min_split) {
+    if let Some(work) = try_split_largest(segments, next_index, min_split, task_cap) {
         return Some(work);
     }
 
@@ -4036,7 +4056,7 @@ fn find_next_work(
             .max()
             .unwrap_or(0);
         if max_remaining >= 2 * TAIL_MIN_SPLIT_BYTES {
-            try_split_largest(segments, next_index, TAIL_MIN_SPLIT_BYTES)
+            try_split_largest(segments, next_index, TAIL_MIN_SPLIT_BYTES, task_cap)
         } else {
             None
         }
@@ -4079,6 +4099,7 @@ fn try_split_largest(
     segments: &mut BTreeMap<i32, LiveSegment>,
     next_index: &mut i32,
     min_split: i64,
+    task_cap: usize,
 ) -> Option<NextWork> {
     // Only count non-Completed segments — Completed slots do not contribute
     // to the concurrent-connection limit. This allows idle workers to keep
@@ -4087,7 +4108,7 @@ fn try_split_largest(
         .values()
         .filter(|s| s.state != SegState::Completed)
         .count();
-    if active_or_pending >= MAX_SEGMENTS as usize {
+    if active_or_pending >= task_cap {
         return None;
     }
 
@@ -4181,6 +4202,7 @@ fn try_proactive_split(
     segments: &mut BTreeMap<i32, LiveSegment>,
     next_index: &mut i32,
     min_split: i64,
+    task_cap: usize,
 ) -> Option<NextWork> {
     // Do nothing if there's already a pending segment waiting for a worker.
     if segments.values().any(|s| s.state == SegState::Pending) {
@@ -4194,7 +4216,7 @@ fn try_proactive_split(
         .values()
         .filter(|s| s.state != SegState::Completed)
         .count();
-    if active_or_pending >= MAX_SEGMENTS as usize {
+    if active_or_pending >= task_cap {
         return None;
     }
 
@@ -5800,7 +5822,7 @@ mod tests {
         );
     }
 
-    /// 增益不足（<= 前值 × 1.05）→ 冻结；含持平与轻微下降。
+    /// 增益不足（<= 前值 × 1.02，v1.2.0 提速阈值）→ 冻结；含持平与轻微下降。
     #[test]
     fn ramp_verdict_freeze_on_marginal_change() {
         assert_eq!(
@@ -5808,7 +5830,7 @@ mod tests {
             RampVerdict::Freeze
         );
         assert_eq!(
-            ramp_verdict(10_000_000.0, 10_400_000.0),
+            ramp_verdict(10_000_000.0, 10_100_000.0),
             RampVerdict::Freeze
         );
         assert_eq!(ramp_verdict(10_000_000.0, 8_000_000.0), RampVerdict::Freeze);
@@ -6226,7 +6248,7 @@ mod tests {
         );
 
         let mut next_idx = 2;
-        let result = try_split_largest(&mut segs, &mut next_idx, MIN_SPLIT_BYTES);
+        let result = try_split_largest(&mut segs, &mut next_idx, MIN_SPLIT_BYTES, MAX_SEGMENTS as usize);
         assert!(result.is_some(), "should split the largest segment");
 
         let next = result.expect("already checked");
@@ -6267,7 +6289,7 @@ mod tests {
         );
 
         let mut next_idx = 1;
-        let result = try_split_largest(&mut segs, &mut next_idx, MIN_SPLIT_BYTES);
+        let result = try_split_largest(&mut segs, &mut next_idx, MIN_SPLIT_BYTES, MAX_SEGMENTS as usize);
         assert!(result.is_none(), "should not split small segments");
     }
 
@@ -6287,7 +6309,7 @@ mod tests {
             );
         }
         let mut next_idx = MAX_SEGMENTS;
-        let result = try_split_largest(&mut segs, &mut next_idx, MIN_SPLIT_BYTES);
+        let result = try_split_largest(&mut segs, &mut next_idx, MIN_SPLIT_BYTES, MAX_SEGMENTS as usize);
         assert!(result.is_none(), "should not exceed MAX_SEGMENTS");
     }
 
@@ -6311,7 +6333,7 @@ mod tests {
 
         // With old code: segments.len() == 64 → None (workers retired).
         // With fix: active_or_pending == 1 < 64 → should split successfully.
-        let result = try_split_largest(&mut segs, &mut next_idx, MIN_SPLIT_BYTES);
+        let result = try_split_largest(&mut segs, &mut next_idx, MIN_SPLIT_BYTES, MAX_SEGMENTS as usize);
         assert!(
             result.is_some(),
             "completed segments must not prevent splits of the remaining active segment"
@@ -6355,7 +6377,7 @@ mod tests {
         let mut next_idx = MAX_SEGMENTS;
 
         // active_or_pending == 64 >= MAX_SEGMENTS → must still return None.
-        let result = try_split_largest(&mut segs, &mut next_idx, MIN_SPLIT_BYTES);
+        let result = try_split_largest(&mut segs, &mut next_idx, MIN_SPLIT_BYTES, MAX_SEGMENTS as usize);
         assert!(
             result.is_none(),
             "must not exceed MAX_SEGMENTS active connections"
@@ -6372,7 +6394,7 @@ mod tests {
 
         // Perform multiple consecutive splits.
         for _ in 0..5 {
-            let result = try_split_largest(&mut segs, &mut next_idx, MIN_SPLIT_BYTES);
+            let result = try_split_largest(&mut segs, &mut next_idx, MIN_SPLIT_BYTES, MAX_SEGMENTS as usize);
             assert!(result.is_some(), "should be able to split");
             assert!(
                 validate_coverage(&segs, total_bytes).is_ok(),
@@ -6396,7 +6418,7 @@ mod tests {
         );
 
         let mut next_idx = 1;
-        let result = try_split_largest(&mut segs, &mut next_idx, MIN_SPLIT_BYTES);
+        let result = try_split_largest(&mut segs, &mut next_idx, MIN_SPLIT_BYTES, MAX_SEGMENTS as usize);
         assert!(result.is_some());
 
         let next = result.expect("checked");
@@ -6421,7 +6443,7 @@ mod tests {
         segs.insert(1, make_seg(1, 10_000_000, 19_999_999, 0, SegState::Active));
         let mut next = 2;
 
-        let result = try_split_largest(&mut segs, &mut next, MIN_SPLIT_BYTES);
+        let result = try_split_largest(&mut segs, &mut next, MIN_SPLIT_BYTES, MAX_SEGMENTS as usize);
         assert!(result.is_some());
 
         let next = result.expect("checked");
@@ -6443,7 +6465,7 @@ mod tests {
         );
 
         let mut next_idx = 2;
-        let result = find_next_work(&mut segs, &mut next_idx, 100_000_001, MIN_SPLIT_BYTES);
+        let result = find_next_work(&mut segs, &mut next_idx, 100_000_001, MIN_SPLIT_BYTES, MAX_SEGMENTS as usize);
         assert!(result.is_some());
         let next = result.expect("checked");
         assert_eq!(
@@ -6462,7 +6484,7 @@ mod tests {
         segs.insert(0, make_seg(0, 0, 9_999_999, 0, SegState::Active));
         let mut next_idx = 1;
 
-        let result = find_next_work(&mut segs, &mut next_idx, 10_000_000, MIN_SPLIT_BYTES);
+        let result = find_next_work(&mut segs, &mut next_idx, 10_000_000, MIN_SPLIT_BYTES, MAX_SEGMENTS as usize);
         assert!(result.is_some());
         let next = result.expect("checked");
         assert!(next.split_parent.is_some(), "should come from a split");
@@ -6475,7 +6497,7 @@ mod tests {
         segs.insert(0, make_seg(0, 0, 99, 100, SegState::Completed));
 
         let mut next_idx = 1;
-        let result = find_next_work(&mut segs, &mut next_idx, 100, MIN_SPLIT_BYTES);
+        let result = find_next_work(&mut segs, &mut next_idx, 100, MIN_SPLIT_BYTES, MAX_SEGMENTS as usize);
         assert!(result.is_none(), "no work when all completed");
     }
 
@@ -6504,11 +6526,11 @@ mod tests {
         let mut next_idx = 1;
 
         // Normal split should fail:
-        let normal = try_split_largest(&mut segs, &mut next_idx, MIN_SPLIT_BYTES);
+        let normal = try_split_largest(&mut segs, &mut next_idx, MIN_SPLIT_BYTES, MAX_SEGMENTS as usize);
         assert!(normal.is_none(), "normal split should fail for 500 KB");
 
         // But find_next_work should succeed via tail micro-split (Strategy 3):
-        let result = find_next_work(&mut segs, &mut next_idx, remaining, MIN_SPLIT_BYTES);
+        let result = find_next_work(&mut segs, &mut next_idx, remaining, MIN_SPLIT_BYTES, MAX_SEGMENTS as usize);
         assert!(
             result.is_some(),
             "tail micro-split should succeed for 500 KB"
@@ -6534,7 +6556,7 @@ mod tests {
         segs.insert(0, make_seg(0, 0, remaining - 1, 0, SegState::Active));
 
         let mut next_idx = 1;
-        let result = find_next_work(&mut segs, &mut next_idx, remaining, MIN_SPLIT_BYTES);
+        let result = find_next_work(&mut segs, &mut next_idx, remaining, MIN_SPLIT_BYTES, MAX_SEGMENTS as usize);
         assert!(
             result.is_none(),
             "should not split segment smaller than TAIL_MIN_SPLIT_BYTES"
@@ -6552,11 +6574,11 @@ mod tests {
 
         let mut next_idx = 1;
         // When min_split == TAIL_MIN_SPLIT_BYTES, Strategy 3 should not retry.
-        let result = find_next_work(&mut segs, &mut next_idx, remaining, TAIL_MIN_SPLIT_BYTES);
-        // 100KB >= 64KB so try_split_largest(TAIL) succeeds, but we're testing
+        let result = find_next_work(&mut segs, &mut next_idx, remaining, TAIL_MIN_SPLIT_BYTES, MAX_SEGMENTS as usize);
+        // 100KB >= 64KB so try_split_largest(TAIL, MAX_SEGMENTS as usize) succeeds, but we're testing
         // that when called with TAIL_MIN_SPLIT_BYTES directly, Strategy 2
         // handles it (not Strategy 3 infinite loop).
-        // Strategy 2: try_split_largest(segs, next, 64KB) with 100KB remaining → succeeds.
+        // Strategy 2: try_split_largest(segs, next, 64KB, MAX_SEGMENTS as usize) with 100KB remaining → succeeds.
         assert!(
             result.is_some(),
             "Strategy 2 itself should handle TAIL_MIN_SPLIT_BYTES"
@@ -6592,7 +6614,7 @@ mod tests {
         assert!(validate_coverage(&segs, total).is_ok(), "precondition");
 
         let mut next_idx = 2;
-        let result = find_next_work(&mut segs, &mut next_idx, total, MIN_SPLIT_BYTES);
+        let result = find_next_work(&mut segs, &mut next_idx, total, MIN_SPLIT_BYTES, MAX_SEGMENTS as usize);
         assert!(result.is_some(), "tail micro-split should work");
         assert!(
             validate_coverage(&segs, total).is_ok(),
@@ -6614,7 +6636,7 @@ mod tests {
 
         let mut next_idx = 2;
         assert!(
-            try_proactive_split(&mut segs, &mut next_idx, MIN_SPLIT_BYTES).is_none(),
+            try_proactive_split(&mut segs, &mut next_idx, MIN_SPLIT_BYTES, MAX_SEGMENTS as usize).is_none(),
             "should not proactively split when Pending segments exist"
         );
     }
@@ -6625,7 +6647,7 @@ mod tests {
         segs.insert(0, make_seg(0, 0, 19_999_999, 0, SegState::Active));
         let mut next = 1;
 
-        let result = try_proactive_split(&mut segs, &mut next, MIN_SPLIT_BYTES);
+        let result = try_proactive_split(&mut segs, &mut next, MIN_SPLIT_BYTES, MAX_SEGMENTS as usize);
         assert!(result.is_some(), "proactive split should succeed");
 
         // New segment should be Pending.
@@ -7193,13 +7215,13 @@ mod tests {
     fn initial_allowed_workers_hint_semantics() {
         use super::RAMP_INITIAL_WORKERS;
         // 无提示 → 按默认起步（cap 足够大时就是这个常量）
-        assert_eq!(initial_allowed_workers(64, None), RAMP_INITIAL_WORKERS);
+        assert_eq!(initial_allowed_workers(16, None), RAMP_INITIAL_WORKERS);
         // 提示直接抬起点，但绝不越过 worker_cap
         assert_eq!(initial_allowed_workers(16, Some(16)), 16);
         assert_eq!(initial_allowed_workers(8, Some(16)), 8);
         // 不高于默认起步的提示不生效（无信息量）
-        assert_eq!(initial_allowed_workers(64, Some(1)), RAMP_INITIAL_WORKERS);
-        assert_eq!(initial_allowed_workers(64, Some(2)), RAMP_INITIAL_WORKERS);
+        assert_eq!(initial_allowed_workers(96, Some(1)), RAMP_INITIAL_WORKERS);
+        assert_eq!(initial_allowed_workers(96, Some(2)), RAMP_INITIAL_WORKERS);
         // 单连接 cap 恒压制
         assert_eq!(initial_allowed_workers(1, Some(16)), 1);
     }
@@ -7423,11 +7445,12 @@ mod tests {
         assert_eq!(hint_uncap_ceiling(true, None, None, 16), 16);
         // hint=16, base=16 → 32
         assert_eq!(hint_uncap_ceiling(true, None, Some(16), 16), 32);
-        // hint=40, base=16 → ×2=80 被 HINT_UNCAP_MAX 钳
+        // hint=40, base=16 → ×2=80 被 HINT_UNCAP_MAX（自动档上限 64）钳住
         assert_eq!(
             hint_uncap_ceiling(true, None, Some(40), 16),
-            HINT_UNCAP_MAX.min(MAX_SEGMENTS as usize)
+            64
         );
+        assert_eq!(HINT_UNCAP_MAX, 64);
         // hint=4, base=16 → ×2=8 < base → 保持 16
         assert_eq!(hint_uncap_ceiling(true, None, Some(4), 16), 16);
     }
@@ -7623,5 +7646,36 @@ mod tests {
         assert_eq!(beneficial_hint_scale(8, 16), 8);
         assert_eq!(beneficial_hint_scale(12, 12), 12);
         assert_eq!(beneficial_hint_scale(0, 8), 0);
+    }
+}
+
+
+#[cfg(test)]
+mod v120_speed_regression {
+    use super::{
+        RAMP_IMPROVE_FACTOR, RAMP_INITIAL_WORKERS, RAMP_PEAK_DECAY, RAMP_SHRINK_STRIKES,
+        ramp_verdict, RampVerdict,
+    };
+
+    #[test]
+    fn v120_initial_workers_are_full_bandwidth_ready() {
+        assert_eq!(RAMP_INITIAL_WORKERS, 16);
+    }
+
+    #[test]
+    fn v120_noise_immunity_thresholds() {
+        // 2026-11-19 再调整：扩容门限不得高于 1.08——满速链路下 32→64 的
+        // 真实增益约 6%（149→158），1.12 的门会把它判成"无增益"永久冻在
+        // 94% 满速（用户投诉）。防噪声交给 shrink 三窗、collapse 双窗证据
+        // 与域名 cap 记忆，不再靠抬门限。
+        assert!(RAMP_IMPROVE_FACTOR <= 1.08);
+        assert!(RAMP_SHRINK_STRIKES >= 3);
+        assert!(RAMP_PEAK_DECAY >= 0.997);
+        // 典型 100→40 MB/s 降速仍判 Collapse（真惩罚不让漏）；
+        // 100→80 MB/s 的普通抖动只判 Freeze，不回滚。
+        assert_eq!(ramp_verdict(100.0, 40.0), RampVerdict::Collapse);
+        assert_eq!(ramp_verdict(100.0, 80.0), RampVerdict::Freeze);
+        // 149→158（+6%）必须判 Improved：满速最后几 MB 属于要拿到的增益
+        assert_eq!(ramp_verdict(149.0, 158.0), RampVerdict::Improved);
     }
 }

@@ -1,4 +1,4 @@
-param(
+﻿param(
     [Parameter(Mandatory = $true)][string]$Path,
     [switch]$ShowAll,
     [int]$MaxFileSizeKB = 2048

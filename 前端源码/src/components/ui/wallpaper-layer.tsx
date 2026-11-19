@@ -88,13 +88,16 @@ export function WallpaperLayer({ blur: blurProp, dim = 1 }: WallpaperLayerProps)
   const dark = colorMode === "dark";
   // 遮罩压得比壁纸本身重一些：卡片是半透明的，底下太亮会透得读不清字。
   // 浅色主题额外加一层去饱和，避免壁纸的彩色内容抢走文字注意力。
-  // 遮罩压得比壁纸本身重一些：卡片是半透明的，底下太亮会透得读不清字。
-  // 浅色主题额外加一层去饱和，避免壁纸的彩色内容抢走文字注意力。
   //
   // 2026-11-15 实测后加深：原来的 0.62/0.78 压不住浅色壁纸，
   // 截图里人物图直接透到正文后面，文字对比度不够（用户说的"周围模糊不清"）。
+  //
+  // 2026-11-19 暗色模式"阴间"投诉：0.62/0.76 遮罩下浅色壁纸仍是发灰发亮的
+  // 一片，与深色卡片拼在一起像补丁。暗色下把壁纸直接压成近黑纹理
+  // （img 先 brightness/saturate 变暗，遮罩再抬到 0.80/0.92），
+  // 整体观感回归统一深色调。
   const scrim = dark
-    ? `linear-gradient(180deg, rgba(8,10,16,${0.62 * dim}) 0%, rgba(8,10,16,${0.76 * dim}) 100%)`
+    ? `linear-gradient(180deg, rgba(6,8,13,${0.8 * dim}) 0%, rgba(4,6,10,${0.92 * dim}) 100%)`
     : `linear-gradient(180deg, rgba(243,245,249,${0.86 * dim}) 0%, rgba(238,241,246,${0.93 * dim}) 100%)`;
 
   return (
@@ -121,7 +124,8 @@ export function WallpaperLayer({ blur: blurProp, dim = 1 }: WallpaperLayerProps)
             height: "100%",
             objectFit: "cover",
             display: "block",
-            filter: `${blur > 0 ? `blur(${blur}px) ` : ""}${dark ? "saturate(1.05)" : "saturate(0.82)"}`,
+            // 暗色：亮度、饱和一起压，让壁纸退成暗纹理而不是发亮的照片
+            filter: `${blur > 0 ? `blur(${blur}px) ` : ""}${dark ? "brightness(0.55) saturate(0.7)" : "saturate(0.82)"}`,
             // 模糊会把边缘吃进去一圈，放大一点补回来
             transform: blur > 0 ? "scale(1.06)" : undefined,
             willChange: blur > 0 ? "filter" : undefined,
@@ -136,9 +140,8 @@ export function WallpaperLayer({ blur: blurProp, dim = 1 }: WallpaperLayerProps)
 /** 供设置页调用：写入壁纸下标 */
 export async function saveWallpaperIndex(index: number): Promise<void> {
   try {
-    const { store } = await import("@/lib/store");
-    await store.set(BG_INDEX_KEY, index);
-    await store.save();
+    const { saveSetting } = await import("@/lib/settings-persist");
+    await saveSetting(BG_INDEX_KEY, index);
   } catch (e) {
     console.error("保存壁纸设置失败:", e);
   }

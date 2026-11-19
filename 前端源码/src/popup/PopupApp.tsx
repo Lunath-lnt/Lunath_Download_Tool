@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { useSmoothedTasks } from "@/lib/accel-shared";
 
 interface Segment {
   index: number;
@@ -147,7 +148,11 @@ export function PopupApp() {
   const t0 = Number(params.get("t0") || 0) || 0;
   const L = T[lang];
 
-  const [task, setTask] = useState<Task | null>(null);
+  const [rawTask, setTask] = useState<Task | null>(null);
+  // rAF 逐帧平滑（与任务弹窗同一实现）：后端约 200ms 一帧，直接画会一段一段跳。
+  // 下游一律用 task（平滑快照，status/url 等非数值字段原样透传）。
+  const smoothed = useSmoothedTasks(rawTask ? { [rawTask.id]: rawTask } : {});
+  const task = smoothed[taskId] ?? rawTask;
   const [ready, setReady] = useState(false);
   const [keepOpen, setKeepOpen] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -243,6 +248,22 @@ export function PopupApp() {
     return () => window.clearTimeout(timer);
   }, [removed, closeWin]);
 
+  // 任务 id 缺失（URL 参数丢失）→ 立即关窗，杜绝空白僵尸窗。
+  useEffect(() => {
+    if (taskId) return;
+    closeWin();
+  }, [taskId, closeWin]);
+
+  // 兜底：12 秒仍未加载到任何任务（查询挂死等异常）→ 关窗，不给用户看白板。
+  const taskRef = useRef<Task | null>(null);
+  taskRef.current = task;
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      if (!taskRef.current) closeWin();
+    }, 12000);
+    return () => window.clearTimeout(timer);
+  }, [closeWin]);
+
   useEffect(() => {
     if (task?.status !== STATUS_COMPLETED) return;
     if (keepOpen) return;
@@ -268,6 +289,8 @@ export function PopupApp() {
       : task && task.totalBytes > 0
         ? Math.min(100, (task.downloadedBytes / task.totalBytes) * 100)
         : 0;
+
+  // task 即平滑快照，pct/分段填充值天然逐帧连续；不要再叠 CSS width transition。
   const active = task?.status === STATUS_DOWNLOADING;
   const eta =
     active && task && task.speedBps > 0 && task.totalBytes > task.downloadedBytes
@@ -426,12 +449,7 @@ export function PopupApp() {
       </div>
 
       <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column", padding: "14px 14px 12px" }}>
-        {removed ? (
-          <div style={{ flex: 1, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 14 }}>
-            <span style={{ fontSize: 13, color: colors.sub }}>{L.gone}</span>
-            {btn("outline", L.close, colors.sub, closeWin)}
-          </div>
-        ) : (
+        {removed ? null : (
           <>
             <div style={{ flex: 1, minHeight: 0, overflowY: "auto", display: "flex", flexDirection: "column", gap: 12 }}>
               <div style={{ background: colors.card, borderRadius: 10, padding: 12, display: "flex", flexDirection: "column", gap: 8 }}>
@@ -462,7 +480,6 @@ export function PopupApp() {
                       height: "100%",
                       width: task && task.totalBytes > 0 ? `${pct}%` : "30%",
                       background: `linear-gradient(90deg, ${hover}, ${accent})`,
-                      transition: "width 320ms cubic-bezier(0.22,0.61,0.36,1)",
                     }}
                   />
                 </div>
@@ -478,7 +495,7 @@ export function PopupApp() {
                             : 0;
                       return (
                         <div key={s.index} style={{ flex: Math.max(span, 1), background: colors.pending, borderRadius: 3, overflow: "hidden" }}>
-                          <div style={{ height: "100%", width: `${fill}%`, background: accent, opacity: fill >= 99.5 ? 1 : 0.7, transition: "width 320ms cubic-bezier(0.22,0.61,0.36,1)" }} />
+                          <div style={{ height: "100%", width: `${fill}%`, background: accent, opacity: fill >= 99.5 ? 1 : 0.7 }} />
                         </div>
                       );
                     })}
@@ -514,7 +531,7 @@ export function PopupApp() {
                 </>
               )}
               {task && task.status !== STATUS_COMPLETED &&
-                btn("ghost", L.cancel, "#e05a5a", () => void run(() => invoke("accel_cancel", { id: task.id })))}
+                btn("ghost", L.cancel, "#e05a5a", () => { closeWin(); void invoke("accel_cancel", { id: task.id }).catch(() => {}); })}
               {(!task || task.status === STATUS_COMPLETED) && btn("ghost", L.close, colors.sub, closeWin)}
             </div>
           </>

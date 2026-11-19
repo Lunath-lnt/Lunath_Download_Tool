@@ -2680,7 +2680,7 @@ dependencies = [
 
 [[package]]
 name = "lunath-download-tool"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "axum",
  "chrono",

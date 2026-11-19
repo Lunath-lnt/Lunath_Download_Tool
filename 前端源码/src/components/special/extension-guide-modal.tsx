@@ -39,7 +39,7 @@ import imgSelect from "@/assets/tutorial/03-select-folder.png";
  *
  * 收敛在设置页「安装教程」按钮之后，点开才展开；不常驻任何页面。
  * 弹层内提供：一键准备（解压到程序目录深层文件夹 + 复制路径）、
- * 跳转扩展管理页（单次瞬时导航）、释放教程到桌面。
+ * 可复制的扩展管理页地址框（不自动打开浏览器，v1.2.0 移除不可靠的自动跳转）、释放教程到桌面。
  */
 export function ExtensionGuideModal({ isOpen, onClose }: { isOpen: boolean; onClose: () => void }) {
   const { t } = useTranslation();
@@ -94,30 +94,6 @@ export function ExtensionGuideModal({ isOpen, onClose }: { isOpen: boolean; onCl
     }
   }, [busy, t, toast]);
 
-  /** 跳转浏览器扩展管理页（单次瞬时导航，无打字机）。 */
-  const openManager = useCallback(async () => {
-    try {
-      const browser = await invoke<string>("extension_open_manager");
-      toast({
-        id: "ldt-ext-open",
-        title: t("settings.guideManagerOpened", { browser }),
-        status: "success",
-        duration: 3000,
-        isClosable: true,
-        containerStyle: { maxW: "380px" },
-      });
-    } catch (e) {
-      toast({
-        id: "ldt-ext-open",
-        title: explainErrorText(e),
-        description: "edge://extensions/",
-        status: "warning",
-        duration: 6000,
-        isClosable: true,
-        containerStyle: { maxW: "380px" },
-      });
-    }
-  }, [t, toast]);
 
   /** 把内置教程释放到桌面（纯文件，无压缩包）。 */
   const exportGuide = useCallback(async () => {
@@ -217,15 +193,6 @@ export function ExtensionGuideModal({ isOpen, onClose }: { isOpen: boolean; onCl
             <Button
               className="ldt-button"
               size="sm"
-              variant="outline"
-              leftIcon={<ExternalLink size={14} />}
-              onClick={() => void openManager()}
-            >
-              {t("settings.guideOpenManager")}
-            </Button>
-            <Button
-              className="ldt-button"
-              size="sm"
               variant="ghost"
               leftIcon={<FolderOpen size={14} />}
               onClick={() => void exportGuide()}
@@ -250,9 +217,29 @@ export function ExtensionGuideModal({ isOpen, onClose }: { isOpen: boolean; onCl
               <Text fontSize="12.5px" color={subTextColor} lineHeight="1.7" mb={2}>
                 {t("settings.guideStep1Desc")}
               </Text>
-              <Box bg={pathBg} color="white" px={3} py={2} borderRadius="8px" fontFamily="Consolas, monospace" fontSize="13px" mb={2}>
-                edge://extensions/
-              </Box>
+              <HStack spacing={2} mb={2} align="center">
+                <Box flex="1" bg={pathBg} color="white" px={3} py={2} borderRadius="8px" fontFamily="Consolas, monospace" fontSize="13px" wordBreak="break-all">
+                  edge://extensions/
+                </Box>
+                <Button
+                  className="ldt-button"
+                  size="sm"
+                  variant="outline"
+                  leftIcon={<Copy size={13} />}
+                  flexShrink={0}
+                  onClick={async () => {
+                    try {
+                      const { writeText } = await import("@tauri-apps/plugin-clipboard-manager");
+                      await writeText("edge://extensions/");
+                      toast({ id: "ldt-ext-guide", title: t("settings.extUrlCopied"), status: "success", duration: 1800, isClosable: true, containerStyle: { maxW: "380px" } });
+                    } catch (e) {
+                      toast({ id: "ldt-ext-guide", title: explainErrorText(e), status: "error", duration: 2500, isClosable: true, containerStyle: { maxW: "380px" } });
+                    }
+                  }}
+                >
+                  {t("settings.extUrlCopy")}
+                </Button>
+              </HStack>
               <Image src={imgAddress} alt="edge://extensions/" borderRadius="8px" border="1px solid" borderColor={cardBorder} w="100%" />
             </Step>
 

@@ -8,15 +8,15 @@
  * 否则「自动」和「用户选的 0」会被混为一谈，恢复时行为就不对了。
  */
 
-import { store } from "@/lib/store";
+import { loadSetting, saveSetting } from "@/lib/settings-persist";
 
 /** 存储键：用户选的分段数（0 = 自动）。 */
 export const ACCEL_THREADS_KEY = "accel_max_segments";
 /** 存储键：用户是否手动设置过（布尔）。 */
 export const ACCEL_THREADS_MANUAL_KEY = "accel_max_segments_manual";
 
-/** 可选的线程档位。0 = 自动。 */
-export const ACCEL_THREAD_OPTIONS = [0, 1, 2, 4, 8, 16, 24, 32, 64, 128] as const;
+/** 可选的线程档位。0 = 自动（自动档上限 64，与全局上限一致），手动档最高 64。 */
+export const ACCEL_THREAD_OPTIONS = [0, 1, 2, 4, 8, 16, 24, 32, 64] as const;
 
 /** 线程档位的默认值（自动）。 */
 export const ACCEL_THREADS_DEFAULT = 0;
@@ -51,8 +51,8 @@ export function sanitizeThreadValue(value: unknown): number {
 export async function loadAccelThreads(): Promise<AccelThreadsSetting> {
   try {
     const [value, manual] = await Promise.all([
-      store.get<unknown>(ACCEL_THREADS_KEY),
-      store.get<unknown>(ACCEL_THREADS_MANUAL_KEY),
+      loadSetting<unknown>(ACCEL_THREADS_KEY),
+      loadSetting<unknown>(ACCEL_THREADS_MANUAL_KEY),
     ]);
     // 没有「手动设置过」的标记时，一律当作自动（不猜用户意图）
     if (manual !== true) {
@@ -73,9 +73,8 @@ export async function loadAccelThreads(): Promise<AccelThreadsSetting> {
 export async function saveAccelThreads(value: number): Promise<void> {
   const safe = sanitizeThreadValue(value);
   try {
-    await store.set(ACCEL_THREADS_KEY, safe);
-    await store.set(ACCEL_THREADS_MANUAL_KEY, true);
-    await store.save();
+    await saveSetting(ACCEL_THREADS_KEY, safe);
+    await saveSetting(ACCEL_THREADS_MANUAL_KEY, true);
   } catch {
     // 存不上不影响本次下载，只是下次不记住
   }

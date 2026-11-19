@@ -111,7 +111,7 @@
     "autostartSilentDesc": "メインウィンドウを表示せずバックグラウンドで実行します",
     "autostartSaved": "自動起動設定を保存しました",
     "keepWindowOpen": "完了後もウィンドウを残す",
-    "keepWindowOpenDesc": "完了後もメインウィンドウを残すので、次のタスクを追加できます",
+    "keepWindowOpenDesc": "完了後もダウンロードウィンドウを残してファイルを開けます。メインウィンドウには影響しないため、次のタスクを追加できます",
     "language": "表示言語",
     "languageDesc": "表示言語を選択（デフォルトは中国語）",
     "langAuto": "システムに従う",

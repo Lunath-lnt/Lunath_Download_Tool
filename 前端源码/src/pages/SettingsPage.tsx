@@ -133,15 +133,16 @@ export default function SettingsPage() {
   const applyAutostart = useCallback(
     async (enable: boolean, silentMode: boolean, delay: number = startupDelay) => {
       setBusy(true);
+      const safeDelay = Math.max(0, Math.min(300, Math.round(delay) || 0));
       try {
         await invoke("set_autostart", {
           enable,
           silent: silentMode,
-          delaySec: Math.max(0, Math.min(300, Math.round(delay) || 0)),
+          delaySec: safeDelay,
         });
         setAutostart(enable);
         setSilent(silentMode);
-        setStartupDelay(delay);
+        setStartupDelay(safeDelay);
         toast({
           id: "ldt-settings",
           containerStyle: { maxW: "380px" },
@@ -293,12 +294,13 @@ export default function SettingsPage() {
         warnings: string[];
       }>("extension_install");
       setExtResult(r);
-      toast({
+      toast({ id: "ldt-settings", containerStyle: { maxW: "380px" }, 
         title: r?.message || t("settings.extensionInstalled"),
         status: r?.ok ? "success" : "warning",
         duration: 4200,
         isClosable: true,
       });
+      // v1.2.0：安装后自动检测（⑩），核验结果落到下方清单；不通过时 Rust 侧已回滚
       await verifyExtension(false);
     } catch (e) {
       console.error("安装浏览器扩展失败:", e);
@@ -310,8 +312,8 @@ export default function SettingsPage() {
   }, [extInstalling, t, toast, verifyExtension]);
 
   /**
-   * 手动安装：把内嵌扩展解压到「文档\Lunath Download Tool\手动安装扩展\…」（可见目录），
-   * 复制的是这个文件夹本身的路径，然后打开浏览器扩展页。不生成 zip，也就没有残留压缩包。
+   * 手动安装：把内嵌扩展解压到「程序目录\手动安装扩展\Lunath_Download_Expand_<版本>」（深层可见目录），
+   * 复制的是这个文件夹本身的路径，由用户粘贴到可复制的扩展管理页地址框对应流程里。不生成 zip，没有残留压缩包。
    */
   const manualInstall = useCallback(async () => {
     if (extManualBusy) return;
@@ -328,11 +330,8 @@ export default function SettingsPage() {
       } catch (e) {
         console.error("复制扩展路径失败:", e);
       }
-      const opened = await invoke<string>("extension_open_manager").catch(() => "");
-      toast({
-        title: opened
-          ? t("settings.extManualOpened", { browser: opened })
-          : t("settings.extManualCopied"),
+      toast({ id: "ldt-settings", containerStyle: { maxW: "380px" },
+        title: t("settings.extManualCopied"),
         description: copied ? r.dir : t("settings.extManualCopyFailed"),
         status: "success",
         duration: 6000,
@@ -556,7 +555,7 @@ export default function SettingsPage() {
                     setResetDone(true);
                     setTimeout(() => setResetDone(false), 2000);
                   } catch (err) {
-                    toast({
+                    toast({ id: "ldt-settings", containerStyle: { maxW: "380px" }, 
                       title: explainErrorText(err),
                       status: "error",
                       duration: 4000,
@@ -672,29 +671,44 @@ export default function SettingsPage() {
               >
                 {t("settings.extManualBtn")}
               </Button>
+                            <Button
+                className="ldt-button"
+                size="sm"
+                variant={extStatus?.takeover ? "solid" : "outline"}
+                colorScheme="blue"
+                px={4}
+                isDisabled={!extStatus?.installed}
+                onClick={() => void setExtensionTakeover(!extStatus?.takeover)}
+              >
+                {extStatus?.takeover ? t("settings.extTakeoverOn") : t("settings.extTakeover")}
+              </Button>
+            </Flex>
+            <Flex align="center" gap={2} mt={3}>
+              <Input
+                size="sm"
+                readOnly
+                value={extStatus?.browser?.toLowerCase().includes("chrome") ? "chrome://extensions/" : "edge://extensions/"}
+                fontSize="12px"
+                bg={useColorModeValue("white", "rgba(255,255,255,0.07)")}
+                color={useColorModeValue(undefined, "gray.200")}
+                borderColor={useColorModeValue(undefined, "rgba(255,255,255,0.16)")}
+              />
               <Button
                 className="ldt-button"
                 size="sm"
                 variant="outline"
                 px={4}
-                isLoading={extVerifying}
-                leftIcon={<ShieldCheck size={14} />}
-                onClick={() => void verifyExtension()}
+                onClick={async () => {
+                  const url = extStatus?.browser?.toLowerCase().includes("chrome") ? "chrome://extensions/" : "edge://extensions/";
+                  try {
+                    const { writeText } = await import("@tauri-apps/plugin-clipboard-manager");
+                    await writeText(url);
+                    toast({ id: "ldt-settings", title: t("settings.extUrlCopied"), status: "success", duration: 1800, isClosable: true, containerStyle: { maxW: "380px" } });
+                  } catch (e) { toast({ id: "ldt-settings", title: explainErrorText(e), status: "error", duration: 2500, isClosable: true, containerStyle: { maxW: "380px" } }); }
+                }}
               >
-                {t("settings.extVerifyBtn")}
+                {t("settings.extUrlCopy")}
               </Button>
-              <HStack spacing={2} ml="auto">
-                <Text fontSize="12px" color={subTextColor}>
-                  {t("settings.extTakeover")}
-                </Text>
-                <Switch
-                  isChecked={extStatus?.installed === true && extStatus?.takeover === true}
-                  isDisabled={!extStatus?.installed}
-                  onChange={(e) => void setExtensionTakeover(e.target.checked)}
-                  colorScheme="blue"
-                  size="md"
-                />
-              </HStack>
             </Flex>
           </Box>
 
@@ -741,8 +755,8 @@ export default function SettingsPage() {
                     {t("settings.extBridge")}：
                     {extStatus
                       ? extStatus.bridge_running
-                        ? `${t("settings.extOn")}（:${extStatus.port}）`
-                        : t("settings.extOff")
+                        ? `${t("settings.extBridgeOn")}（:${extStatus.port}）`
+                        : t("settings.extBridgeOff")
                       : "—"}
                   </Text>
                   <Text
@@ -756,19 +770,19 @@ export default function SettingsPage() {
                     {t("settings.extExtension")}：
                     {extStatus
                       ? extStatus.ping_age_sec >= 0
-                        ? `${t("settings.extOn")}（${extStatus.ping_age_sec}s）`
-                        : t("settings.extNotSeen")
+                        ? `${t("settings.extLinkOn")}（${extStatus.ping_age_sec}s）`
+                        : t("settings.extLinkOff")
                       : "—"}
                   </Text>
                   <Text fontSize="12px" color={subTextColor}>
                     {t("settings.extFiles")}：
-                    {extStatus ? (extStatus.extracted ? t("settings.extOn") : t("settings.extOff")) : "—"}
+                    {extStatus ? (extStatus.extracted ? t("settings.extFilesOn") : t("settings.extFilesOff")) : "—"}
                   </Text>
                 </VStack>
               </Box>
               <Button
                 className="ldt-button"
-                size="xs"
+                size="sm"
                 variant="ghost"
                 color={subTextColor}
                 flexShrink={0}

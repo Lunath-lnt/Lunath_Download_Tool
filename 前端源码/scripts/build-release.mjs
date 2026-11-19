@@ -1,33 +1,31 @@
 #!/usr/bin/env node
 /**
- * 打包脚本：产出「NSIS 安装程序」与「绿色版」。
+ * 打包脚本：产出「自解压安装程序」与「绿色版」。
  *
  *   node scripts/build-release.mjs            # 全量：图标 → 前端 → 主程序 → 安装包 → 绿色版
  *   node scripts/build-release.mjs --no-icon  # 跳过图标重绘
+ *   node scripts/build-release.mjs --no-cargo --no-icon  # 复用上次 release 产物
  *
- * 产物在 ../发布版/：
- *   - Lunath Download Tool v1.0.0 安装程序.exe      （NSIS 成品安装包，自带许可协议页）
- *   - Lunath Download Tool v1.0.0 绿色版/           （解压即用，含浏览器扩展与许可文件）
- *   - Lunath Download Tool v1.0.0 绿色版.zip
+ * 产物在 ../发行版/：
+ *   - Lunath Download Tool v1.2.0 安装程序.exe   （自解压安装器，内嵌载荷 + payload.sha256 完整性校验）
+ *   - Lunath Download Tool v1.2.0 绿色版.exe     （单 exe 双击即用）
+ *   - SHA256值.txt                                （发行版全部成品的 SHA-256）
  *
- * 与旧做法的区别：安装程序不再自己实现解压与快捷方式，而是交给 NSIS
- * （成熟安装器），许可证页、组件勾选、卸载项都由 NSIS 提供。
+ * v1.2.0：安装包改为自解压安装器（scripts/pack-installer-payload.ps1 打载荷 +
+ * scripts/build-selfextracting-installer.ps1 编安装器），不再走 NSIS。
  *
- * 注意：npm 在这台机器上是坏的（Cannot find module './cache/policy.js'），一律用 bun。
+ * 包管理器自动探测：优先 bun，没有就用 npm。
  */
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const ROOT = path.resolve(HERE, "..");            // 前端源码/
-const WORKSPACE = path.resolve(ROOT, "..");       // 项目根
-const OUT = path.join(WORKSPACE, "发布版");
+const ROOT = path.resolve(HERE, "..");            // 发行源码/
+const WORKSPACE = path.resolve(ROOT, "..");       // 项目根（Lunath_Download_Tool_v1.2.0）
+const OUT = path.join(WORKSPACE, "发行版");
 const TAURI_DIR = path.join(ROOT, "src-tauri");
-const NSIS_DIR = path.join(ROOT, "installer-nsis");
-const STAGE = path.join(os.tmpdir(), "agent-lunath-installer");
 
 const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
 const VERSION = pkg.version;
@@ -38,9 +36,6 @@ const PORTABLE_NAME = `Lunath Download Tool v${VERSION} 绿色版.exe`;
 // 构建目标目录固定到纯 ASCII 路径；可用 CARGO_TARGET_DIR 覆盖。
 const TARGET_DIR = process.env.CARGO_TARGET_DIR || "D:/cargo-target-ldt";
 
-const MAKENSIS =
-  process.env.NSIS_MAKENSIS || "C:/Program Files (x86)/NSIS/makensis.exe";
-
 const PKG_RUNNER = (() => {
   try {
     execFileSync("bun", ["--version"], { stdio: "ignore", shell: true });
@@ -49,17 +44,20 @@ const PKG_RUNNER = (() => {
     return "npm";
   }
 })();
+// Windows 上 npm 是 npm.cmd（批处理），execFileSync 无 shell 找不到，必须带扩展名
+const PKG_CMD = PKG_RUNNER === "npm" && process.platform === "win32" ? "npm.cmd" : PKG_RUNNER;
 
 const skipIcon = process.argv.includes("--no-icon");
-// 只重打安装包/绿色版，复用上一次的 release 产物（改 NSIS 脚本或许可文本时用，省 2 分钟编译）
+// 只重打安装包/绿色版，复用上一次的 release 产物（改安装器或载荷时用，省 2 分钟编译）
 const skipCargo = process.argv.includes("--no-cargo");
 
 function sh(cmd, args, cwd, env) {
   console.log(`> ${cmd} ${args.join(" ")}`);
+  // Windows 上 npm 是 npm.cmd 批处理：Node 的 spawnSync 拒绝无 shell 执行 .cmd（EINVAL），必须经 shell
   execFileSync(cmd, args, {
     cwd,
     stdio: "inherit",
-    shell: false,
+    shell: process.platform === "win32" && /\.(cmd|bat)$/i.test(cmd),
     env: env ? { ...process.env, ...env } : process.env,
   });
 }
@@ -68,45 +66,22 @@ function exists(p) {
   return fs.existsSync(p);
 }
 
-/** 复制文件/目录，覆盖同名项，不做任何删除。 */
-function copy(src, dst) {
-  fs.mkdirSync(path.dirname(dst), { recursive: true });
-  fs.cpSync(src, dst, { recursive: true, force: true });
-}
 
-/** Markdown → 纯文本：安装程序的许可页只吃纯文本。 */
-function mdToText(md) {
-  return md
-    .replace(/^\s*#{1,6}\s*/gm, "")
-    .replace(/^\s*>\s?/gm, "")
-    .replace(/\*\*(.+?)\*\*/g, "$1")
-    .replace(/`(.+?)`/g, "$1")
-    .replace(/\[([^\]]+)\]\(([^)]+)\)/g, "$1（$2）")
-    .replace(/^\s*\|\s*/gm, "")
-    .replace(/\s*\|\s*$/gm, "")
-    .replace(/^---+$/gm, "")
-    .replace(/\n{3,}/g, "\n\n");
-}
 
 // ── 0. 环境检查 ──────────────────────────────────────────────────────────
-if (!exists(MAKENSIS)) {
-  console.error("找不到 NSIS 的 makensis：", MAKENSIS);
-  console.error("装 NSIS 3.x，或用环境变量 NSIS_MAKENSIS 指定路径。");
-  process.exit(1);
-}
-console.log("版本:", VERSION, "| 包管理器:", PKG_RUNNER, "| NSIS:", MAKENSIS);
+console.log("版本:", VERSION, "| 包管理器:", PKG_RUNNER);
 
 // ── 1. 图标（所有图标位同一母版）────────────────────────────────────────
 if (!skipIcon) {
   console.log("\n[1/7] 重绘图标…");
-  sh(PKG_RUNNER, ["run", "icon:build"], ROOT);
+  sh(PKG_CMD, ["run", "icon:build"], ROOT);
 } else {
   console.log("\n[1/7] 跳过图标（--no-icon）");
 }
 
 // ── 2. 前端 ──────────────────────────────────────────────────────────────
 console.log("\n[2/7] 构建前端…");
-sh(PKG_RUNNER, ["run", "build"], ROOT);
+sh(PKG_CMD, ["run", "build"], ROOT);
 
 // ── 3. 主程序（release，必须带 custom-protocol 才能内嵌前端资源）──────────
 console.log("\n[3/7] 构建主程序（-j 8，留出余量）…");
@@ -133,83 +108,21 @@ if (!exists(payloadSrc)) {
   process.exit(1);
 }
 
-// ── 4. 暂存目录（NSIS 的输入）───────────────────────────────────────────
-console.log("\n[4/7] 准备安装包素材…");
-fs.mkdirSync(STAGE, { recursive: true });
-copy(payloadSrc, path.join(STAGE, APP_EXE));
-copy(path.join(WORKSPACE, "浏览器扩展"), path.join(STAGE, "浏览器扩展"));
-copy(path.join(WORKSPACE, "LICENSE"), path.join(STAGE, "LICENSE"));
-copy(path.join(WORKSPACE, "NOTICE"), path.join(STAGE, "NOTICE"));
-copy(path.join(WORKSPACE, "版权与开源许可说明.md"), path.join(STAGE, "版权与开源许可说明.md"));
-copy(path.join(WORKSPACE, "LICENSES"), path.join(STAGE, "LICENSES"));
-copy(path.join(WORKSPACE, "README.md"), path.join(STAGE, "README.md"));
-copy(path.join(WORKSPACE, "文档", "使用协议.md"), path.join(STAGE, "使用协议.txt"));
-copy(
-  path.join(WORKSPACE, "文档", `Lunath_Download_Tool_v${VERSION}更新日志.txt`),
-  path.join(STAGE, "更新日志.txt")
-);
-
-// 许可页用的纯文本：使用协议正文 + 开源许可提示
-const agreement = mdToText(fs.readFileSync(path.join(WORKSPACE, "文档", "使用协议.md"), "utf8"));
-// ⚠️ 必须带 UTF-8 BOM：NSIS 的 FileRead 靠 BOM 判断编码，
-// 没有 BOM 时中文会按系统 ANSI 码页解码，许可页与「关于」页会显示成乱码。
-const BOM = "﻿";
-fs.writeFileSync(
-  path.join(STAGE, "使用协议.txt"),
-  BOM + agreement,
-  "utf8"
-);
-fs.writeFileSync(
-  path.join(STAGE, "LICENSE.txt"),
-  BOM +
-    [
-      `Lunath Download Tool ${VERSION} 最终用户使用协议`,
-      "Copyright (C) 2026 Lunath",
-      "主许可 GNU General Public License v3.0（SPDX：GPL-3.0-only）。",
-      "本程序是自由软件，本协议不替代、不缩减 GPL-3.0 授予你的任何权利。",
-      "",
-      agreement.trimEnd(),
-      "",
-      "开源许可全文",
-      "GNU General Public License v3.0：LICENSES/GPL-3.0.txt（安装目录内）",
-      "GNU Affero General Public License v3.0：LICENSES/AGPL-3.0.txt（安装目录内）",
-      "第三方组件清单：NOTICE（安装目录内）",
-      "",
-    ].join("\r\n"),
-  "utf8"
-);
+// ── 4. 载荷与安装器素材（v1.2.0：pack-installer-payload.ps1 直接取 文档\协议\，不再走 NSIS 暂存目录）──
 
 
-// ── 5. 编译安装程序（NSIS）──────────────────────────────────────────────
-console.log("\n[5/7] 编译 NSIS 安装程序…");
-// ⚠️ installer.nsi 必须是 UTF-8 with BOM：NSIS 靠 BOM 判断编码，
-// 没有 BOM 时按系统 ANSI 解析，脚本里的中文会直接报 "Bad text encoding"。
-// 编辑器/工具很容易把 BOM 吃掉，所以这里每次编译前自愈一次。
-const nsiPath = path.join(NSIS_DIR, "installer.nsi");
-{
-  const buf = fs.readFileSync(nsiPath);
-  if (!(buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf)) {
-    fs.writeFileSync(nsiPath, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), buf]));
-    console.log("  已为 installer.nsi 补回 UTF-8 BOM");
-  }
-}
-const outDir = path.join(STAGE, "..", "out");
-fs.rmSync(outDir, { recursive: true, force: true });
-fs.mkdirSync(outDir, { recursive: true });   // makensis 不会自己建输出目录
-sh(MAKENSIS, ["/DBUILD_DIR=" + STAGE, "installer.nsi"], NSIS_DIR);
-
-const builtInstaller = path.join(STAGE, "..", "out", "installer.exe");
-if (!exists(builtInstaller)) {
-  console.error("NSIS 没有产出安装程序:", builtInstaller);
+// ── 5-6. 自解压安装程序 ────────────────────────────────────────────────
+// v1.2.0：参考 Lunath Box 改为自解压安装器，载荷内嵌、版本断言、SHA256 校验。
+console.log("\n[5-6/7] 构建自解压安装程序…");
+sh("powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+  path.join(ROOT, "scripts", "build-selfextracting-installer.ps1"), "-Root", ROOT], ROOT,
+  { CARGO_TARGET_DIR: TARGET_DIR });
+const installerOut = path.join(OUT, INSTALLER_NAME);
+if (!exists(installerOut)) {
+  console.error("自解压安装程序未产出:", installerOut);
   process.exit(1);
 }
-fs.mkdirSync(OUT, { recursive: true });
-const installerOut = path.join(OUT, INSTALLER_NAME);
-fs.copyFileSync(builtInstaller, installerOut);
-console.log("✓ 安装程序:", installerOut);
-
-// ── 6. 绿色版（单个 exe）─────────────────────────────────────────────────
-// 扩展、许可文本、图标全部内嵌在 exe 里，绿色版不再是一堆同目录文件。
+// 绿色版仍为单 exe（与主程序相同），可继续使用。
 console.log("\n[6/7] 组装绿色版（单 exe）…");
 const portableExe = path.join(OUT, PORTABLE_NAME);
 fs.copyFileSync(payloadSrc, portableExe);
@@ -217,12 +130,12 @@ console.log("✓ 绿色版:", portableExe);
 
 // ── 6.5 完整性标签自愈 ───────────────────────────────────────────────────
 // 本机 D:\AI_Workspace 根带 Low Mandatory Label，子树产物会被继承为低完整性，
-// 从该目录运行 Tauri 程序会卡在隐藏的 -siw 窗口、NSIS 解不出临时文件。
+// 从该目录运行 Tauri 程序会卡在隐藏的 -siw 窗口、解压/启动异常。
 // 打包完成后把 OUT 整树标签洗回 Medium，杜绝再发。
 console.log("\n[6.5/7] 完整性标签自愈（Low → Medium）…");
 try {
   sh("icacls", [OUT, "/setintegritylevel", "(OI)(CI)M", "/T", "/C", "/Q"], ROOT);
-  console.log("  ✓ 发布版标签已归一");
+  console.log("  ✓ 发行版标签已归一");
 } catch (e) {
   console.warn("  标签归一失败（不阻塞打包）:", e.message);
 }
@@ -235,11 +148,24 @@ const sha = (p) =>
     .map((l) => l.trim())
     .filter((l) => /^[0-9A-F]{64}$/i.test(l))[0] || "";
 
-console.log("\n=== 发布版清单 ===");
+console.log("\n=== 发行版清单 ===");
 console.log(`安装程序 : ${INSTALLER_NAME}`);
 console.log(`  SHA256 : ${sha(installerOut)}`);
 console.log(` 大小   : ${(fs.statSync(installerOut).size / 1048576).toFixed(2)} MB`);
 console.log(`绿色版   : ${PORTABLE_NAME}`);
 console.log(`  SHA256 : ${sha(portableExe)}`);
 console.log(` 大小   : ${(fs.statSync(portableExe).size / 1048576).toFixed(2)} MB`);
-console.log("\n完成（暂存目录保留在 " + STAGE + "，可复现复检）");
+// SHA256值.txt：覆盖「发行版」全部成品（格式照抄交付件：文件/SHA256/大小，块间空行）
+const shaFile = path.join(OUT, "SHA256值.txt");
+const blocks = fs
+  .readdirSync(OUT, { withFileTypes: true })
+  .filter((e) => e.isFile() && e.name !== "SHA256值.txt")
+  .map((e) => e.name)
+  .sort()
+  .map((name) => {
+    const p = path.join(OUT, name);
+    return "文件: " + name + "\nSHA256: " + sha(p).toUpperCase() + "\n大小: " + fs.statSync(p).size + " bytes";
+  });
+fs.writeFileSync(shaFile, blocks.join("\n\n") + "\n", "utf8");
+console.log("✓ 校验文件:", shaFile, "（" + blocks.length + " 条）");
+console.log("\n完成（产物在 " + OUT + "）");

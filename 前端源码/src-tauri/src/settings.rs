@@ -56,6 +56,17 @@ pub fn save_settings_value<R: tauri::Runtime>(app: &tauri::AppHandle<R>, key: &s
     }
 }
 
+#[tauri::command]
+pub fn get_setting_value(app: tauri::AppHandle, key: String) -> Option<Value> {
+    read_settings_value(&app, &key)
+}
+
+#[tauri::command]
+pub fn set_setting_value(app: tauri::AppHandle, key: String, value: Value) -> Result<(), String> {
+    save_settings_value(&app, &key, value);
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // 开机自启动
 // ---------------------------------------------------------------------------
@@ -260,4 +271,23 @@ pub fn set_exit_behavior(app: tauri::AppHandle, behavior: String) -> Result<(), 
     }
     save_settings_value(&app, "exit_behavior", Value::String(behavior));
     Ok(())
+}
+
+
+/// 供其它模块安全合并单个设置字段（保留其它 key，BOM  tolerated，带写锁）。
+pub fn merge_settings_values<R: tauri::Runtime>(app: &tauri::AppHandle<R>, patch: serde_json::Map<String, Value>) {
+    let _guard = SETTINGS_WRITE_LOCK.lock().unwrap();
+    let Some(path) = settings_path(app) else { return; };
+    let mut json: Value = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|c| parse_settings(&c))
+        .unwrap_or_else(|| serde_json::json!({}));
+    if let Some(obj) = json.as_object_mut() {
+        for (k, v) in patch { obj.insert(k, v); }
+    }
+    if let Ok(content) = serde_json::to_string_pretty(&json) {
+        if let Err(e) = std::fs::write(&path, content) {
+            log::warn!("[settings] 写入失败: {e}");
+        }
+    }
 }

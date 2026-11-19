@@ -11,7 +11,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter};
 use tokio_util::sync::CancellationToken;
 
 use nx_dl_engine::cdn::NodePool;
@@ -821,7 +821,12 @@ pub async fn accel_cancel(app: AppHandle, id: String) -> Result<(), String> {
             crate::dl_popup::emit_task_removed(&app, &id);
             Ok(())
         }
-        None => Err(format!("任务不存在: {id}")),
+        // 取消是幂等操作：重复取消（弹窗自动关闭时再次触发）不应报「任务不存在」。
+        // 即使任务已被移除，也广播一次移除事件让残留弹窗立即关闭，然后静默成功。
+        None => {
+            crate::dl_popup::emit_task_removed(&app, &id);
+            Ok(())
+        },
     }
 }
 
@@ -898,35 +903,6 @@ pub fn accel_reveal_file(path: String) -> Result<(), String> {
     {
         let _ = path;
         Err("仅支持 Windows".into())
-    }
-}
-
-/// 下载完成后按设置决定是否关闭主窗口。
-///
-/// 「下载后不关闭」开着（默认）时什么都不做；
-/// 关掉时，等**所有**任务都结束后关主窗口（窗口里还有一个在下的就不关）。
-fn maybe_close_main_window_after_download(app: &tauri::AppHandle) {
-    // 设置：accel_keep_window_open = true 表示保留主窗口
-    let keep_open = crate::settings::read_settings_value(app, "accel_keep_window_open")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
-    if keep_open {
-        return;
-    }
-    // 还有任务没到终态就不关（终态只有「完成」与「错误」）
-    let still_running = tasks()
-        .lock()
-        .unwrap()
-        .values()
-        .any(|t| {
-            let s = t.status.load(Ordering::Relaxed);
-            s != STATUS_COMPLETED && s != STATUS_ERROR
-        });
-    if still_running {
-        return;
-    }
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.close();
     }
 }
 
@@ -1204,7 +1180,6 @@ async fn run_task(
             record_history(&entry, HISTORY_STATUS_COMPLETED, entry.downloaded_bytes.load(Ordering::Relaxed));
             emit_snapshot(&app, &entry, 0, full_segments(done));
             prune_finished_tasks();
-            maybe_close_main_window_after_download(&app);
         }
         Err(err) => {
             if err_is_cancel(&err)
@@ -1260,7 +1235,6 @@ async fn run_task(
                         record_history(&entry, HISTORY_STATUS_COMPLETED, bytes as i64);
                         emit_snapshot(&app, &entry, 0, Vec::new());
                         prune_finished_tasks();
-                        maybe_close_main_window_after_download(&app);
                         return;
                     }
                     Err(e2) => {
@@ -1286,12 +1260,13 @@ async fn download_multi(
     cancel: &CancellationToken,
     max_segments: i32,
 ) -> Result<u64, DownloadError> {
-    /// 自动档（max_segments==0）的推荐连接数天花板。上游 advisor 在
-    /// 大文件 + 多核机器上几乎必推 64，对国内风控型服务器过于激进；
-    /// 且正面 hint 学习会让后续任务直接以历史峰值起步。实测风控型
-    /// 服务器甜点普遍在 2~8，钳到 8 后 ramp 在此区间内自适应探索，
-    /// 用户仍可手动锁 16~64（信任其判断）。
-    const AUTO_SEGMENT_CEILING: i32 = 32;
+    /// 自动档（max_segments==0）的连接数天花板：2026-11-19 起与全局上限一致
+    /// 取 64。此前钳到 32 是"避免高连接数触发服务器限速"的保守策略，实测
+    /// 用户 2.5G 链路满速 158 MB/s 时 32 连接只能跑到 149 且 ramp 判无增益
+    /// 冻结（用户投诉）。风控型服务器由 ramp 的 collapse 回滚 + 域名 cap
+    /// 记忆兜底（进惩罚区几秒内退回并记住），容忍型服务器直接吃满链路；
+    /// 用户仍可手动锁 1~64（信任其判断）。
+    const AUTO_SEGMENT_CEILING: i32 = 64;
 
     let advice = advise_static(&AdvisorInput {
         total_bytes: info.total_bytes,
@@ -1383,7 +1358,7 @@ async fn download_multi(
         &info.last_modified,
         ReportScope::whole_task(),
         gen,
-        false,
+        max_segments <= 0, // 只有 Auto 档允许 hint 解封；用户显式段数为硬上限
         None,
     )
     .await;
@@ -1612,7 +1587,7 @@ fn prune_finished_tasks() {
         .iter()
         .filter(|(_, e)| {
             let s = e.status.load(Ordering::Relaxed);
-            s == STATUS_COMPLETED || s == 4
+            s == STATUS_COMPLETED || s == STATUS_ERROR
         })
         .map(|(id, e)| (e.created_seq, id.clone()))
         .collect();

@@ -1124,7 +1124,9 @@ input.lyrics-vol-slider::-webkit-slider-thumb {
 
 /* ── 进度条：宽度用缓出跟随，不用线性（线性看起来"卡住再跳"）──── */
 .ldt-bar {
-  transition: width var(--ldt-dur-bar) var(--ldt-ease);
+  /* 分段填充宽度由 rAF 逐帧插值驱动（useSmoothedTasks），
+     再叠 CSS transition 会和逐帧值打架，产生二段迟滞；关掉。 */
+  transition: none;
   will-change: width;
 }
 

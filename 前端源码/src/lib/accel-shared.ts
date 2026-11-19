@@ -107,13 +107,14 @@ export function useAccelTasks(taskId?: string) {
       if (cancelled) { unlistenProgress(); unlistenProgress = null; return; }
       unlistenRemoved = await listen<string>("accel-task-removed", (e) => {
         const id = e.payload;
+        // 先通知弹窗关闭，再从任务表移除：避免 React 先渲染「任务不存在」中间态。
+        for (const fn of removedHandlers.current) fn(id);
         setTasks((prev) => {
           if (!prev[id]) return prev;
           const next = { ...prev };
           delete next[id];
           return next;
         });
-        for (const fn of removedHandlers.current) fn(id);
       });
       if (cancelled) return;
       // 已有任务快照（应用重启后弹窗恢复等场景）；监听已在位，拉取期间的事件不会丢
@@ -157,3 +158,144 @@ export function useAccelTasks(taskId?: string) {
 
 /** 进度展示模式（settings.json 的 accel_progress_mode，Rust 侧同源读取） */
 export type AccelProgressMode = "popup" | "float" | "off";
+
+/** 平滑动画时长（毫秒）：后端约 200ms 推一帧，取 320ms 略大于帧间隔，
+ *  使显示进度成为连续斜坡而不是按帧跳变。 */
+const SMOOTH_RAMP_MS = 320;
+
+interface Ramp1 {
+  from: number;
+  to: number;
+  t0: number;
+}
+
+interface TaskRamp {
+  bytes: Ramp1;
+  segs: Map<number, Ramp1>;
+  view: AccelTask;
+}
+
+function rampValue(r: Ramp1, now: number): number {
+  const k = Math.min(1, (now - r.t0) / SMOOTH_RAMP_MS);
+  return r.from + (r.to - r.from) * k;
+}
+
+/** 目标变化则从当前显示值起新一轮线性逼近；值等价则保持动画不动。 */
+function updateRamp(r: Ramp1, target: number, now: number): boolean {
+  if (r.to === target) return false;
+  r.from = rampValue(r, now);
+  r.to = target;
+  r.t0 = now;
+  return true;
+}
+
+/**
+ * rAF 级进度平滑（三窗口共用）。
+ *
+ * 后端进度泵约 200ms 转发一帧，直接把这些帧的数值画到条上就是
+ * 用户说的「一段一段增加」。这里对总字节与每个分段的已下字节做
+ * 逐帧线性逼近（每来一帧重启一段 320ms 斜坡），画面上的数字与
+ * 进度条连续滑动；采用本 hook 后**不要再加 CSS width transition**，
+ * 那只会叠一层延迟、和逐帧插值打架。
+ *
+ * 返回与输入同键的任务快照（仅 downloadedBytes 与 segments[].downloadedBytes
+ * 被替换为平滑值，status/url 等原样透传）。无总大小（不定长）任务原样透传。
+ */
+export function useSmoothedTasks(tasks: Record<string, AccelTask>): Record<string, AccelTask> {
+  const [view, setView] = useState(tasks);
+  const targetsRef = useRef(tasks);
+  const rampsRef = useRef<Map<string, TaskRamp>>(new Map());
+  targetsRef.current = tasks;
+
+  useEffect(() => {
+    let raf = 0;
+    const step = (now: number) => {
+      const targets = targetsRef.current;
+      const ramps = rampsRef.current;
+      let dirty = ramps.size !== Object.keys(targets).length;
+      const out: Record<string, AccelTask> = {};
+
+      for (const [id, t] of Object.entries(targets)) {
+        let ramp = ramps.get(id);
+        if (!ramp) {
+          ramp = {
+            bytes: { from: t.downloadedBytes, to: t.downloadedBytes, t0: now },
+            segs: new Map(t.segments.map((s) => [s.index, { from: s.downloadedBytes, to: s.downloadedBytes, t0: now }])),
+            view: t,
+          };
+          ramps.set(id, ramp);
+          out[id] = t;
+          continue;
+        }
+
+        // 不定长任务没有可逼近的目标，透传
+        if (t.totalBytes <= 0) {
+          ramp.bytes = { from: t.downloadedBytes, to: t.downloadedBytes, t0: now };
+          if (ramp.view !== t) {
+            ramp.view = t;
+            dirty = true;
+          }
+          out[id] = t;
+          continue;
+        }
+
+        let moved = updateRamp(ramp.bytes, t.downloadedBytes, now);
+        const segs = t.segments.map((s) => {
+          let r = ramp.segs.get(s.index);
+          if (!r) {
+            r = { from: s.downloadedBytes, to: s.downloadedBytes, t0: now };
+            ramp.segs.set(s.index, r);
+          } else if (updateRamp(r, s.downloadedBytes, now)) {
+            moved = true;
+          }
+          const shown = Math.round(rampValue(r, now));
+          return shown === s.downloadedBytes ? s : { ...s, downloadedBytes: shown };
+        });
+        // 已消失的分段（动态重切）从 ramp 里清掉
+        const liveIdx = new Set(t.segments.map((s) => s.index));
+        for (const idx of Array.from(ramp.segs.keys())) if (!liveIdx.has(idx)) ramp.segs.delete(idx);
+
+        const shownBytes = Math.round(rampValue(ramp.bytes, now));
+        const prev = ramp.view;
+        if (shownBytes !== prev.downloadedBytes || prev.totalBytes !== t.totalBytes) moved = true;
+        if (!moved && prev.segments.length === segs.length) {
+          for (let i = 0; i < segs.length; i++) {
+            if (segs[i].downloadedBytes !== prev.segments[i].downloadedBytes) {
+              moved = true;
+              break;
+            }
+          }
+        } else if (!moved) {
+          moved = true;
+        }
+
+        if (moved) {
+          ramp.view = { ...t, downloadedBytes: shownBytes, segments: segs };
+          out[id] = ramp.view;
+          dirty = true;
+        } else if (prev !== t) {
+          // 数值没动但收到了新快照：非数值字段（速度/状态/错误）要透传
+          ramp.view = { ...prev, ...t, downloadedBytes: prev.downloadedBytes, segments: prev.segments };
+          out[id] = ramp.view;
+          dirty = true;
+        } else {
+          out[id] = prev;
+        }
+      }
+
+      for (const id of Array.from(ramps.keys())) {
+        if (!(id in targets)) {
+          ramps.delete(id);
+          dirty = true;
+        }
+      }
+
+      if (dirty) setView(out);
+      raf = requestAnimationFrame(step);
+    };
+    raf = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(raf);
+  }, []);
+
+  return view;
+}

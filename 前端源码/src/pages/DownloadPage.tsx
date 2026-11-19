@@ -39,11 +39,11 @@ import {
   ChevronUp,
 } from "lucide-react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { store } from "@/lib/store";
+import { loadSetting, saveSetting } from "@/lib/settings-persist";
 import { Panel } from "@/components/ui/panel";
 import { averageSpeed, flushSpeedStats, getSpeedStats, recordSpeed } from "@/lib/speed-stats";
 import { CustomSelect } from "@/components/special/custom-select";
-import { friendlyStartError } from "@/lib/accel-shared";
+import { friendlyStartError, useSmoothedTasks } from "@/lib/accel-shared";
 import { explainErrorText } from "@/lib/error-explain";
 import { useThemeColor } from "@/contexts/theme-color-context";
 import {
@@ -132,9 +132,12 @@ export default function DownloadPage() {
   const contrastText = getContrastTextColor();
 
   const [url, setUrl] = useState("");
-  // 线程档位：0 = 自动（引擎按文件大小自适应，上限 8）；其余为手动锁定连接数
+  // 线程档位：0 = 自动（引擎按文件大小自适应，上限 64）；其余为手动锁定连接数
   const [threads, setThreads] = useState(ACCEL_THREADS_DEFAULT);
   const [tasks, setTasks] = useState<Record<string, AccelTask>>({});
+  // rAF 逐帧平滑快照：列表里的进度条/分段块/字节数全部改用 dispTasks 绘制，
+  // 状态、速度、错误等非数值字段原样透传，不影响任何判断逻辑。
+  const dispTasks = useSmoothedTasks(tasks);
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState("");
   // 失败任务：展开查看原始报错（同一时间只展开一条，null = 全部收起）
@@ -157,10 +160,10 @@ export default function DownloadPage() {
   const [progressMode, setProgressMode] = useState<"popup" | "off">("popup");
 
   useEffect(() => {
-    store.get<string | null>("accel_save_dir").then((v) => {
+    loadSetting<string | null>("accel_save_dir").then((v) => {
       if (typeof v === "string" && v.trim()) setSaveDir(v);
     });
-    store.get<string>("accel_progress_mode").then((v) => {
+    loadSetting<string>("accel_progress_mode").then((v) => {
       if (v === "popup" || v === "off") setProgressMode(v);
     });
   }, []);
@@ -200,10 +203,9 @@ export default function DownloadPage() {
   const handlePickSaveDir = async () => {
     const picked = await openDialog({ directory: true, multiple: false }).catch(() => null);
     if (typeof picked !== "string" || !picked.trim()) return;
-    await store.set("accel_save_dir", picked);
-    await store.save();
+    await saveSetting("accel_save_dir", picked);
     setSaveDir(picked);
-    toast({
+    toast({ id: "ldt-dl", 
       title: t("downloadAccel.saveDirSaved"),
       status: "success",
       duration: 1800,
@@ -371,14 +373,14 @@ export default function DownloadPage() {
     try {
       await clearDownloadHistory();
       setHistory([]);
-      toast({
+      toast({ id: "ldt-dl", 
         title: t("downloadAccel.historyCleared"),
         status: "success",
         duration: 2000,
         isClosable: true,
       });
     } catch {
-      toast({
+      toast({ id: "ldt-dl", 
         title: t("downloadAccel.historyClearFailed"),
         status: "error",
         duration: 2500,
@@ -396,7 +398,7 @@ export default function DownloadPage() {
       const p = await join(item.saveDir, item.fileName);
       await invoke("accel_open_file", { path: p });
     } catch {
-      toast({
+      toast({ id: "ldt-dl", 
         title: t("downloadAccel.historyOpenFailed"),
         status: "error",
         duration: 2500,
@@ -411,7 +413,7 @@ export default function DownloadPage() {
       const p = await join(item.saveDir, item.fileName);
       await invoke("accel_reveal_file", { path: p });
     } catch {
-      toast({
+      toast({ id: "ldt-dl", 
         title: t("downloadAccel.historyOpenFailed"),
         status: "error",
         duration: 2500,
@@ -588,7 +590,7 @@ export default function DownloadPage() {
                         const p = await join(task.saveDir, task.fileName);
                         await invoke("accel_open_file", { path: p });
                       } catch (e) {
-                        toast({
+                        toast({ id: "ldt-dl", 
                           title: explainErrorText(e),
                           status: "error",
                           duration: 2500,
@@ -609,7 +611,7 @@ export default function DownloadPage() {
                         const p = await join(task.saveDir, task.fileName);
                         await invoke("accel_reveal_file", { path: p });
                       } catch (e) {
-                        toast({
+                        toast({ id: "ldt-dl", 
                           title: explainErrorText(e),
                           status: "error",
                           duration: 2500,
@@ -658,6 +660,8 @@ export default function DownloadPage() {
           sx={{
             "& > div": {
               background: `linear-gradient(90deg, ${getHoverColor()}, ${themeColor})`,
+              // 平滑由 rAF 逐帧插值驱动，关闭 Chakra 自带的宽度过渡
+              transition: "none",
             },
           }}
           bg={trackBg}
@@ -754,14 +758,14 @@ export default function DownloadPage() {
   const copyHistoryField = async (label: string, value: string) => {
     try {
       await navigator.clipboard.writeText(value);
-      toast({
+      toast({ id: "ldt-dl", 
         title: `${label} ${t("downloadAccel.historyDetail.copied")}`,
         status: "success",
         duration: 1400,
         isClosable: true,
       });
     } catch {
-      toast({
+      toast({ id: "ldt-dl", 
         title: t("downloadAccel.historyDetail.copyFailed"),
         status: "error",
         duration: 1400,
@@ -943,7 +947,7 @@ export default function DownloadPage() {
     </Panel>
   );
 
-  const taskList = Object.values(tasks)
+  const taskList = Object.values(dispTasks)
     // 已完成的任务只在历史区出现一份（活动区再列一张就是重复记录）
     .filter((t) => t.status !== STATUS_COMPLETED)
     .sort((a, b) => {
@@ -993,10 +997,9 @@ export default function DownloadPage() {
                   variant="ghost"
                   color={subTextColor}
                   onClick={async () => {
-                    await store.set("accel_save_dir", null);
-                    await store.save();
+                    await saveSetting("accel_save_dir", null);
                     setSaveDir(null);
-                    toast({
+                    toast({ id: "ldt-dl", 
                       title: t("downloadAccel.saveDirReset"),
                       status: "success",
                       duration: 1800,
@@ -1061,7 +1064,7 @@ export default function DownloadPage() {
                     _hover={{ opacity: selected ? 0.85 : 1 }}
                     onClick={async () => {
                       setProgressMode(m);
-                      toast({ title: t("downloadAccel.progressModeSaved"), status: "success", duration: 1500, isClosable: true });
+                      toast({ id: "ldt-dl",  title: t("downloadAccel.progressModeSaved"), status: "success", duration: 1500, isClosable: true });
                       await invoke("accel_progress_mode_set", { mode: m }).catch(() => {});
                     }}
                   >

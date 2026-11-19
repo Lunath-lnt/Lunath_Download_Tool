@@ -19,6 +19,9 @@ const TARGETS = [
   { file: "src-tauri/Cargo.toml", kind: "cargo-package", label: "Cargo 清单" },
   { file: "src-tauri/Cargo.lock", kind: "cargo-lock", pkg: "lunath-download-tool", label: "Cargo 锁" },
   { file: "installer-nsis/installer.nsi", kind: "nsi-define", label: "NSIS 安装脚本" },
+  { file: "installer/package.json", kind: "json-field", label: "自解压安装器 npm 清单" },
+  { file: "installer/src-tauri/tauri.conf.json", kind: "json-field", label: "自解压安装器 Tauri 配置" },
+  { file: "installer/src-tauri/Cargo.toml", kind: "cargo-package", label: "自解压安装器 Cargo 清单" },
 ];
 
 const SEMVER = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;

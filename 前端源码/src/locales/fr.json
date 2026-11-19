@@ -111,7 +111,7 @@
     "autostartSilentDesc": "Exécuter en arrière-plan sans afficher la fenêtre principale",
     "autostartSaved": "Paramètres de démarrage enregistrés",
     "keepWindowOpen": "Garder la fenêtre ouverte",
-    "keepWindowOpenDesc": "Conserver la fenêtre après la fin d'un téléchargement",
+    "keepWindowOpenDesc": "Conserver la fenêtre de téléchargement après la fin pour ouvrir le fichier ; la fenêtre principale reste disponible pour ajouter d'autres tâches",
     "language": "Langue de l'interface",
     "languageDesc": "Choisir la langue de l'interface (chinois par défaut)",
     "langAuto": "Suivre le système",

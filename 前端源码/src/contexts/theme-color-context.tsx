@@ -1,7 +1,7 @@
 "use client";
 
 import { createContext, useContext, useState, ReactNode, useEffect, useCallback, useMemo } from "react";
-import { store } from "@/lib/store";
+import { loadSetting, saveSetting } from "@/lib/settings-persist";
 import { hexToRgba, getContrastColor, isValidHexColor, normalizeHexColor } from "@/lib/color-utils";
 
 export interface ThemeColorConfig {
@@ -86,10 +86,10 @@ export function ThemeColorProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     async function loadSettings() {
       try {
-        const savedPrimaryColor = await store.get<string>("theme-primary-color");
-        const savedHoverOpacity = await store.get<number>("theme-hover-opacity");
-        const savedActiveOpacity = await store.get<number>("theme-active-opacity");
-        const savedBorderOpacity = await store.get<number>("theme-border-opacity");
+        const savedPrimaryColor = await loadSetting<string>("theme-primary-color");
+        const savedHoverOpacity = await loadSetting<number>("theme-hover-opacity");
+        const savedActiveOpacity = await loadSetting<number>("theme-active-opacity");
+        const savedBorderOpacity = await loadSetting<number>("theme-border-opacity");
 
         if (savedPrimaryColor && isValidHexColor(savedPrimaryColor)) {
           setConfig(prev => ({ ...prev, primaryColor: normalizeHexColor(savedPrimaryColor) }));
@@ -125,11 +125,10 @@ export function ThemeColorProvider({ children }: { children: ReactNode }) {
         localStorage.setItem(LS_ACTIVE_OPACITY, String(config.activeOpacity));
         localStorage.setItem(LS_BORDER_OPACITY, String(config.borderOpacity));
 
-        await store.set("theme-primary-color", config.primaryColor);
-        await store.set("theme-hover-opacity", config.hoverOpacity);
-        await store.set("theme-active-opacity", config.activeOpacity);
-        await store.set("theme-border-opacity", config.borderOpacity);
-        await store.save();
+        await saveSetting("theme-primary-color", config.primaryColor);
+        await saveSetting("theme-hover-opacity", config.hoverOpacity);
+        await saveSetting("theme-active-opacity", config.activeOpacity);
+        await saveSetting("theme-border-opacity", config.borderOpacity);
       } catch (error) {
         console.error("Failed to save theme color settings:", error);
       }

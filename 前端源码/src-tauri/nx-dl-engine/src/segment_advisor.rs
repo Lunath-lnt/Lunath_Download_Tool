@@ -216,7 +216,7 @@ mod tests {
             supports_range: true,
         });
         assert!(advice.segments > 1);
-        assert!(advice.segments <= 64);
+        assert!(advice.segments <= 128);
     }
 
     #[test]

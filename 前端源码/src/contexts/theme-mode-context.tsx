@@ -11,7 +11,7 @@ import {
   useMemo,
 } from "react";
 import { useColorMode } from "@chakra-ui/react";
-import { store } from "@/lib/store";
+import { loadSetting, saveSetting } from "@/lib/settings-persist";
 import {
   LS_THEME_MODE,
   type ThemeMode,
@@ -64,7 +64,7 @@ export function ThemeModeProvider({ children }: { children: ReactNode }) {
     let cancelled = false;
     (async () => {
       try {
-        const saved = await store.get<unknown>("theme-mode");
+        const saved = await loadSetting<unknown>("theme-mode");
         if (cancelled) return;
         // 仅在用户尚未显式切换时应用已保存值，避免覆盖启动瞬间的用户操作
         if (!userChangedRef.current && isThemeMode(saved)) {
@@ -116,10 +116,7 @@ export function ThemeModeProvider({ children }: { children: ReactNode }) {
 
     if (!userChangedRef.current) return;
 
-    store
-      .set("theme-mode", themeMode)
-      .then(() => store.save())
-      .catch((err) => console.error("Failed to save theme mode:", err));
+    saveSetting("theme-mode", themeMode).catch((err) => console.error("Failed to save theme mode:", err));
   }, [themeMode]);
 
   const setThemeMode = useCallback((mode: ThemeMode) => {

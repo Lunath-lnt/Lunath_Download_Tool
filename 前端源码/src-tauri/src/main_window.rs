@@ -34,27 +34,15 @@ fn read_saved_size<R: Runtime>(app: &AppHandle<R>) -> Option<(u32, u32)> {
 
 /// 将主窗口位置与客户区尺寸写入 settings.json 的 `main-window` 键。
 pub fn persist_position<R: Runtime>(app: &AppHandle<R>, x: i32, y: i32, width: u32, height: u32) {
-    let Ok(dir) = app.path().app_data_dir() else {
-        return;
-    };
-    let path = dir.join("settings.json");
-    let mut json: serde_json::Value = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|c| serde_json::from_str(&c).ok())
-        .unwrap_or_else(|| serde_json::json!({}));
-    if let Some(obj) = json.as_object_mut() {
-        let main = obj.entry("main-window").or_insert(serde_json::json!({}));
-        if let Some(m) = main.as_object_mut() {
-            m.insert("position_x".to_string(), serde_json::json!(x));
-            m.insert("position_y".to_string(), serde_json::json!(y));
-            m.insert("width".to_string(), serde_json::json!(width));
-            m.insert("height".to_string(), serde_json::json!(height));
-        }
-    }
-    if let Ok(content) = serde_json::to_string_pretty(&json) {
-        let _ = std::fs::write(&path, content);
-        log::info!("[main-window] save position x={x} y={y} size={width}x{height}");
-    }
+    let mut win = serde_json::Map::new();
+    win.insert("position_x".to_string(), serde_json::json!(x));
+    win.insert("position_y".to_string(), serde_json::json!(y));
+    win.insert("width".to_string(), serde_json::json!(width));
+    win.insert("height".to_string(), serde_json::json!(height));
+    let mut patch = serde_json::Map::new();
+    patch.insert("main-window".to_string(), serde_json::json!(win));
+    // 与主设置共用写锁与 BOM 容忍解析，避免退出时全量覆盖用户刚改的配置。
+    crate::settings::merge_settings_values(app, patch);
 }
 
 /// 判断物理坐标是否落在任一显示器区域内（含 10px 容差）。

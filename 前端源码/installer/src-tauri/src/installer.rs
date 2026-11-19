@@ -26,6 +26,18 @@ pub const PAYLOAD_NAME: &str = "Lunath Download Tool.exe";
 /// 卸载器 exe 的文件名
 pub const UNINSTALLER_NAME: &str = "卸载 Lunath Download Tool.exe";
 
+/// 自解压载荷：构建脚本 pack-payload.ps1 生成的 payload.zip，编译期内嵌进安装器 exe。
+/// 参考 Lunath Box v13 安装器：安装器本身即完整交付物，不再依赖同目录 payload。
+const PAYLOAD_ZIP: &[u8] = include_bytes!("../payload.zip");
+
+/// ⑬ 自解压安装程序内嵌 payload.sha256：pack-installer-payload.ps1 生成，
+/// 内容为 payload.zip 的 SHA-256（sha256sum 单行格式），与载荷一起编译进安装器。
+/// 安装时先据此校验载荷完整性，再解压安装。
+const PAYLOAD_SHA256: &str = include_str!("../payload.sha256");
+
+/// 载荷内主程序文件名（ZIP 根目录下）。
+const PAYLOAD_APP_EXE: &str = "Lunath Download Tool.exe";
+
 /// 默认安装目录：%LOCALAPPDATA%\Programs\Lunath Download Tool
 /// 用 LOCALAPPDATA 而不是 Program Files —— 后者需要管理员权限，
 /// 而这个工具本身不需要提权，装到用户目录免 UAC。
@@ -47,6 +59,43 @@ fn resource_dir() -> Option<PathBuf> {
     std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf()))
 }
 
+/// SHA-256 十六进制（小写）。
+fn hex_sha256(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// ⑬ 校验载荷完整性：把内嵌 payload.sha256（sha256sum 单行格式
+/// `<64 位小写十六进制>  payload.zip`）与载荷实际 SHA-256 逐字节比对。
+/// 清单缺失 / 格式不对 / 文件名不符 / 哈希不匹配一律拒绝。
+fn verify_payload_integrity(payload: &[u8], manifest: &str) -> Result<(), String> {
+    let line = manifest
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('#'))
+        .ok_or_else(|| "payload.sha256 为空".to_string())?;
+    let mut parts = line.split_whitespace();
+    let expected = parts.next().unwrap_or_default();
+    let name = parts.next().unwrap_or_default();
+    if expected.len() != 64 || !expected.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!("payload.sha256 里没有合法的 SHA-256：{line}"));
+    }
+    if !name.eq_ignore_ascii_case("payload.zip") {
+        return Err(format!("payload.sha256 指向的文件不是 payload.zip：{name}"));
+    }
+    let actual = hex_sha256(payload);
+    if !actual.eq_ignore_ascii_case(expected) {
+        return Err(format!("载荷 SHA-256 不匹配（清单 {expected}，实际 {actual}）"));
+    }
+    Ok(())
+}
+
 /// 把资源目录里的主程序复制到安装目录
 #[tauri::command]
 pub fn do_install(install_dir: String) -> InstallResult {
@@ -59,6 +108,16 @@ pub fn do_install(install_dir: String) -> InstallResult {
         };
     }
 
+    // ⑬ 自解压安装程序内嵌 payload.sha256，安装时校验载荷完整性：
+    // 载荷被改动 / 缺损一律中止安装（先校验后解压，不完整的东西根本不落地）。
+    if let Err(e) = verify_payload_integrity(PAYLOAD_ZIP, PAYLOAD_SHA256) {
+        return InstallResult {
+            success: false,
+            install_dir: dir.to_string_lossy().into_owned(),
+            message: format!("安装包完整性校验未通过，已中止安装：{e}"),
+        };
+    }
+
     let Some(res) = resource_dir() else {
         return InstallResult {
             success: false,
@@ -67,15 +126,7 @@ pub fn do_install(install_dir: String) -> InstallResult {
         };
     };
 
-    // payload：主程序 exe
-    let payload = res.join(PAYLOAD_NAME);
-    if !payload.exists() {
-        return InstallResult {
-            success: false,
-            install_dir: dir.to_string_lossy().into_owned(),
-            message: format!("安装包内缺少 {PAYLOAD_NAME}，请重新下载完整安装包"),
-        };
-    }
+    let _ = res; // 自解压模式下不再从安装器同目录读取 payload
 
     if let Err(e) = fs::create_dir_all(&dir) {
         return InstallResult {
@@ -85,16 +136,21 @@ pub fn do_install(install_dir: String) -> InstallResult {
         };
     }
 
-    // 主程序：正在运行的文件无法覆盖，先尝试删掉旧的
-    let target = dir.join(PAYLOAD_NAME);
-    if target.exists() {
-        let _ = fs::remove_file(&target);
-    }
-    if let Err(e) = fs::copy(&payload, &target) {
+    // 自解压：先把内嵌 payload.zip 高效解压到安装目录（含主程序与许可文本）。
+    // 参考 Lunath Box 安装器：zip crate 顺序解压 + 大缓冲，释放速度远快于逐文件小 IO。
+    if let Err(e) = extract_payload(&dir) {
         return InstallResult {
             success: false,
             install_dir: dir.to_string_lossy().into_owned(),
-            message: format!("复制主程序失败：{e}"),
+            message: format!("解压安装包失败：{e}"),
+        };
+    }
+    let target = dir.join(PAYLOAD_APP_EXE);
+    if !target.is_file() {
+        return InstallResult {
+            success: false,
+            install_dir: dir.to_string_lossy().into_owned(),
+            message: format!("安装包内缺少 {PAYLOAD_APP_EXE}"),
         };
     }
 
@@ -307,4 +363,118 @@ pub fn is_uninstall_mode() -> bool {
 #[tauri::command]
 pub fn current_install_dir() -> String {
     default_install_dir().to_string_lossy().into_owned()
+}
+
+
+/// 高效解压内嵌 payload.zip 到目标目录。
+/// - 使用 BufReader/BufWriter 包裹，减少系统调用；
+/// - 大文件分块拷贝，不把整个文件读进内存；
+/// - 路径归一化：拒绝 `..` 穿越条目，避免恶意载荷写出目标目录。
+fn extract_payload(target: &std::path::Path) -> Result<(), String> {
+    use std::io::{BufReader, BufWriter, Read, Write};
+    let cursor = std::io::Cursor::new(PAYLOAD_ZIP);
+    let mut archive = zip::ZipArchive::new(cursor).map_err(|e| format!("读取内嵌载荷失败: {e}"))?;
+    for i in 0..archive.len() {
+        let mut file = archive.by_index(i).map_err(|e| format!("读取载荷条目失败: {e}"))?;
+        let name = file.name().replace('\\', "/");
+        if name.starts_with('/') || name.split('/').any(|p| p == "..") {
+            continue; // 安全：跳过路径穿越条目
+        }
+        let outpath = target.join(name.replace('/', std::path::MAIN_SEPARATOR_STR));
+        if file.is_dir() {
+            fs::create_dir_all(&outpath).map_err(|e| format!("创建目录失败: {e}"))?;
+            continue;
+        }
+        if let Some(parent) = outpath.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
+        }
+        let mut reader = BufReader::with_capacity(256 * 1024, &mut file);
+        let mut writer = BufWriter::with_capacity(256 * 1024,
+            fs::File::create(&outpath).map_err(|e| format!("创建文件失败: {e}"))?);
+        let mut buf = vec![0u8; 256 * 1024];
+        loop {
+            let n = reader.read(&mut buf).map_err(|e| format!("解压读取失败: {e}"))?;
+            if n == 0 { break; }
+            writer.write_all(&buf[..n]).map_err(|e| format!("解压写入失败: {e}"))?;
+        }
+        writer.flush().map_err(|e| format!("解压刷盘失败: {e}"))?;
+    }
+    Ok(())
+}
+
+
+/// 启动已安装的程序（安装完成页「立即启动」按钮）。
+#[tauri::command]
+pub fn open_installed(install_dir: String) -> Result<(), String> {
+    let exe = std::path::Path::new(&install_dir).join(PAYLOAD_APP_EXE);
+    if !exe.is_file() {
+        return Err("未找到已安装的主程序".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new(&exe)
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .map_err(|e| format!("启动失败: {e}"))?;
+    }
+    #[cfg(not(target_os = "windows"))]
+    { let _ = exe; }
+    Ok(())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// ⑬ 真实内嵌对（PAYLOAD_ZIP + PAYLOAD_SHA256）必须校验通过 —— 这就是安装主路径上的那道校验。
+    #[test]
+    fn real_embedded_payload_passes_integrity_check() {
+        assert!(verify_payload_integrity(PAYLOAD_ZIP, PAYLOAD_SHA256).is_ok());
+    }
+
+    /// ⑬ 载荷被改一个字节 → 拒。
+    #[test]
+    fn tampered_payload_is_rejected() {
+        let mut tampered = PAYLOAD_ZIP.to_vec();
+        let mid = tampered.len() / 2;
+        tampered[mid] ^= 0x01;
+        let err = verify_payload_integrity(&tampered, PAYLOAD_SHA256).unwrap_err();
+        assert!(err.contains("不匹配"), "err = {err}");
+    }
+
+    /// ⑬ 清单被改坏 → 拒。
+    #[test]
+    fn tampered_manifest_is_rejected() {
+        let mut manifest = PAYLOAD_SHA256.to_string();
+        let pos = manifest.find(|c: char| c.is_ascii_hexdigit()).unwrap();
+        let flipped = if manifest.as_bytes()[pos] == b'0' { b'1' } else { b'0' };
+        manifest.replace_range(pos..pos + 1, &(flipped as char).to_string());
+        let err = verify_payload_integrity(PAYLOAD_ZIP, &manifest).unwrap_err();
+        assert!(err.contains("不匹配"), "err = {err}");
+    }
+
+    /// ⑬ 清单格式不对 / 文件名不符 / 空清单 → 拒。
+    #[test]
+    fn malformed_manifest_is_rejected() {
+        assert!(verify_payload_integrity(PAYLOAD_ZIP, "").unwrap_err().contains("为空"));
+        assert!(verify_payload_integrity(PAYLOAD_ZIP, "zz  payload.zip").is_err());
+        assert!(verify_payload_integrity(PAYLOAD_ZIP, &("ab".repeat(32) + "  other.zip")).is_err());
+    }
+
+    /// 真跑解压主路径：解出的主程序要与载荷内自检清单 payload.sha256 一致，条目齐整。
+    #[test]
+    fn extracted_payload_matches_inzip_manifest() {
+        let dir = std::env::temp_dir().join(format!("ldt-payload-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        extract_payload(&dir).expect("解压载荷失败");
+        assert!(dir.join(PAYLOAD_APP_EXE).is_file(), "缺主程序");
+        let manifest = fs::read_to_string(dir.join("payload.sha256")).expect("缺载荷内自检清单");
+        let expected = manifest.split_whitespace().next().unwrap_or_default();
+        let exe_bytes = fs::read(dir.join(PAYLOAD_APP_EXE)).unwrap();
+        assert_eq!(hex_sha256(&exe_bytes), expected, "解出的主程序与载荷自检清单不一致");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

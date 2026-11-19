@@ -67,7 +67,7 @@ export function ExitAskDialog() {
         await invoke("resolve_exit_choice", { action });
         setOpen(false);
       } catch (e) {
-        toast({ title: explainErrorText(e), status: "error", duration: 4000, isClosable: true });
+        toast({ id: "ldt-exit",  title: explainErrorText(e), status: "error", duration: 4000, isClosable: true });
       } finally {
         setBusy(false);
       }

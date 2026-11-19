@@ -111,7 +111,7 @@
     "autostartSilentDesc": "開機後在背景靜默執行，不彈出主視窗；需要時再手動開啟",
     "autostartSaved": "已儲存開機自動啟動設定",
     "keepWindowOpen": "下載後不關閉視窗",
-    "keepWindowOpenDesc": "下載完成後保留主視窗，方便繼續新增任務",
+    "keepWindowOpenDesc": "下載完成後保留下載視窗，方便開啟檔案；主視窗不受影響，便於繼續新增任務。",
     "language": "介面語言",
     "languageDesc": "選擇介面顯示語言（預設繁體中文）",
     "langAuto": "跟隨系統",

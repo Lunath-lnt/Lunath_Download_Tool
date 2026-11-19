@@ -306,20 +306,7 @@ pub fn installed_browsers() -> Vec<(String, PathBuf)> {
             out.push((name.to_string(), path));
         }
     };
-    push(
-        "Chrome",
-        PathBuf::from(&pf).join(r"Google\Chrome\Application\chrome.exe"),
-    );
-    push(
-        "Chrome",
-        PathBuf::from(&pf86).join(r"Google\Chrome\Application\chrome.exe"),
-    );
-    if !local.is_empty() {
-        push(
-            "Chrome",
-            PathBuf::from(&local).join(r"Google\Chrome\Application\chrome.exe"),
-        );
-    }
+    // Edge 优先：与历史行为一致，避免只装了 Chrome 时脚本按 Chrome 走却仍找 Edge 窗口。
     push(
         "Edge",
         PathBuf::from(&pf86).join(r"Microsoft\Edge\Application\msedge.exe"),
@@ -332,6 +319,20 @@ pub fn installed_browsers() -> Vec<(String, PathBuf)> {
         push(
             "Edge",
             PathBuf::from(&local).join(r"Microsoft\Edge\Application\msedge.exe"),
+        );
+    }
+    push(
+        "Chrome",
+        PathBuf::from(&pf).join(r"Google\Chrome\Application\chrome.exe"),
+    );
+    push(
+        "Chrome",
+        PathBuf::from(&pf86).join(r"Google\Chrome\Application\chrome.exe"),
+    );
+    if !local.is_empty() {
+        push(
+            "Chrome",
+            PathBuf::from(&local).join(r"Google\Chrome\Application\chrome.exe"),
         );
     }
     out
@@ -359,6 +360,26 @@ pub struct ExtensionStatus {
     pub version: String,
     pub browser: String,
     pub dir: String,
+}
+
+impl ExtensionStatus {
+    pub fn unknown() -> Self {
+        Self {
+            bridge_running: crate::bridge_server::is_running(),
+            port: crate::bridge_server::current_port(),
+            last_ping_ms: 0,
+            ping_age_sec: -1,
+            extracted: false,
+            installed: false,
+            takeover: false,
+            policy_installed: false,
+            external_registered: false,
+            ext_id: String::new(),
+            version: extension_pack::EXT_VERSION.to_string(),
+            browser: String::new(),
+            dir: String::new(),
+        }
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -521,16 +542,24 @@ fn expected_crx(app: &tauri::AppHandle) -> Result<(String, Vec<u8>, Vec<u8>), St
 }
 
 #[tauri::command]
-pub fn extension_status(app: tauri::AppHandle) -> ExtensionStatus {
-    let data = work_dir(&app).unwrap_or_default();
+pub async fn extension_status(app: tauri::AppHandle) -> ExtensionStatus {
+    // 状态查询会读密钥、算扩展 ID、逐字节比对 CRX、查注册表 —— 全部放进阻塞线程池，
+    // 避免设置页 5 秒轮询时主线程卡顿（「扩展操作导致未响应」的另一来源）。
+    tauri::async_runtime::spawn_blocking(move || extension_status_blocking(&app))
+        .await
+        .unwrap_or_else(|_| ExtensionStatus::unknown())
+}
+
+fn extension_status_blocking(app: &tauri::AppHandle) -> ExtensionStatus {
+    let data = work_dir(app).unwrap_or_default();
     let dir = extension_pack::extension_dir(&data);
     let extracted = dir.join("manifest.json").is_file();
-    let ext_id = current_ext_id(&app).unwrap_or_default();
+    let ext_id = current_ext_id(app).unwrap_or_default();
     let policy_installed = !ext_id.is_empty() && policy::has_id(&ext_id);
     let external_registered = !ext_id.is_empty() && policy::external_registered(&ext_id);
     let crx_file = data.join("extension").join("extension.crx");
     let crx_ok = !ext_id.is_empty()
-        && expected_crx(&app)
+        && expected_crx(app)
             .map(|(_, want, _)| std::fs::read(&crx_file).ok().as_deref() == Some(want.as_slice()))
             .unwrap_or(false);
     let installed = extracted && crx_ok && external_registered;
@@ -541,7 +570,7 @@ pub fn extension_status(app: tauri::AppHandle) -> ExtensionStatus {
         ping_age_sec: heartbeat_age_sec(),
         extracted,
         installed,
-        takeover: takeover_enabled(&app),
+        takeover: takeover_enabled(app),
         policy_installed,
         external_registered,
         ext_id,
@@ -615,6 +644,14 @@ fn install_blocking(app: &tauri::AppHandle) -> Result<ExtensionInstallResult, St
         .map(|(n, _)| n.clone())
         .unwrap_or_default();
     let ok = registry_ok && ext_dir.join("manifest.json").is_file() && crx_file.is_file();
+    // v1.2.0：自动安装检测。安装后本地核验不通过就整体回滚，不留半装状态。
+    if !ok {
+        let _ = policy::uninstall(&ext_id);
+        policy::unregister_external(&ext_id);
+        let _ = std::fs::remove_dir_all(&ext_dir);
+        let _ = std::fs::remove_file(&crx_file);
+        let _ = std::fs::remove_file(&xml_file);
+    }
     let message = if ok {
         let base = if reused {
             "同版本扩展已完整，未重写；注册表已核验。".to_string()
@@ -625,7 +662,7 @@ fn install_blocking(app: &tauri::AppHandle) -> Result<ExtensionInstallResult, St
         };
         format!("{base} 重启浏览器后生效；若扩展页显示未启用，点一次开关即可。")
     } else {
-        "扩展安装未完成，请查看下方核验结果与警告。".to_string()
+        "自动检测未通过，已删除本次安装的扩展文件；请重试或手动安装。".to_string()
     };
 
     log::info!(
@@ -780,7 +817,7 @@ fn verify_blocking(app: &tauri::AppHandle) -> Result<ExtensionVerifyReport, Stri
 }
 
 // ---------------------------------------------------------------------------
-// 手动安装（解压到用户可见目录 + 打开扩展页）
+// 手动安装（解压到用户可见目录 + 复制文件夹路径）
 // ---------------------------------------------------------------------------
 
 #[derive(serde::Serialize)]
@@ -797,7 +834,7 @@ pub struct ManualInstallResult {
 /// 这里取程序 exe 所在目录再往下两层：
 ///   安装版 = C:\Users\<用户>\AppData\Local\Programs\Lunath Download Tool\手动安装扩展\…
 ///   绿色版 = <exe 所在目录>\手动安装扩展\…
-/// 目录本身就是扩展根（manifest.json 在其下）；解压后前端会打开该文件夹确保用户可见。
+/// 目录本身就是扩展根（manifest.json 在其下）；解压后前端把文件夹路径复制给用户，由用户粘贴到扩展页。
 pub fn manual_install_dir(_app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| format!("拿不到程序目录：{e}"))?;
     let exe_dir = exe
@@ -835,143 +872,6 @@ pub async fn extension_prepare_manual(app: tauri::AppHandle) -> Result<ManualIns
     })
     .await
     .map_err(|e| format!("准备手动安装目录失败：{e}"))?
-}
-
-/// 打开浏览器的扩展管理页（Edge 优先，其次 Chrome）。
-///
-/// 用户要求“直接跳转、不要打字机式输入”。实测（2026-11-18）四种外部直达机制
-/// 全部被 Edge 剥成空白页：`microsoft-edge:` 协议、命令行直传 `edge://extensions/`、
-/// rundll32 FileProtocolHandler、explorer 协议转发——Chromium 拦截外部启动的内部地址，
-/// 系统层面没有真直达。这里取系统限制下的唯一“无动画”通道：
-///   开窗口 → 激活一次 → UIA ValuePattern 瞬时写入地址栏值（无逐字输入）→ 一次回车。
-/// 无循环重试、无反复激活、无 SendKeys 逐字输入。
-#[tauri::command]
-pub fn extension_open_manager() -> Result<String, String> {
-    let browser = installed_browsers()
-        .into_iter()
-        .next()
-        .ok_or_else(|| "未检测到 Edge 或 Chrome".to_string())?;
-    let (name, path) = browser;
-    let url = if name.eq_ignore_ascii_case("edge") {
-        "edge://extensions/"
-    } else {
-        "chrome://extensions/"
-    };
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-
-        std::process::Command::new(&path)
-            .arg("--new-window")
-            .arg("about:blank")
-            .spawn()
-            .map_err(|e| format!("打开 {name} 失败：{e}"))?;
-        std::thread::sleep(std::time::Duration::from_millis(1200));
-
-        // 脚本只含 ASCII：Edge 已在运行时 spawn 的进程是秒退转发存根，
-        // 不能按 pid 找窗口；改为按标题前缀 about:blank 全局定位我们刚开的窗口。
-        // 导航=UIA 瞬时写地址栏值 + 一次回车，无逐字输入、无循环。
-        const SCRIPT: &str = r#"$ErrorActionPreference = 'SilentlyContinue'
-Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
-Add-Type @"
-using System;
-using System.Text;
-using System.Runtime.InteropServices;
-public class W {
-  public delegate bool EnumProc(IntPtr h, IntPtr l);
-  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr l);
-  [DllImport("user32.dll")] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
-  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
-  public static IntPtr FindByPrefix(string prefix) {
-    IntPtr found = IntPtr.Zero;
-    EnumWindows(delegate(IntPtr h, IntPtr l) {
-      var sb = new StringBuilder(256);
-      GetWindowText(h, sb, 256);
-      if (sb.ToString().StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) { found = h; return false; }
-      return true;
-    }, IntPtr.Zero);
-    return found;
-  }
-}
-"@
-$ws = New-Object -ComObject WScript.Shell
-$hwnd = [IntPtr]::Zero
-for ($i = 0; $i -lt 20; $i++) {
-  $hwnd = [W]::FindByPrefix('about:blank')
-  if ($hwnd -ne [IntPtr]::Zero) { break }
-  Start-Sleep -Milliseconds 350
-}
-if ($hwnd -eq [IntPtr]::Zero) { exit 3 }
-[void][W]::SetForegroundWindow($hwnd)
-Start-Sleep -Milliseconds 250
-$root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
-$cond = New-Object System.Windows.Automation.PropertyCondition(
-  [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
-  [System.Windows.Automation.ControlType]::Edit)
-$edits = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
-foreach ($e in $edits) {
-  if ($e.Current.ClassName -eq 'OmniboxViewViews') {
-    $vp = $e.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
-    $vp.SetValue($env:LDT_EXT_URL)
-    $e.SetFocus()
-    Start-Sleep -Milliseconds 200
-    $ws.SendKeys('{ENTER}')
-    Start-Sleep -Milliseconds 1300
-    exit 0
-  }
-}
-exit 4
-"#;
-
-        let script_path = std::env::temp_dir().join("ldt-ext-open.ps1");
-        let mut bytes = vec![0xEF, 0xBB, 0xBF];
-        bytes.extend_from_slice(SCRIPT.as_bytes());
-        std::fs::write(&script_path, &bytes).map_err(|e| format!("写打开脚本失败：{e}"))?;
-
-        let mut ps = std::process::Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-WindowStyle",
-                "Hidden",
-                "-File",
-                &script_path.to_string_lossy(),
-            ])
-            .env("LDT_EXT_URL", url)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .creation_flags(0x0800_0000)
-            .spawn()
-            .map_err(|e| format!("调用 PowerShell 打开扩展页失败：{e}"))?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-        let ok = loop {
-            match ps.try_wait() {
-                Ok(Some(st)) => break st.success(),
-                Ok(None) if std::time::Instant::now() > deadline => {
-                    let _ = ps.kill();
-                    break false;
-                }
-                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(150)),
-                Err(_) => break false,
-            }
-        };
-        if !ok {
-            return Err(format!(
-                "已打开 {name}，但自动跳到扩展页失败。请手动在地址栏输入 {url}"
-            ));
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = url;
-        return Err("仅支持 Windows".into());
-    }
-
-    log::info!("[ext] opened {} extensions page (instant omnibox write)", name);
-    Ok(name)
 }
 
 pub fn policy_ready(app: &tauri::AppHandle) -> bool {

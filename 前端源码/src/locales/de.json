@@ -111,7 +111,7 @@
     "autostartSilentDesc": "Im Hintergrund ohne Hauptfenster ausführen",
     "autostartSaved": "Starteinstellungen gespeichert",
     "keepWindowOpen": "Fenster nach Download offen lassen",
-    "keepWindowOpenDesc": "Hauptfenster nach Abschluss offen lassen, um weitere Aufgaben hinzuzufügen",
+    "keepWindowOpenDesc": "Nach Abschluss bleibt das Download-Fenster offen, damit Sie die Datei öffnen können; das Hauptfenster bleibt unberührt, damit Sie weitere Aufgaben hinzufügen können",
     "language": "Oberflächensprache",
     "languageDesc": "Oberflächensprache wählen (Standard: Chinesisch)",
     "langAuto": "System folgen",

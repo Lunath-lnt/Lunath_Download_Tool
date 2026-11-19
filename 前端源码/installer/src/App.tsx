@@ -106,11 +106,11 @@ export default function App() {
 
   const launch = async () => {
     try {
-      await invoke("open_installed");
+      await invoke("open_installed", { installDir: dir });
     } catch {
       // 兜底：直接用系统方式打开
       const { Command } = await import("@tauri-apps/plugin-shell");
-      await Command.create(dir.replace(/\\[^\\]+$/, "") + "\\Lunath Download Tool.exe").spawn();
+      await Command.create(dir.replace(/[\\/]+$/, "") + "\\Lunath Download Tool.exe").spawn();
     }
   };
 

@@ -25,6 +25,7 @@ import { useThemeColor } from "@/contexts/theme-color-context";
 import { explainErrorText } from "@/lib/error-explain";
 import {
   useAccelTasks,
+  useSmoothedTasks,
   formatBytes,
   formatEta,
   formatSpeed,
@@ -84,7 +85,11 @@ export default function DlPopupPage() {
   const [params] = useSearchParams();
   const taskId = params.get("id") || "";
   const urlName = params.get("name") || "";
-  const { task, ready, onRemoved } = useAccelTasks(taskId || undefined);
+  const { tasks: taskMap, ready, onRemoved } = useAccelTasks(taskId || undefined);
+  // 逐帧平滑快照：后端约 200ms 一帧，直接画会一段一段跳；这里换成 rAF 连续逼近后的任务，
+  // 组件后续所有 downloadedBytes/segments 取值都已经是平滑值（status 等非数值字段原样透传）。
+  const smoothed = useSmoothedTasks(taskMap);
+  const task = (taskId && smoothed[taskId]) || taskMap[taskId];
   const { getActiveColor, getHoverColor, getContrastTextColor } = useThemeColor();
   const themeColor = getActiveColor();
   const contrastText = getContrastTextColor();
@@ -138,8 +143,9 @@ export default function DlPopupPage() {
   // 先 hide 再 close：WebView2 销毁要几百毫秒，等它关完用户看到的就是"点了没反应"。
   // 先隐藏，视觉上立刻消失；销毁在后台继续，不影响下一次开窗。
   const closeWin = useCallback(() => {
-    void win.hide();
-    void win.close();
+    // 先 hide：视觉上立刻消失，不等待 WebView 销毁。
+    void win.hide().catch(() => {});
+    void win.close().catch(() => {});
   }, [win]);
   const minimizeWin = () => void win.minimize();
 
@@ -173,9 +179,9 @@ export default function DlPopupPage() {
   useEffect(() => {
     if (!taskId) return;
     return onRemoved((id) => {
-      if (id === taskId) win.close();
+      if (id === taskId) closeWin();
     });
-  }, [taskId, onRemoved, win]);
+  }, [taskId, onRemoved, closeWin]);
 
   // 任务可能已被移除/不存在：提示后自动关窗（首次快照没回来前不算"没了"）
   const removed = Boolean(taskId) && ready && !task;
@@ -184,19 +190,41 @@ export default function DlPopupPage() {
   // 旧弹窗（taskId 已失效）不会收到事件，这里按"任务已不存在"自动关掉。
   useEffect(() => {
     if (!removed) return;
-    const timer = window.setTimeout(() => { void win.close(); }, 1200);
+    // 任务已不存在：立即关窗，不再让用户看到 1.2 秒「任务不存在」提示。
+    void win.close();
+    const timer = 0;
     return () => window.clearTimeout(timer);
   }, [removed, win]);
+
+  // 任务 id 缺失（URL 参数丢失）→ 立即关窗，杜绝空白僵尸窗。
+  useEffect(() => {
+    if (taskId) return;
+    void win.close();
+  }, [taskId, win]);
+
+  // 兜底：12 秒仍未加载到任何任务（查询挂死等异常）→ 关窗，不给用户看白板。
+  const taskRef = useRef<typeof task>(null);
+  taskRef.current = task;
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      if (!taskRef.current) void win.close();
+    }, 12000);
+    return () => window.clearTimeout(timer);
+  }, [win]);
 
   // 下载完成 → 勾选「不关闭窗口」时保留弹窗；未勾选时立即关（旧实现固定等
   // 1.5 秒，导致用户以为关闭慢，且勾选了也照样被关）。
   useEffect(() => {
     if (task?.status !== STATUS_COMPLETED) return;
     if (keepOpen) return;
-    const timer = window.setTimeout(() => closeWin(), 250);
+    // 下载完成且未勾选「保留窗口」：立即关闭下载窗口（不是应用窗口）。
+    closeWin();
+    const timer = 0;
     return () => window.clearTimeout(timer);
   }, [task?.status, keepOpen, closeWin]);
 
+  // task 已是平滑快照（useSmoothedTasks），这里的 pct 天然逐帧连续，
+  // 不再需要组件内自写的 EMA 块；也不要给 width 叠 CSS transition（会和逐帧插值打架）。
   const pct =
     task && task.totalBytes > 0
       ? Math.min(100, (task.downloadedBytes / task.totalBytes) * 100)
@@ -287,16 +315,7 @@ export default function DlPopupPage() {
       </HStack>
 
       <VStack flex={1} minH={0} align="stretch" spacing={0} p={4} pb={3} overflow="hidden">
-        {removed ? (
-          <VStack spacing={4} pt={10}>
-            <Text fontSize="sm" color={subText}>
-              {t("downloadAccel.popupTaskGone")}
-            </Text>
-            <Button size="sm" onClick={closeWin}>
-              {t("downloadAccel.popupClose")}
-            </Button>
-          </VStack>
-        ) : (
+        {removed ? null : (
           <>
             <VStack align="stretch" spacing={4} flex={1} minH={0} overflowY="auto">
             {/* 信息区 */}
@@ -343,7 +362,6 @@ export default function DlPopupPage() {
                   h="100%"
                   w={task && task.totalBytes > 0 ? pct + "%" : "30%"}
                   background={"linear-gradient(90deg, " + getHoverColor() + ", " + themeColor + ")"}
-                  transition="width 500ms linear"
                 />
               </Box>
               {segs.length > 1 && (
@@ -368,7 +386,6 @@ export default function DlPopupPage() {
                             w={fillPct + "%"}
                             bg={themeColor}
                             opacity={done ? 1 : 0.7}
-                            transition="width 500ms linear"
                           />
                         </Box>
                       );
@@ -462,7 +479,7 @@ export default function DlPopupPage() {
                   variant="ghost"
                   color="#e05a5a"
                   leftIcon={<Trash2 size={13} />}
-                  onClick={() => void runAction("cancel", () => invoke("accel_cancel", { id: task.id }))}
+                  onClick={() => { closeWin(); void invoke("accel_cancel", { id: task.id }).catch(() => {}); }}
                 >
                   {t("downloadAccel.cancel")}
                 </Button>

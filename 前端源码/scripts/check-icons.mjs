@@ -29,7 +29,7 @@ const REQUIRED_ICO = [16, 20, 24, 32, 40, 48, 64, 96, 128, 256];
 
 const checks = [
   ["主程序 exe 图标源", path.join(ROOT, "src-tauri/icons/icon.ico"), "ico"],
-  ["安装/卸载程序图标", path.join(ROOT, "installer-nsis/installer.ico"), "ico"],
+  ["安装/卸载程序图标", path.join(ROOT, "installer/src-tauri/icons/icon.ico"), "ico"],
   ["Tauri 窗口图标 32", path.join(ROOT, "src-tauri/icons/32x32.png"), "png"],
   ["Tauri 窗口图标 128", path.join(ROOT, "src-tauri/icons/128x128.png"), "png"],
   ["Tauri 窗口图标 256", path.join(ROOT, "src-tauri/icons/128x128@2x.png"), "png"],
@@ -40,10 +40,10 @@ const checks = [
   ["商店图标 44", path.join(ROOT, "src-tauri/icons/Square44x44Logo.png"), "png"],
   ["商店图标 150", path.join(ROOT, "src-tauri/icons/Square150x150Logo.png"), "png"],
   ["商店图标 310", path.join(ROOT, "src-tauri/icons/Square310x310Logo.png"), "png"],
-  ["扩展图标 16", path.join(WORK, "浏览器扩展/icons/16.png"), "png"],
-  ["扩展图标 32", path.join(WORK, "浏览器扩展/icons/32.png"), "png"],
-  ["扩展图标 48", path.join(WORK, "浏览器扩展/icons/48.png"), "png"],
-  ["扩展图标 128", path.join(WORK, "浏览器扩展/icons/128.png"), "png"],
+  ["扩展图标 16", path.join(WORK, "扩展源码/浏览器扩展/icons/16.png"), "png"],
+  ["扩展图标 32", path.join(WORK, "扩展源码/浏览器扩展/icons/32.png"), "png"],
+  ["扩展图标 48", path.join(WORK, "扩展源码/浏览器扩展/icons/48.png"), "png"],
+  ["扩展图标 128", path.join(WORK, "扩展源码/浏览器扩展/icons/128.png"), "png"],
 ];
 
 let bad = 0;

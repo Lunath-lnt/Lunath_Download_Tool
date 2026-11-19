@@ -46,8 +46,8 @@ async function initI18n() {
   let initialLang = readStoredLang();
   // 设置里显式选过语言就以它为准（覆盖浏览器里存的偏好）
   try {
-    const { store } = await import("@/lib/store");
-    const saved = await store.get<string>("ui_language");
+    const { loadSetting } = await import("@/lib/settings-persist");
+    const saved = await loadSetting<string>("ui_language");
     if (saved === "zh" || saved === "en") {
       initialLang = saved;
       writeStoredLang(saved);

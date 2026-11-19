@@ -22,51 +22,51 @@ use std::path::{Path, PathBuf};
 pub const EXT_FILES: &[(&str, &[u8])] = &[
     (
         "manifest.json",
-        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../浏览器扩展/manifest.json")),
+        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../扩展源码/浏览器扩展/manifest.json")),
     ),
     (
         "background.js",
-        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../浏览器扩展/background.js")),
+        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../扩展源码/浏览器扩展/background.js")),
     ),
     (
         "popup.html",
-        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../浏览器扩展/popup.html")),
+        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../扩展源码/浏览器扩展/popup.html")),
     ),
     (
         "popup.js",
-        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../浏览器扩展/popup.js")),
+        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../扩展源码/浏览器扩展/popup.js")),
     ),
     (
         "options.html",
-        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../浏览器扩展/options.html")),
+        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../扩展源码/浏览器扩展/options.html")),
     ),
     (
         "options.js",
-        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../浏览器扩展/options.js")),
+        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../扩展源码/浏览器扩展/options.js")),
     ),
     (
         "icons/16.png",
-        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../浏览器扩展/icons/16.png")),
+        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../扩展源码/浏览器扩展/icons/16.png")),
     ),
     (
         "icons/32.png",
-        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../浏览器扩展/icons/32.png")),
+        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../扩展源码/浏览器扩展/icons/32.png")),
     ),
     (
         "icons/48.png",
-        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../浏览器扩展/icons/48.png")),
+        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../扩展源码/浏览器扩展/icons/48.png")),
     ),
     (
         "icons/128.png",
-        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../浏览器扩展/icons/128.png")),
+        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../扩展源码/浏览器扩展/icons/128.png")),
     ),
 ];
 
 /// 扩展版本（与 CRX 更新清单、manifest.json 必须一致）。
 ///
-/// 主程序版本保持 v1.1.0 不迭代；本扩展内容有更新（配置同步、核验逻辑），
-/// 浏览器只在版本号变化时更新已安装副本，因此扩展用独立的 1.2.2（与共享扩展一致）。
-pub const EXT_VERSION: &str = "1.2.2";
+/// 主程序版本为 v1.2.0；本扩展内容有更新（单击开/关、配置同步、核验逻辑），
+/// 浏览器只在版本号变化时更新已安装副本，因此扩展用独立的 1.2.3（扩展包统一为 1.2.3）。
+pub const EXT_VERSION: &str = "1.2.3";
 
 /// 扩展在应用数据目录下的固定位置。
 pub fn extension_dir(app_data: &Path) -> PathBuf {

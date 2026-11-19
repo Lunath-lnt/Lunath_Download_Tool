@@ -9,7 +9,7 @@
  */
 
 import { invoke } from "@tauri-apps/api/core";
-import { store } from "@/lib/store";
+import { loadSetting, saveSetting } from "@/lib/settings-persist";
 
 /** settings.json 键：全局限速（bytes/sec，0 = 不限速）。 */
 export const SPEED_LIMIT_KEY = "accel_speed_limit_bps";
@@ -38,7 +38,7 @@ export function sanitizeSpeedLimit(value: unknown): number {
 /** 读取已保存的限速档位。 */
 export async function loadSpeedLimit(): Promise<number> {
   try {
-    const v = await store.get<unknown>(SPEED_LIMIT_KEY);
+    const v = await loadSetting<unknown>(SPEED_LIMIT_KEY);
     return sanitizeSpeedLimit(v);
   } catch {
     return 0;
@@ -53,8 +53,7 @@ export async function loadSpeedLimit(): Promise<number> {
 export async function saveSpeedLimit(bps: number): Promise<void> {
   const safe = sanitizeSpeedLimit(bps);
   try {
-    await store.set(SPEED_LIMIT_KEY, safe);
-    await store.save();
+    await saveSetting(SPEED_LIMIT_KEY, safe);
   } catch (e) {
     console.error("保存限速设置失败:", e);
   }

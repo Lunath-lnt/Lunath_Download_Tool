@@ -90,6 +90,25 @@ pub fn run() {
                 log::warn!("[tray] 创建托盘失败: {e}");
             }
 
+            // WebView2 冷启动 warming：后台建一个不可见轻量窗口，提前初始化 WebView2 进程，
+            // 让首个下载弹窗不再承担一次性冷启动卡顿；不影响主窗口显示。
+            let warm_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+                let url = tauri::WebviewUrl::External("about:blank".parse().unwrap());
+                if let Ok(win) = tauri::WebviewWindowBuilder::new(&warm_app, "webview-warmup", url)
+                    .visible(false)
+                    .skip_taskbar(true)
+                    .decorations(false)
+                    .inner_size(320.0, 240.0)
+                    .additional_browser_args(crate::dl_popup::WINDOW_BROWSER_ARGS)
+                    .build()
+                {
+                    tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+                    let _ = win.close();
+                }
+            });
+
             // 断点续传（被动）：启动后自动接续上次没下完的任务。
             // 静默启动也跑 —— 开机自启的意义就是接着下。
             let resume_app = app.handle().clone();
@@ -167,6 +186,8 @@ pub fn run() {
             locale::get_system_locale,
             // ── 设置项 ──
             settings::get_autostart,
+            settings::get_setting_value,
+            settings::set_setting_value,
             settings::set_autostart,
             settings::get_autostart_silent,
             settings::get_autostart_delay,
@@ -184,7 +205,6 @@ pub fn run() {
             extension_install::extension_verify,
             extension_install::extension_set_takeover,
             extension_install::extension_prepare_manual,
-            extension_install::extension_open_manager,
             tutorial::extension_guide_export,
             tutorial::guide_open_folder,
         ])

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Lunath_Download_Expand",
-  "version": "1.2.2",
+  "version": "1.2.3",
   "description": "把浏览器下载交给 Lunath Download Tool / Lunath Box 桌面端的多线程加速引擎处理（优先下载器）。",
   "host_permissions": [
     "http://127.0.0.1/*",
@@ -22,7 +22,6 @@
     "128": "icons/128.png"
   },
   "action": {
-    "default_popup": "popup.html",
     "default_title": "Lunath_Download_Expand",
     "default_icon": {
       "16": "icons/16.png",

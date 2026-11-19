@@ -1,8 +1,8 @@
 const DEFAULT_PORT = 5212;
 
 async function load() {
-  const cfg = await chrome.storage.local.get({ extensionEnabled: true, bridgePort: DEFAULT_PORT, maxSegments: 0 });
-  document.getElementById("extensionEnabled").checked = cfg.extensionEnabled !== false;
+  const cfg = await chrome.storage.local.get({ enabled: true, bridgePort: DEFAULT_PORT, maxSegments: 0 });
+  document.getElementById("enabled").checked = cfg.enabled !== false;
   document.getElementById("bridgePort").value = cfg.bridgePort;
   document.getElementById("maxSegments").value = cfg.maxSegments || 0;
 }
@@ -10,8 +10,8 @@ async function load() {
 document.getElementById("save").addEventListener("click", async () => {
   const port = parseInt(document.getElementById("bridgePort").value) || DEFAULT_PORT;
   const maxSegments = parseInt(document.getElementById("maxSegments").value) || 0;
-  const extensionEnabled = document.getElementById("extensionEnabled").checked;
-  await chrome.storage.local.set({ extensionEnabled, bridgePort: port, maxSegments });
+  const enabled = document.getElementById("enabled").checked;
+  await chrome.storage.local.set({ enabled, bridgePort: port, maxSegments });
   document.getElementById("status").textContent = "已保存";
   setTimeout(() => { document.getElementById("status").textContent = ""; }, 2000);
 });

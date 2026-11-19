@@ -36,6 +36,7 @@ pub fn run() {
             installer::do_uninstall,
             installer::is_uninstall_mode,
             installer::current_install_dir,
+            installer::open_installed,
         ])
         .run(tauri::generate_context!())
         .expect("启动安装器失败");

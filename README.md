@@ -7,7 +7,7 @@
 
 Windows 10 / 11 · 免管理员权限 · 不需要账号 · 以 **GPL-3.0-only** 开源
 
-当前版本：**1.1.0**
+当前版本：**1.2.0**
 
 ---
 
@@ -15,26 +15,39 @@ Windows 10 / 11 · 免管理员权限 · 不需要账号 · 以 **GPL-3.0-only**
 
 | 版本 | 文件 | 大小 | SHA256 |
 |---|---|---|---|
-| 安装版 | `Lunath Download Tool v1.1.0 安装程序.exe` | 3.49 MB | `1f947fec7bb5c69fe0d76b8ddf6e75853536bd313ed847fd1509fdcccd049316` |
-| 绿色版 | `Lunath Download Tool v1.1.0 绿色版.exe` | 8.44 MB | `d97aaf1475bedfb34e460e498360baa7cc93ca94acac0d67ed104de122abd8d3` |
+| 安装版 | `Lunath Download Tool v1.2.0 安装程序.exe` | 8.82 MB | `20cd3ca60512ab7829250006d97cb790a59fc59ddba372c34c0e85560ef296df` |
+| 绿色版 | `Lunath Download Tool v1.2.0 绿色版.exe` | 8.44 MB | `1e203e9948839a87ac1f91133df9dd1f5777f641a23f03e4559da64a3a320953` |
 
 发行版页面：<https://gitcode.com/Lunath/Lunath_Download_Tool/releases>
 
 校验：
 
 ```powershell
-certutil -hashfile "Lunath Download Tool v1.1.0 绿色版.exe" SHA256
+certutil -hashfile "Lunath Download Tool v1.2.0 绿色版.exe" SHA256
 ```
 
 | | 安装版 | 绿色版 |
 |---|---|---|
-| 安装方式 | Windows 安装向导（NSIS） | 单个 exe，双击即用 |
+| 安装方式 | 自解压安装器（内嵌程序与许可文件，装前逐文件校验载荷） | 单个 exe，双击即用 |
 | 使用协议页 | 有（不同意无法继续） | 程序内「关于」页可查看 |
 | 快捷方式 | 可勾选桌面（默认勾选）/ 开始菜单（默认不勾选） | 手动创建 |
 | 卸载 | 「应用和功能」里卸载 | 删除 exe 即可 |
 | 数据位置 | `%APPDATA%` / `%LOCALAPPDATA%` | 同左 |
 
 安装版默认装到 `%LOCALAPPDATA%\Programs\Lunath Download Tool`，**全程免 UAC**。
+
+---
+
+## v1.2 重点变化
+
+| 变化 | 说明 |
+|---|---|
+| 深色模式重做 | 壁纸自动压暗降饱和，输入框/下拉/按钮全部随主题；下载弹窗跟随系统深色，不再有主界面黑、弹窗白的拼接感 |
+| 提速上限放开 | 自动档分段上限 32 → 64；修复"选过 32 线程就永远 32"的旧档位钉死问题；实测大文件可到 158 MB/s（以链路与服务器为准） |
+| 进度条顺滑 | 弹窗与主界面进度改为逐帧平滑推进，不再一截一截跳；仅渲染层变化，不影响真实进度数据 |
+| 自解压安装器 | 安装程序改为单文件自解压：体积更小、一步装完，装前内嵌校验载荷哈希，对不上直接拦下 |
+| 扩展交互简化 | 图标单击直接开/关接管，不再需要展开弹窗；状态文字显示真实连接状态（连接成功 / 未连接） |
+| 响应即时化 | 下载完成、取消任务、弹窗关闭全部改为即时响应；重复提示自动合并 |
 
 ---
 
@@ -64,7 +77,7 @@ certutil -hashfile "Lunath Download Tool v1.1.0 绿色版.exe" SHA256
 
 | 功能 | 说明 |
 |---|---|
-| 动态分段 | 按文件大小与服务器实际表现自适应；自动档上限 32 条连接，手动档可锁到 128 |
+| 动态分段 | 按文件大小与服务器实际表现自适应；自动档可探到 64 条连接，手动档可锁到 128 |
 | 磁盘写入优化 | 分段预分配 + 后台合并刷盘；实测 932 MB 文件 154.9 MB/s、7.0 秒完成 |
 | 站点学习 | 记住各域名最优并发（正面 hint + 负面 cap），24h 过期；设置页可重置 |
 | 连接复用 | 600s 连接池保活，分段之间不重复握手 |
@@ -195,7 +208,7 @@ cargo build --release --features custom-protocol -j 8
 `tauri.conf.json`、`Cargo.toml`、`Cargo.lock`、扩展 `manifest.json`、`installer.nsi`：
 
 ```bash
-bun run version:set 1.1.0
+bun run version:set 1.2.0
 bun run version:check
 ```
 
