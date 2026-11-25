@@ -7,7 +7,7 @@
 
 Windows 10 / 11 · 免管理员权限 · 不需要账号 · 以 **GPL-3.0-only** 开源
 
-当前版本：**1.2.0**
+当前版本：**1.3.0**
 
 ---
 
@@ -15,15 +15,15 @@ Windows 10 / 11 · 免管理员权限 · 不需要账号 · 以 **GPL-3.0-only**
 
 | 版本 | 文件 | 大小 | SHA256 |
 |---|---|---|---|
-| 安装版 | `Lunath Download Tool v1.2.0 安装程序.exe` | 8.82 MB | `20cd3ca60512ab7829250006d97cb790a59fc59ddba372c34c0e85560ef296df` |
-| 绿色版 | `Lunath Download Tool v1.2.0 绿色版.exe` | 8.44 MB | `1e203e9948839a87ac1f91133df9dd1f5777f641a23f03e4559da64a3a320953` |
+| 安装版 | `Lunath Download Tool v1.3.0 安装程序.exe` | 8.42 MB | `a1b8833fe2b6975443407a66d3e7a177ec510276950084ba88ba52f9606f151a` |
+| 绿色版 | `Lunath Download Tool v1.3.0 绿色版.exe` | 8.03 MB | `465b95a9b8db9af1b6ced8f4923ac7b1db8b6daf201cdcc9b93575ef14eb2542` |
 
 发行版页面：<https://gitcode.com/Lunath/Lunath_Download_Tool/releases>
 
 校验：
 
 ```powershell
-certutil -hashfile "Lunath Download Tool v1.2.0 绿色版.exe" SHA256
+certutil -hashfile "Lunath Download Tool v1.3.0 绿色版.exe" SHA256
 ```
 
 | | 安装版 | 绿色版 |
@@ -35,6 +35,21 @@ certutil -hashfile "Lunath Download Tool v1.2.0 绿色版.exe" SHA256
 | 数据位置 | `%APPDATA%` / `%LOCALAPPDATA%` | 同左 |
 
 安装版默认装到 `%LOCALAPPDATA%\Programs\Lunath Download Tool`，**全程免 UAC**。
+
+---
+
+## v1.3 重点变化
+
+| 变化 | 说明 |
+|---|---|
+| 起步就满速 | 手动档第一毫秒按选定线程同时建连，实测 0.4–0.6 秒进入满速；自动档连接上限 64 → 32，连接过多反而掉速 |
+| 收尾不塌速 | 拆分阈值按「一条连接 0.5 秒的下载量」计算，去掉 512 KB 尾部微拆，刷盘窗口 250 → 80 ms |
+| 线程真生效 | 手选线程是硬上限，不再被站点学习缓存或 hint 降档；活跃连接显示引擎真实 worker 数 |
+| 读数稳定 | 速度统计窗口 1.2 → 0.6 秒、显示平滑 0.8 → 0.4 秒，过滤起步与收尾的假峰值/假最低值 |
+| 限速重做 | 任意数值 + KB/秒或 MB/秒，0 表示不限速，改完即时生效并记住 |
+| 扩展可点可用 | 名称统一为 Lunath-Extension；点工具栏图标打开面板（接管开关 + 连接状态），桌面端启动后自动连接并接管下载 |
+| 轻量与响应 | 设置/关于页按需加载，空闲内存约 35 MB；关窗约 39 ms 隐藏到托盘，取消任务立即消失 |
+| 安装器修正 | 安装程序图标与绿色版一致，卸载注册表 InstallLocation / DisplayIcon 修正 |
 
 ---
 
@@ -77,8 +92,8 @@ certutil -hashfile "Lunath Download Tool v1.2.0 绿色版.exe" SHA256
 
 | 功能 | 说明 |
 |---|---|
-| 动态分段 | 按文件大小与服务器实际表现自适应；自动档可探到 64 条连接，手动档可锁到 128 |
-| 磁盘写入优化 | 分段预分配 + 后台合并刷盘；实测 932 MB 文件 154.9 MB/s、7.0 秒完成 |
+| 动态分段 | 按文件大小与服务器实际表现自适应；自动档上限 32 条连接，手动档可锁到 128 |
+| 磁盘写入优化 | 分段预分配 + 后台合并刷盘，减少随机写与落盘等待 |
 | 站点学习 | 记住各域名最优并发（正面 hint + 负面 cap），24h 过期；设置页可重置 |
 | 连接复用 | 600s 连接池保活，分段之间不重复握手 |
 | 断点续传 | 暂停/继续；重启后自动接续；单流 Range 续传带 If-Range 校验 |
@@ -116,6 +131,9 @@ certutil -hashfile "Lunath Download Tool v1.2.0 绿色版.exe" SHA256
 5. 自动核验 8 项并显示结果。
 
 安装完成后用「启用接管」开关控制是否接管浏览器下载（扩展每分钟与下载前同步）。
+
+设置页另有「前往扩展商店」入口（Edge 加载项页面）；商店版本更新可能滞后，发行包内也提供
+`Lunath-Extension-1.2.4.zip` 可手动加载。点工具栏图标可打开扩展开关与连接状态面板。
 
 之后**完全退出浏览器再打开**。个人电脑上 Chromium 会把非商店扩展标为「未验证」，
 首次需要你在扩展页点一次开关；点过之后一直有效，不会再有开发者模式提示。
@@ -168,23 +186,22 @@ certutil -hashfile "Lunath Download Tool v1.2.0 绿色版.exe" SHA256
 
 ## 从源码构建
 
-环境：Rust 1.85+、Bun 1.4+（或 Node 20+）、**NSIS 3.x**、Windows 10/11 + WebView2。
+环境：Rust 1.85+、Node 20+（或 Bun 1.4+）、Windows 10/11 + WebView2；**不再需要 NSIS**。
 
 ```bash
-cd 客户端
-bun install
-bun run release              # 图标 → 前端 → 主程序 → NSIS 安装包 → 绿色版单 exe
-bun run release -- --no-icon # 只改代码时跳过图标重绘
-bun run release -- --no-cargo --no-icon   # 只改 NSIS/许可文本时复用主程序
+cd 前端源码
+npm install
+npm run release              # 图标 → 前端 → 主程序 → 自解压安装器 → 绿色版 → SHA256值.txt
+npm run release -- --no-icon # 只改代码时跳过图标重绘
+npm run release -- --no-cargo --no-icon   # 只重打安装包/绿色版，复用上次主程序
 ```
 
-分步：
+脚本会自动探测包管理器（有 bun 用 bun，否则 npm）。分步：
 
 ```bash
-cd 客户端
-bun run icon:build
-bun run icon:check
-bun run build
+cd 前端源码
+npm run icon:build
+npm run build
 cd src-tauri
 cargo build --release --features custom-protocol -j 8
 ```
@@ -192,24 +209,23 @@ cargo build --release --features custom-protocol -j 8
 #### 构建目录必须在纯 ASCII 路径
 
 `cargo` 的目标目录**不要放在含中文的路径下**。MSVC 编译 `ring` 的 C 文件时，
-输出路径含中文会失败（`cl.exe` 退出码 2）。本机默认目标目录是 `D:\cargo-target-ldt`，
-可用环境变量覆盖：
+输出路径含中文会失败（`cl.exe` 退出码 2）。`scripts/build-release.mjs` 默认用
+`D:/cargo-target-ldt`，可用环境变量覆盖：
 
 ```powershell
 $env:CARGO_TARGET_DIR = "D:\cargo-target-ldt"
 cargo build --release --features custom-protocol -j 8
 ```
 
-`scripts/build-release.mjs` 已默认使用该路径，并把它传给 `cargo` 与产物定位。
-
 > `--features custom-protocol` 不能省：少了它 release 版会去找开发服务器而白屏。
 
-版本号只在 `客户端/package.json` 写一次，由 `scripts/sync-version.mjs` 同步到
-`tauri.conf.json`、`Cargo.toml`、`Cargo.lock`、扩展 `manifest.json`、`installer.nsi`：
+版本号只在 `前端源码/package.json` 写一次，由 `scripts/sync-version.mjs` 同步到
+`tauri.conf.json`、`Cargo.toml`、`Cargo.lock`、`installer-nsis/installer.nsi` 与
+自解压安装器的 `installer/` 配置：
 
 ```bash
-bun run version:set 1.2.0
-bun run version:check
+npm run version:set 1.3.0
+npm run version:check
 ```
 
 ---
@@ -217,19 +233,21 @@ bun run version:check
 ## 项目结构
 
 ```
-├── 客户端/            # 工作区目录名 前端源码，同一份
+├── 前端源码/                         主程序源码
 │   ├── src/                          主界面（React 19 + Chakra UI 2 + i18next）
 │   │   ├── pages/                    DownloadPage / SettingsPage / AboutPage
 │   │   ├── popup/                    下载弹窗的独立轻量入口（不含 Chakra/i18n）
+│   │   ├── history/                  下载历史独立入口
 │   │   ├── lib/                      错误明文、速度统计、历史、线程配置
 │   │   ├── components/               外壳、标题栏、壁纸、卡片、下拉
 │   │   └── locales/                  zh / en
-│   ├── popup.html                    弹窗入口（Vite 多页构建）
+│   ├── popup.html / history.html     多页构建入口
 │   ├── src-tauri/
 │   │   ├── src/                      任务宿主、弹窗、桥接、托盘、扩展安装、设置
 │   │   ├── src/extension_pack.rs     ZIP / CRX3 / RSA 签名 / 扩展 ID
 │   │   └── nx-dl-engine/             下载引擎 crate（分段调度核心）
-│   ├── installer-nsis/                NSIS 脚本
+│   ├── installer/                    自解压安装器（独立 Tauri GUI）
+│   ├── installer-nsis/               旧 NSIS 脚本（历史保留）
 │   └── scripts/                      构建 / 图标 / 版本同步 / 密钥扫描
 ├── 浏览器扩展/                        MV3 扩展（只有一个总开关）
 ├── 文档/                              使用协议、更新日志、架构、扩展说明、交接
@@ -277,8 +295,9 @@ Issues：<https://gitcode.com/Lunath/Lunath_Download_Tool/issues>
 提交改动前建议运行：
 
 ```bash
-bun run icon:check
-powershell -File 客户端/scripts/scan-secrets.ps1
+npm run icon:check
+powershell -File 前端源码/scripts/scan-secrets.ps1
+cd 前端源码/src-tauri
 cargo test -p nx-dl-engine
-cd 客户端/src-tauri && cargo test --lib --features custom-protocol
+cargo test --lib --features custom-protocol
 ```

@@ -15,11 +15,11 @@ pub mod dl_popup;
 pub mod download_accelerator;
 pub mod extension_install;
 pub mod extension_pack;
+pub mod history_window;
 pub mod locale;
 pub mod main_window;
 pub mod settings;
 pub mod tray;
-pub mod tutorial;
 pub mod url_norm;
 
 use tauri::Manager;
@@ -45,6 +45,44 @@ pub fn run() {
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
+            // 单实例插件会在 (0,0) 建一个 18×18 的 WS_VISIBLE 顶层辅助窗口
+            // （类名 LunathDownloadTool-sic / 标题 -siw）用于 WM_COPYDATA。
+            // 它虽然带 WS_EX_TRANSPARENT|LAYERED，切窗/录屏时仍可能闪一下
+            // 黑块（用户反馈的“时不时黑窗口”）。这里显式隐藏；消息窗口
+            // 不需要可见，隐藏后 WM_COPYDATA 仍然正常。
+            #[cfg(windows)]
+            {
+                std::thread::spawn(|| {
+                    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, TRUE};
+                    use windows_sys::Win32::UI::WindowsAndMessaging::{
+                        EnumWindows, GetClassNameW, GetWindowThreadProcessId, ShowWindow, SW_HIDE,
+                    };
+                    unsafe extern "system" fn enum_proc(hwnd: HWND, _lparam: LPARAM) -> BOOL {
+                        let mut pid = 0u32;
+                        GetWindowThreadProcessId(hwnd, &mut pid);
+                        if pid == std::process::id() {
+                            let mut buf = [0u16; 128];
+                            let n = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+                            if n > 0 {
+                                let class = String::from_utf16_lossy(&buf[..n as usize]);
+                                // 8 秒内反复扫描：两个窗口都可能在 setup 之后才建。
+                                if class == "Tao Thread Event Target" || class.ends_with("-sic") {
+                                    ShowWindow(hwnd, SW_HIDE);
+                                }
+                            }
+                        }
+                        TRUE
+                    }
+                    for _ in 0..320 {
+                        unsafe {
+                            EnumWindows(Some(enum_proc), 0);
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                    log::info!("[BOOT] 已隐藏框架/单实例辅助窗口");
+                });
+            }
+
             // Release 模式写文件日志；Debug 模式交给 tauri_plugin_log 输出到控制台
             if cfg!(debug_assertions) {
                 app.handle().plugin(
@@ -84,41 +122,52 @@ pub fn run() {
                 }
             });
 
+            // 旧版自托管扩展（1.2.2）升级：只在本程序确实装过扩展时执行，
+            // 首次使用的用户不会被静默安装；升级后浏览器重启即换到 1.2.4。
+            let ext_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                let handle = ext_app.clone();
+                match tauri::async_runtime::spawn_blocking(move || {
+                    extension_install::auto_repair_if_stale(&handle)
+                })
+                .await
+                {
+                    Ok(Ok(true)) => log::info!("[ext] 旧版扩展已自动升级"),
+                    Ok(Ok(false)) => {}
+                    Ok(Err(e)) => log::warn!("[ext] 自动升级检查失败: {e}"),
+                    Err(e) => log::warn!("[ext] 自动升级线程失败: {e}"),
+                }
+            });
+
             // 托盘：无条件创建。用户把「退出时」设成「最小化到托盘」后，
             // 没有托盘就再也叫不回窗口；静默启动也必须先有托盘入口。
             if let Err(e) = tray::init(app.handle()) {
                 log::warn!("[tray] 创建托盘失败: {e}");
             }
 
-            // WebView2 冷启动 warming：后台建一个不可见轻量窗口，提前初始化 WebView2 进程，
-            // 让首个下载弹窗不再承担一次性冷启动卡顿；不影响主窗口显示。
+            // 下载弹窗预热：启动后预建一个隐藏的 NDM 式下载窗（已加载 popup 前端包）。
+            // 第一个任务到来时直接 show，窗口出现从 ~300ms 降到毫秒级；
+            // 用户关掉的窗口回池复用。这同时替代了旧的 about:blank 冷启动窗，
+            // 不再额外多占一个 WebView2 窗口。静默启动也预热（下载随时可能来）。
             let warm_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
-                let url = tauri::WebviewUrl::External("about:blank".parse().unwrap());
-                if let Ok(win) = tauri::WebviewWindowBuilder::new(&warm_app, "webview-warmup", url)
-                    .visible(false)
-                    .skip_taskbar(true)
-                    .decorations(false)
-                    .inner_size(320.0, 240.0)
-                    .additional_browser_args(crate::dl_popup::WINDOW_BROWSER_ARGS)
-                    .build()
-                {
-                    tokio::time::sleep(std::time::Duration::from_secs(8)).await;
-                    let _ = win.close();
-                }
+                tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+                dl_popup::prewarm_pool(&warm_app);
             });
 
-            // 断点续传（被动）：启动后自动接续上次没下完的任务。
-            // 静默启动也跑 —— 开机自启的意义就是接着下。
-            let resume_app = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
-                download_accelerator::auto_resume_unfinished(resume_app).await;
-            });
+            // v1.3.1：取消“启动即自动续传”。
+            // 用户明确要求：上次停止/暂停的任务不能下次打开程序就自己跑起来。
+            // 未完成任务仍由 accel_scan_unfinished 以“已暂停”显示在主列表，
+            // 用户点「继续」才恢复；静默启动也不自动下载。
 
             // 静默启动（开机自启 --silent）：不弹主窗口，只在后台跑桥接服务与下载。
-            // 需要显式开窗口时，用户再点托盘图标或直接运行程序。
+            // 但窗口接线/尺寸恢复必须在提前 return 之前完成：否则托盘唤回窗口后，
+            // 关闭按钮不走「托盘/每次询问」逻辑，Tauri 会直接退出；静默启动用户
+            // 也就永远拿不到主窗口的关闭行为配置。
+            main_window::ensure_visible_geometry(app.handle());
+            main_window::wire_main_window(app.handle());
+
             let silent = settings::is_silent_mode();
             if silent {
                 log::info!("[BOOT] 静默启动模式：不显示主窗口");
@@ -133,7 +182,6 @@ pub fn run() {
             if let Some(win) = app.get_webview_window(APP_LABEL) {
                 let _ = win.unminimize();
             }
-            main_window::ensure_visible_geometry(app.handle());
 
             // 错峰启动（--startup-delay N）：开机后先让桌面起来，等 N 秒再露面。
             // 托盘已经创建，用户想立刻用可以点托盘图标。
@@ -152,10 +200,6 @@ pub fn run() {
                 let _ = win.show();
                 let _ = win.set_focus();
             }
-
-            // 主窗口接线：恢复位置/尺寸，关闭时保存并退出
-            main_window::wire_main_window(app.handle());
-
 
             Ok(())
         })
@@ -177,8 +221,12 @@ pub fn run() {
             // ── 进度展示窗口 ──
             dl_popup::accel_popup_open,
             dl_popup::accel_popup_close,
+            dl_popup::accel_popup_assignment,
+            dl_popup::accel_popup_ready,
             dl_popup::accel_progress_mode_set,
             dl_popup::accel_popup_timing,
+            history_window::history_open,
+            history_window::history_window_ready,
             // ── 浏览器扩展桥接 ──
             bridge_server::bridge_get_port,
             bridge_server::bridge_set_port,
@@ -205,14 +253,14 @@ pub fn run() {
             extension_install::extension_verify,
             extension_install::extension_set_takeover,
             extension_install::extension_prepare_manual,
-            tutorial::extension_guide_export,
-            tutorial::guide_open_folder,
         ])
         .build(tauri::generate_context!())
         .expect("启动 Lunath Download Tool 失败")
         .run(|app, event| {
-            // 退出前保存窗口位置，下次启动恢复
+            // 退出前保存窗口位置，下次启动恢复；并放行下载弹窗的 CloseRequested，
+            // 否则池窗口会把退出流程拦下来。
             if let tauri::RunEvent::ExitRequested { .. } = event {
+                dl_popup::allow_popup_close();
                 main_window::save_current_position(app);
             }
         });

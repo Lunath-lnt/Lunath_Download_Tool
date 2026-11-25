@@ -67,7 +67,7 @@ pub fn init<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
             }
             "quit" => {
                 crate::main_window::save_current_position(app);
-                app.exit(0);
+                crate::main_window::begin_exit(app);
             }
             _ => {}
         })

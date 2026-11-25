@@ -23,6 +23,10 @@ const KEY = "ldt-speed-stats";
 const MAX_ENTRIES = 300;
 /** 低于此速度视为"停顿"，不计入最低速度（否则任何网络抖动都会把最低打到 0） */
 const LOW_FLOOR = 64 * 1024;
+/** 提速爬坡的前若干帧（200ms 一帧）不计入峰值/最低 */
+const WARMUP_SAMPLES = 3;
+/** 末尾这段进度里的读数不计入峰值/最低（分段先后收尾，读数天然下滑） */
+const TAIL_PROGRESS = 0.92;
 
 type Store = Record<string, SpeedStats>;
 
@@ -54,15 +58,25 @@ function persist(store: Store) {
   }
 }
 
-/** 记一次速度采样。速度 <= 0 的帧（准备中/暂停）不参与统计。 */
-export function recordSpeed(id: string, bps: number) {
+/** 记一次速度采样。速度 <= 0 的帧（准备中/暂停）不参与统计。
+ *
+ * peak / low 只在「稳定段」里统计：前 3 帧是提速爬坡（速度从 0 往上冲，
+ * 采样窗还没填满），末尾 8% 是各分段先后收尾、读数天然往下掉。这两头都
+ * 不是真实波动，算进去就会出现「最低 20.2 / 峰值 165」这种唬人的极值。
+ * progress01 是任务进度（0..1），未知时传入 undefined 就只跳过爬坡段。
+ */
+export function recordSpeed(id: string, bps: number, progress01?: number) {
   if (!id || !Number.isFinite(bps) || bps <= 0) return;
   const store = load();
   const cur = store[id] ?? { peak: 0, low: 0, samples: 0, sum: 0, at: 0 };
-  cur.peak = Math.max(cur.peak, bps);
-  if (bps >= LOW_FLOOR) cur.low = cur.low === 0 ? bps : Math.min(cur.low, bps);
   cur.samples += 1;
   cur.sum += bps;
+  const warmedUp = cur.samples > WARMUP_SAMPLES;
+  const inTail = progress01 !== undefined && progress01 >= TAIL_PROGRESS;
+  if (warmedUp && !inTail) {
+    cur.peak = Math.max(cur.peak, bps);
+    if (bps >= LOW_FLOOR) cur.low = cur.low === 0 ? bps : Math.min(cur.low, bps);
+  }
   cur.at = Date.now();
   store[id] = cur;
   // 每 10 帧落一次盘，避免每帧写 localStorage 造成卡顿

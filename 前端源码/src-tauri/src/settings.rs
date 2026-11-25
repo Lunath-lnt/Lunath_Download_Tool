@@ -47,7 +47,14 @@ pub fn save_settings_value<R: tauri::Runtime>(app: &tauri::AppHandle<R>, key: &s
             obj.insert(key.to_string(), value);
         }
         if let Ok(content) = serde_json::to_string_pretty(&json) {
-            let _ = std::fs::write(&path, content);
+            // tmp + rename：避免写到一半崩溃/两处并发写留下半截 JSON，
+            // 下一次启动 parse 失败会把整份设置当空对象覆盖。
+            let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
+            if std::fs::write(&tmp, content).is_ok() {
+                if std::fs::rename(&tmp, &path).is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
         }
     }
     #[cfg(not(target_os = "windows"))]

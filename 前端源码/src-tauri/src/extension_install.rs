@@ -16,6 +16,10 @@ use tauri::Manager;
 
 use crate::extension_pack;
 
+/// 安装/自动升级全局串行锁：两条路径同时写同一份 CRX/注册表会互踩临时文件，
+/// 失败回滚还可能删掉另一条刚写好的安装。
+static INSTALL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// 应用数据目录下的扩展工作区。
 fn work_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     let data = app
@@ -593,6 +597,9 @@ pub async fn extension_install(app: tauri::AppHandle) -> Result<ExtensionInstall
 }
 
 fn install_blocking(app: &tauri::AppHandle) -> Result<ExtensionInstallResult, String> {
+    let _install_guard = INSTALL_LOCK
+        .lock()
+        .map_err(|_| "扩展安装锁异常".to_string())?;
     let data = work_dir(app)?;
     let ext_dir = extension_pack::extension_dir(&data);
     retry_io(|| extension_pack::extract_files(&ext_dir))
@@ -683,6 +690,41 @@ fn install_blocking(app: &tauri::AppHandle) -> Result<ExtensionInstallResult, St
         dir: ext_dir.to_string_lossy().to_string(),
         message,
     })
+}
+
+/// 启动时自动升级「本程序此前装过」的旧版自托管扩展。
+///
+/// 背景：用户机器上可能残留 1.2.2 的外部扩展注册表（点击工具栏无反应）。
+/// 新版程序若等用户手动点「修复」，旧图标会一直留着。这里只处理
+/// **本程序自己写过外部注册表、且 CRX 还在** 的情况：版本不是 EXT_VERSION
+/// 就静默重签/重写一次；从未装过扩展的用户不会被强制安装。
+pub fn auto_repair_if_stale(app: &tauri::AppHandle) -> Result<bool, String> {
+    let crx = crx_path(app)?;
+    if !crx.exists() {
+        return Ok(false);
+    }
+    let (ext_id, _, _) = expected_crx(app)?;
+    #[cfg(windows)]
+    {
+        if !policy::external_registered(&ext_id) {
+            return Ok(false);
+        }
+        if policy::external_ok(&ext_id, &crx, extension_pack::EXT_VERSION) {
+            return Ok(false);
+        }
+        log::info!(
+            "[ext] 检测到旧版扩展注册（{}），自动升级到 {}",
+            ext_id,
+            extension_pack::EXT_VERSION
+        );
+        let res = install_blocking(app)?;
+        Ok(res.ok)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = ext_id;
+        Ok(false)
+    }
 }
 
 /// 安装后核验：文件、密钥、CRX、更新清单、注册表、策略、桥接、心跳逐项给结论。
@@ -828,7 +870,7 @@ pub struct ManualInstallResult {
     pub message: String,
 }
 
-/// 手动安装目录：程序目录\手动安装扩展\Lunath_Download_Expand_<版本>
+/// 手动安装目录：程序目录\手动安装扩展\Lunath-Extension_<版本>
 ///
 /// 用户明确要求「深层目录，确保用户可见」——文档/桌面这类库根不算深层。
 /// 这里取程序 exe 所在目录再往下两层：
@@ -843,7 +885,7 @@ pub fn manual_install_dir(_app: &tauri::AppHandle) -> Result<std::path::PathBuf,
         .to_path_buf();
     Ok(exe_dir
         .join("手动安装扩展")
-        .join(format!("Lunath_Download_Expand_{}", extension_pack::EXT_VERSION)))
+        .join(format!("Lunath-Extension_{}", extension_pack::EXT_VERSION)))
 }
 
 /// 释放一份“手动安装”扩展：解压到程序目录的深层文件夹，校验 manifest，返回文件夹路径。

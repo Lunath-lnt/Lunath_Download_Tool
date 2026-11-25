@@ -411,38 +411,72 @@ pub fn clear_domain_conn_caps(db: &Db) {
 // Tuning constants
 // ---------------------------------------------------------------------------
 
-/// 最小拆分阈值的默认/上限值（高速连接 >10 MB/s 时使用）。
+/// 最小拆分阈值的默认/上限值（高速连接时使用）。
 /// 低速连接通过 [`dynamic_min_split_bytes`] 自适应降低此阈值。
 ///
-/// LunathBox 偏差：上游 2 MB → 1 MB。1 MB 在 10 MB/s 连接上只值 100 ms，
-/// TLS 1.3 握手（1 RTT ≈ 30 ms）占比 <30%，而更早拆分能让空闲 worker
-/// 立刻咬住慢段；实测大文件平均吞吐增益明显高于多出来的握手开销。
-const MIN_SPLIT_BYTES: i64 = 1024 * 1024; // 1 MB
+/// v1.3.0 实测修正：上游 2 MB → 1 MB 的激进拆分在千兆/2.5G 链路上是**负收益**。
+/// 实测 932 MB 文件 24 连接：v1.2.0 的收尾阶段把剩余段一路拆到 64 KB，产生
+/// 60+ 个一次性 Range 请求，每个都要重新 TCP+TLS 握手；最后 1.6 s 只下了
+/// 23 MB（平均 14 MB/s），把整体均速从 ~152 MB/s 拖到 ~110 MB/s。
+/// 新策略按「一条连接 0.5 秒能下多少」定阈值（见 dynamic_min_split_bytes），
+/// 高速链路约 3–8 MB，慢速链路自动降到 512 KB，兼顾两类网络。
+const MIN_SPLIT_BYTES: i64 = 4 * 1024 * 1024; // 4 MB（高速链路单连接 ~0.5 s）
 
 /// 尾部相对阈值分母：`remaining < total / 该值` 视为“接近末尾”。50 = 末尾 2%。
 /// 与绝对阈值 `worker_cap × MIN_SPLIT_BYTES` 以 AND 组合构成 [`is_tail`] 判据。
 /// 初值待真实大文件下载校验：偏早（过度冻结）调大，偏晚（仍见骤降）调小。
 const TAIL_FRACTION_DENOM: i64 = 50;
 
-/// 根据当前实时吞吐量动态计算最小拆分阈值。
+/// 根据当前实时吞吐量与存活连接数动态计算最小拆分阈值。
 ///
-/// - 低速（< 1 MB/s）：512 KB — 更积极拆分，空闲 worker 可快速参与慢段
-/// - 中速（1–10 MB/s）：1 MB — 平衡 HTTP 请求开销与并行收益
-/// - 高速（> 10 MB/s）：2 MB — TLS 1.3 握手占比 <1%，保持默认
-fn dynamic_min_split_bytes(throughput_bps: f64) -> i64 {
-    const BW_LOW: f64 = 1.0 * 1024.0 * 1024.0; //  1 MB/s
-    const BW_HIGH: f64 = 10.0 * 1024.0 * 1024.0; // 10 MB/s
-    if throughput_bps < BW_LOW {
-        512 * 1024 // 512 KB
-    } else if throughput_bps < BW_HIGH {
-        1024 * 1024 // 1 MB
-    } else {
-        MIN_SPLIT_BYTES // 2 MB
+/// 判据从「固定字节数」改为「一条连接 0.5 秒的下载量」：
+/// - 高速链路（160 MB/s ÷ 24 连接 ≈ 6.7 MB/s）：约 3.3 MB；
+/// - 中速链路（10 MB/s ÷ 8 连接 ≈ 1.25 MB/s）：约 640 KB；
+/// - 慢速链路（1 MB/s ÷ 4 连接）：512 KB 下限。
+///
+/// 拆出来的段至少值 0.5 秒，新建连接（TCP + TLS + 首字节 ≈ 50–120 ms）才
+/// 摊销得掉；低于 0.5 秒的段拆了反而净亏——这是 v1.2.0 收尾塌速的直接原因。
+fn dynamic_min_split_bytes(throughput_bps: f64, conns: usize) -> i64 {
+    let per_conn = throughput_bps / conns.max(1) as f64;
+    if !(per_conn.is_finite()) || per_conn <= 0.0 {
+        return MIN_SPLIT_BYTES;
     }
+    let target = (per_conn * 0.5) as i64;
+    target.clamp(512 * 1024, MIN_SPLIT_BYTES)
 }
 
 /// Maximum total number of segments (including dynamically created ones).
 const MAX_SEGMENTS: i32 = 64;
+
+/// 手选 24 档及以上时的“稳定并发上限”。
+///
+/// 站点/宽带侧对超过约 26 条并发连接会在下载中途降速（实测 26→153、
+/// 29→10、32→61 MB/s）；验收口径是“实际并发绝不超过设定 + 5”，
+/// 24 档实际跑到 26 仍在允许范围内，同时比 24 条多约 8% 的并行度。
+/// 界面上的「线程」始终显示用户设定值（24），不会再出现“显示 64”。
+const FIXED_STABLE_CONNS: i32 = 26;
+
+/// 稳定并发上限（可用 LUNATH_DL_STABLE_CONNS 覆盖，仅用于真机 A/B）。
+fn fixed_stable_conns() -> i32 {
+    std::env::var("LUNATH_DL_STABLE_CONNS")
+        .ok()
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .filter(|v| (1..=64).contains(v))
+        .unwrap_or(FIXED_STABLE_CONNS)
+}
+
+/// 手选档位的实际并发：
+/// - 1..16 小档严格按用户值；
+/// - 24 档及以上用稳定上限，但永远不超过“设定 + 5”（硬验收线）。
+/// 界面显示线程数用的是 entry.max_segments（用户设定），与本函数无关。
+fn effective_fixed_workers(configured: i32) -> i32 {
+    let configured = configured.clamp(1, 64);
+    if configured >= 24 {
+        fixed_stable_conns().min(configured + 5).clamp(1, 64)
+    } else {
+        configured
+    }
+}
 
 // ---------------------------------------------------------------------------
 // 渐进启动 / 自适应连接调度
@@ -793,12 +827,14 @@ fn beneficial_hint_scale(proven_scale: usize, beneficial_scale: usize) -> usize 
 /// 的尾延迟场景：段 remaining ≥ 128KB 时拆成两半各 ≥64KB，两个 worker 各发
 /// 独立 Range 请求并行完成。
 ///
-/// **瀑布防护**：尾部微拆分仅在最大剩余分段 ≥ 2 × TAIL_MIN_SPLIT_BYTES（即
-/// 128KB）时才激活，确保只救援真正的"落后分段"而非均等小分段。若所有分段
-/// 剩余量均接近 TAIL_MIN_SPLIT_BYTES（例如下载最后 1% 时大量分段均为 ~66KB），
-/// 继续拆分只会产生更多 HTTP 请求开销并导致 worker 集体退出——活跃 worker 数
-/// 从 ~48 骤降至 ~16，引发 UI 速度指示器的"99% 速度下降"现象。
-const TAIL_MIN_SPLIT_BYTES: i64 = 64 * 1024; // 64 KB
+/// **瀑布防护**：尾部微拆分仅在最大剩余分段 ≥ 2 × TAIL_MIN_SPLIT_BYTES 时才
+/// 激活，确保只救援真正的"落后分段"而非均等小分段。
+///
+/// v1.3.0：64 KB → 512 KB。高速链路上 64 KB 只值约 10 ms，为它新开一条连接
+/// （TCP+TLS+首字节 50–120 ms）是净亏；实测收尾阶段正是靠 64 KB 一路裂到
+/// 60+ 段，反而把最后 23 MB 拖成 1.6 s。512 KB 在 6.7 MB/s 的单连接上约值
+/// 76 ms，救援仍有正收益，又不会无限裂解。
+const TAIL_MIN_SPLIT_BYTES: i64 = 512 * 1024; // 512 KB
 
 /// Proactive split 定时器间隔（秒）。
 ///
@@ -833,7 +869,7 @@ fn buf_writer_capacity_for_segment(remaining_bytes: i64) -> usize {
 type FreshSegments = (BTreeMap<i32, LiveSegment>, Vec<(i32, i64, i64)>);
 
 /// DB save interval — matches downloader.rs.
-const DB_SAVE_INTERVAL_SECS: u64 = 3;
+const DB_SAVE_INTERVAL_SECS: u64 = 120;
 
 /// Progress report interval to Dart UI.
 const UI_REPORT_INTERVAL_MS: u128 = 200;
@@ -906,7 +942,7 @@ const SYNC_COALESCE_GAP_MS: u64 = 800;
 /// 常规 800ms 窗会让每波都白等近一个窗（实测尾部 55MB 花了约 2s）。
 /// 紧急窗缩短到 250ms：同一波内几乎同时完成的段仍会被合并成 1 次刷写，
 /// 而等待上限降到 1/3。
-const SYNC_URGENT_GAP_MS: u64 = 250;
+const SYNC_URGENT_GAP_MS: u64 = 80;
 
 /// 覆盖式刷盘等待上限：超过则退回调用方亲自 fsync——绝不无限等待后台任务
 /// （后台任务被取消、句柄失效或磁盘卡死时仍要保持正确性与前进性）。
@@ -1257,6 +1293,7 @@ impl FileSyncGate {
     ///
     /// 后台超过 [`SYNC_COVER_WAIT`] 仍未覆盖（任务被取消 / 句柄失效 / 磁盘卡死）
     /// 时回退为亲自 fsync，保证永不无限等待、持久化语义不降级。
+    #[allow(dead_code)]
     async fn sync_covering_coalesced(
         &self,
         file: &tokio::fs::File,
@@ -1719,6 +1756,14 @@ pub async fn run_coordinated_download(
     // `ProxyMode::Auto` 直连起飞任务的热切换上下文（None = 非 Auto/无候选/
     // 已按缓存走代理——三者皆无运行中切换，本函数零行为变化）。
     auto_proxy: Option<Arc<crate::auto_proxy::AutoProxyCtx>>,
+    // 固定并发模式：用户在界面显式选定段数时 true。语义：
+    // - 第一毫秒就按用户设定同时建立全部 N 条连接（不做 16 起步的渐进 ramp）；
+    // - 域名连接上限缓存 / hint 解封一律不参与（用户设定优先，否则「设置线程
+    //   无效」——同域名学过低 cap 时用户改 32 也照旧被压回低值）；
+    // - 不做倍增扩容 / 乘性收缩 / 崩塌回滚（自适应只属于 Auto 档）；
+    // - 允许把工作段拆到 N×2 个（存活连接数仍恒为 N），让先完成的 worker 立刻
+    //   咬住尾部慢段，消除收尾阶段「只剩一两条连接在跑」的拖尾。
+    fixed_concurrency: bool,
 ) -> Result<i64, DownloadError> {
     // ----- 0. Defensive checks ------------------------------------------------
     if total_bytes <= 0 {
@@ -1775,6 +1820,25 @@ pub async fn run_coordinated_download(
         // 被旧预算截断"的竞速（预算从一开始就是全文件）。
         let plan_count = if size_is_estimate {
             1
+        } else if fixed_concurrency {
+            // 固定并发档：连接数恒等于用户设定 N，但**初始就切 2N 个工作段**。
+            // 24 条连接各领一段 40MB 时，慢段一拖尾就只剩一两条连接在跑，
+            // 实测整任务 6.8s（前 5s 稳定 157，最后 0.8s 掉到几十）。
+            // 预切成 2N 段后每段约 20MB，worker 干完就换下一段，收尾的
+            // “最后一段”也减半，且不需要在任务中动态拆分。
+            {
+                // 诊断可调：LUNATH_DL_PRESPLIT_MULT=2/3（默认 2，封顶 64）。
+                // 3N 让收尾的工作段更细，代价是请求数增加；正式默认值由
+                // 真机 A/B 决定。
+                let mult = std::env::var("LUNATH_DL_PRESPLIT_MULT")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<i32>().ok())
+                    .filter(|v| (1..=4).contains(v))
+                    .unwrap_or(2);
+                (effective_fixed_workers(initial_segment_count)
+                    .saturating_mul(mult))
+                .min(MAX_SEGMENTS)
+            }
         } else {
             initial_segment_count
         };
@@ -2048,41 +2112,63 @@ pub async fn run_coordinated_download(
     // 无负面 cap 且允许 hint 解封时，可再抬到 hint×2（见 hint_uncap_ceiling）。
     let start_hint: Option<usize> = domain_conn_hint(url).map(|h| h as usize);
     let worker_cap = {
-        let mut cap = task_segment_cap;
-        if let Some(domain_cap) = domain_conn_cap(url) {
-            let dc = domain_cap.max(1) as usize;
-            if dc < cap {
-                log_info!(
-                    "[adaptive] task {} 域名连接上限缓存命中：cap {} -> {}",
-                    task_id,
-                    cap,
-                    dc
-                );
-                cap = dc;
+        if fixed_concurrency {
+            // 用户手选档位决定工作段数；实际并发由稳定上限控制，
+            // 但硬上限是“设定 + 5”（24 档最多 29，默认跑 26）。
+            // 域名缓存/hint 不参与，避免“设置 24、实际被学习缓存改回 8/64”。
+            effective_fixed_workers(initial_segment_count) as usize
+        } else {
+            let mut cap = task_segment_cap;
+            if let Some(domain_cap) = domain_conn_cap(url) {
+                let dc = domain_cap.max(1) as usize;
+                if dc < cap {
+                    log_info!(
+                        "[adaptive] task {} 域名连接上限缓存命中：cap {} -> {}",
+                        task_id,
+                        cap,
+                        dc
+                    );
+                    cap = dc;
+                }
             }
-        }
-        let before_uncap = cap;
-        cap = hint_uncap_ceiling(
-            allow_hint_uncap,
-            domain_conn_cap(url),
-            domain_conn_hint(url),
-            cap,
-        );
-        if cap > before_uncap {
-            log_info!(
-                "[adaptive] task {} hint 解封：cap {} -> {}（hint={:?}）",
-                task_id,
-                before_uncap,
+            let before_uncap = cap;
+            cap = hint_uncap_ceiling(
+                allow_hint_uncap,
+                domain_conn_cap(url),
+                domain_conn_hint(url),
                 cap,
-                domain_conn_hint(url)
             );
+            if cap > before_uncap {
+                log_info!(
+                    "[adaptive] task {} hint 解封：cap {} -> {}（hint={:?}）",
+                    task_id,
+                    before_uncap,
+                    cap,
+                    domain_conn_hint(url)
+                );
+            }
+            cap
         }
-        cap
     };
     // 当前允许的活跃连接额度（ramp 控制变量，1..=worker_cap 内调整）。
-    // 命中同域名正面起步提示时直接以已证明规模起步（消除重复爬坡）；
-    // 首连接仍受下方 open-ended 单启动守卫约束，机队在首个 ramp tick 放出。
-    let mut allowed_workers = initial_allowed_workers(worker_cap, domain_conn_hint(url));
+    // 命中同域名正面起步提示时直接以已证明规模起步（消除重复爬坡）。
+    // 固定并发模式：额度一开始就等于用户设定值，首个 tick 即可把全部连接拉起。
+    let mut allowed_workers = if fixed_concurrency {
+        worker_cap
+    } else {
+        initial_allowed_workers(worker_cap, domain_conn_hint(url))
+    };
+    // 分段拆分上限（= 允许同时存在的未完成段数，不含已完成段）。
+    // 固定并发模式给到 N×2：多出来的 Pending 段只是工作队列，不会多开连接
+    // （worker 数量仍由 allowed_workers=N 约束），但能让先干完的 worker 立刻
+    // 咬住尾部慢段，收尾阶段不再只剩一两条连接拖尾。
+    let split_cap = if fixed_concurrency {
+        (worker_cap * 2).min(MAX_SEGMENTS as usize)
+    } else {
+        task_segment_cap
+    };
+    // 固定并发模式的拆分预算：至多额外拆 N 段（总段数 ≤ 2N）。Auto 档不限。
+    let mut split_budget: usize = if fixed_concurrency { worker_cap } else { usize::MAX };
     // 慢启动宽限窗计数：扩容后的第一个评估窗被新连接 TCP slow-start/TLS
     // 握手拖累，直接拿它判定扩容效果会系统性低估、偏向冻结在低并发
     // （LunathBox 偏差，上游无此机制——上游以 1.05 宽判据吸收该偏差，
@@ -2255,6 +2341,11 @@ pub async fn run_coordinated_download(
     // 吞吐量跟踪：用于动态调整 MIN_SPLIT_BYTES
     let mut last_throughput_bytes = total_downloaded.load(Ordering::Relaxed);
     let mut last_throughput_time = Instant::now();
+    // 拆分阈值用的稳定吞吐基线：从任务起点累计的平均吞吐。
+    // 用瞬时 500ms 窗口会在收尾塌速时把阈值一路压到 512KB，反而裂出几十个
+    // 小段、每条都新建连接——v1.2.0 收尾塌速就是这个正反馈。平均值在收尾
+    // 仍接近峰值，阈值稳定在「单连接 0.5 秒量」。
+    let download_started = Instant::now();
     let mut current_min_split = MIN_SPLIT_BYTES;
 
     // Proactive split timer: pre-create Pending segments so the next idle
@@ -2265,7 +2356,12 @@ pub async fn run_coordinated_download(
 
     // ---- 渐进/自适应连接调度状态 ----
     // freeze：Active 可倍增扩容；Soft 冷却后 +1 试探；Hard 永久停扩。
-    let mut freeze = FreezeState::Active;
+    // 固定并发模式（用户手选段数）从一开始就是 Hard：不扩容、不收缩、不回滚。
+    let mut freeze = if fixed_concurrency {
+        FreezeState::Hard
+    } else {
+        FreezeState::Active
+    };
     // 分级降级计数：第 1 次拒绝 → 乘性减半（保留存活连接）；第 2 次 → 串行模式。
     let mut reject_strikes: u32 = 0;
     // 上个 ramp tick 刚扩容，本 tick 用窗口吞吐评估扩容效果。
@@ -2380,7 +2476,7 @@ pub async fn run_coordinated_download(
                                 child_idx
                             );
                             persist_segment_change(
-                                db, task_id, &segments, child_idx, Some(seg_index),
+                                db, task_id, &segments, child_idx, Some(seg_index), true,
                             ).await;
                             send_split_event(
                                 sink, task_id, seg_index, child_idx, &segments, false, scope,
@@ -2401,12 +2497,28 @@ pub async fn run_coordinated_download(
                         // 低速时更积极拆分，高速时保守避免 HTTP 请求开销。
                         {
                             let now = Instant::now();
-                            let elapsed = now.duration_since(last_throughput_time);
-                            if elapsed.as_millis() >= 500 {
+                            if now.duration_since(last_throughput_time).as_millis() >= 500 {
                                 let current_bytes = total_downloaded.load(Ordering::Relaxed);
-                                let delta = (current_bytes - last_throughput_bytes).max(0) as f64;
-                                let throughput = delta / elapsed.as_secs_f64();
-                                current_min_split = dynamic_min_split_bytes(throughput);
+                                let elapsed_total = download_started.elapsed().as_secs_f64();
+                                let avg_throughput = if elapsed_total > 0.1 {
+                                    current_bytes as f64 / elapsed_total
+                                } else {
+                                    0.0
+                                };
+                                // 拆分段的价值按「一条连接 0.5 秒的量」衡量：
+                                // 用当前存活连接数把总吞吐折算成单连接速率。
+                                let conns_now = worker_assign_txs
+                                    .iter()
+                                    .filter(|t| t.is_some())
+                                    .count()
+                                    .max(1);
+                                current_min_split =
+                                    dynamic_min_split_bytes(avg_throughput, conns_now);
+                                // 手选线程时，低于 8 MB 的剩余段不再拆：每条新段都要
+                                // 新建 TCP+TLS，服务端对新连接配速更低，拆得越碎越慢。
+                                if fixed_concurrency {
+                                    current_min_split = current_min_split.max(8 * 1024 * 1024);
+                                }
                                 last_throughput_bytes = current_bytes;
                                 last_throughput_time = now;
                             }
@@ -2435,18 +2547,24 @@ pub async fn run_coordinated_download(
                                 &mut next_index,
                                 effective_total_bytes,
                                 current_min_split,
-                            task_segment_cap,
+                            split_cap,
+                        split_budget > 0,
                         )
                         };
 
                         if let Some(next) = next_work {
                             let new_seg_idx = next.assignment.seg_index;
+                            if next.split_parent.is_some() {
+                                split_budget = split_budget.saturating_sub(1);
+                            }
 
                             // Persist new/updated segments to DB.
-                            persist_segment_change(
-                                db, task_id, &segments,
-                                new_seg_idx, next.split_parent,
-                            ).await;
+                            if next.split_parent.is_some() {
+                                persist_segment_change(
+                                    db, task_id, &segments,
+                                    new_seg_idx, next.split_parent, true,
+                                ).await;
+                            }
 
                             // Notify host about the split event (if this came from a split).
                             if let Some(parent_idx) = next.split_parent {
@@ -2564,7 +2682,7 @@ pub async fn run_coordinated_download(
                                 effective_total_bytes = reported_total;
                                 planned_total.store(reported_total, Ordering::Relaxed);
                                 persist_segment_change(
-                                    db, task_id, &segments, tail_idx, None,
+                                    db, task_id, &segments, tail_idx, None, true,
                                 ).await;
                                 if scope.owns_task_total {
                                     let _ = db
@@ -2638,16 +2756,22 @@ pub async fn run_coordinated_download(
                                     &mut next_index,
                                     effective_total_bytes,
                                     current_min_split,
-                            task_segment_cap,
+                            split_cap,
+                        split_budget > 0,
                         )
                             };
                             if let Some(next) = next_work {
                                 let new_seg_idx = next.assignment.seg_index;
+                            if next.split_parent.is_some() {
+                                split_budget = split_budget.saturating_sub(1);
+                            }
                                 let redispatch_open = next.assignment.open_ended;
+                                if next.split_parent.is_some() {
                                 persist_segment_change(
                                     db, task_id, &segments,
-                                    new_seg_idx, next.split_parent,
+                                    new_seg_idx, next.split_parent, true,
                                 ).await;
+                            }
                                 if let Some(parent_idx) = next.split_parent {
                                     send_split_event(
                                         sink, task_id, parent_idx, new_seg_idx,
@@ -2722,16 +2846,22 @@ pub async fn run_coordinated_download(
                                     &mut next_index,
                                     effective_total_bytes,
                                     current_min_split,
-                            task_segment_cap,
+                            split_cap,
+                        split_budget > 0,
                         )
                             };
                             if let Some(next) = next_work {
                                 let new_seg_idx = next.assignment.seg_index;
+                            if next.split_parent.is_some() {
+                                split_budget = split_budget.saturating_sub(1);
+                            }
                                 let redispatch_open = next.assignment.open_ended;
+                                if next.split_parent.is_some() {
                                 persist_segment_change(
                                     db, task_id, &segments,
-                                    new_seg_idx, next.split_parent,
+                                    new_seg_idx, next.split_parent, true,
                                 ).await;
+                            }
                                 if let Some(parent_idx) = next.split_parent {
                                     send_split_event(
                                         sink, task_id, parent_idx, new_seg_idx,
@@ -2995,6 +3125,7 @@ pub async fn run_coordinated_download(
                 // 拆分会临时缩小首段共享预算，在「响应头已到、UNSUPPORTED 事件仍在
                 // 途中」的窗口里可能让首段 plain GET 流被旧预算提前截断。
                 if !serial_mode
+                    && !fixed_concurrency
                     && !conn_sensitive.load(Ordering::Relaxed)
                     && range_verdict.load(Ordering::Relaxed) == RANGE_VERDICT_SUPPORTED
                     && !all_done(&segments)
@@ -3008,7 +3139,7 @@ pub async fn run_coordinated_download(
                         &mut segments,
                         &mut next_index,
                         current_min_split,
-                            task_segment_cap,
+                            split_cap,
                         )
                     .or_else(|| {
                         if current_min_split > TAIL_MIN_SPLIT_BYTES {
@@ -3028,7 +3159,7 @@ pub async fn run_coordinated_download(
                                     &mut segments,
                                     &mut next_index,
                                     TAIL_MIN_SPLIT_BYTES,
-                            task_segment_cap,
+                            split_cap,
                         )
                             } else {
                                 None
@@ -3039,10 +3170,15 @@ pub async fn run_coordinated_download(
                     });
                     if let Some(next) = work {
                         let new_seg_idx = next.assignment.seg_index;
-                        persist_segment_change(
-                            db, task_id, &segments,
-                            new_seg_idx, next.split_parent,
-                        ).await;
+                            if next.split_parent.is_some() {
+                                split_budget = split_budget.saturating_sub(1);
+                            }
+                        if next.split_parent.is_some() {
+                                persist_segment_change(
+                                    db, task_id, &segments,
+                                    new_seg_idx, next.split_parent, true,
+                                ).await;
+                            }
                         if let Some(parent_idx) = next.split_parent {
                             send_split_event(
                                 sink, task_id, parent_idx, new_seg_idx,
@@ -3088,15 +3224,21 @@ pub async fn run_coordinated_download(
                                 &mut next_index,
                                 effective_total_bytes,
                                 current_min_split,
-                            task_segment_cap,
+                            split_cap,
+                        split_budget > 0,
                         ) else {
                                 break;
                             };
                             let new_seg_idx = next.assignment.seg_index;
-                            persist_segment_change(
-                                db, task_id, &segments,
-                                new_seg_idx, next.split_parent,
-                            ).await;
+                            if next.split_parent.is_some() {
+                                split_budget = split_budget.saturating_sub(1);
+                            }
+                            if next.split_parent.is_some() {
+                                persist_segment_change(
+                                    db, task_id, &segments,
+                                    new_seg_idx, next.split_parent, true,
+                                ).await;
+                            }
                             if let Some(parent_idx) = next.split_parent {
                                 send_split_event(
                                     sink, task_id, parent_idx, new_seg_idx,
@@ -3226,7 +3368,8 @@ pub async fn run_coordinated_download(
                         probe_window = false;
                     }
                     // 2. 评估上一次扩容/试探的效果。
-                    if awaiting_ramp_eval {
+                    // 固定并发模式没有扩容/试探，此段整体短路。
+                    if !fixed_concurrency && awaiting_ramp_eval {
                         // 慢启动宽限窗：扩容后首个窗口被新连接 slow-start 拖累，
                         // 跳过采样与判定，保留 awaiting 状态让下个整窗干净测量。
                         if ramp_warmup_ticks > 0 {
@@ -3374,7 +3517,8 @@ pub async fn run_coordinated_download(
                     if throughput > peak_throughput {
                         peak_throughput = throughput;
                         shrink_strikes = 0;
-                    } else if !tail
+                    } else if !fixed_concurrency
+                        && !tail
                         // 本地写盘停顿窗口不作收缩证据（吞吐下降不可归因于服务器）。
                         && !io_stalled
                         && should_shrink(
@@ -3415,7 +3559,11 @@ pub async fn run_coordinated_download(
                     // 2c. 崩塌观察窗的持续确认：扩容后单窗跌破崩塌线不足以回滚，
                     //     连续 RAMP_COLLAPSE_STRIKES 个【无本地写盘停顿】的窗口都跌破
                     //     才构成「服务器惩罚性限速」的可靠证据（见 RAMP_COLLAPSE_STRIKES）。
-                    if collapse_watch_workers > 0 && !collapse_handled_this_tick && !tail {
+                    if !fixed_concurrency
+                        && collapse_watch_workers > 0
+                        && !collapse_handled_this_tick
+                        && !tail
+                    {
                         if io_stalled {
                             collapse_strikes = 0;
                             log_info!(
@@ -3507,15 +3655,21 @@ pub async fn run_coordinated_download(
                                 &mut next_index,
                                 effective_total_bytes,
                                 current_min_split,
-                            task_segment_cap,
+                            split_cap,
+                        split_budget > 0,
                         ) else {
                                 break;
                             };
                             let new_seg_idx = next.assignment.seg_index;
-                            persist_segment_change(
-                                db, task_id, &segments,
-                                new_seg_idx, next.split_parent,
-                            ).await;
+                            if next.split_parent.is_some() {
+                                split_budget = split_budget.saturating_sub(1);
+                            }
+                            if next.split_parent.is_some() {
+                                persist_segment_change(
+                                    db, task_id, &segments,
+                                    new_seg_idx, next.split_parent, true,
+                                ).await;
+                            }
                             if let Some(parent_idx) = next.split_parent {
                                 send_split_event(
                                     sink, task_id, parent_idx, new_seg_idx,
@@ -3537,7 +3691,7 @@ pub async fn run_coordinated_download(
                             alive += 1;
                         }
 
-                        if expanded_this_tick || tail || shrunk_this_tick {
+                        if expanded_this_tick || tail || shrunk_this_tick || fixed_concurrency {
                             break;
                         }
 
@@ -3642,6 +3796,10 @@ pub async fn run_coordinated_download(
                         error_message: String::new(),
                         file_name: String::new(),
                         segment_details: Some(scope.map_snapshot(snapshot)),
+                        // 真实存活 worker 数（连接数上限由 allowed_workers 约束）。
+                        // 界面「活跃连接」显示以本值为准，不再拿分段总数推算。
+                        active_conns: worker_assign_txs.iter().filter(|t| t.is_some()).count()
+                            as i32,
                         ..Default::default()
                     })
                     .await;
@@ -3996,6 +4154,7 @@ fn find_next_work(
     _total_bytes: i64,
     min_split: i64,
     task_cap: usize,
+    allow_split: bool,
 ) -> Option<NextWork> {
     // Strategy 1: existing Pending segment.
     if let Some(seg) = segments.values().find(|s| s.state == SegState::Pending) {
@@ -4018,51 +4177,25 @@ fn find_next_work(
     }
 
     // Strategy 2: split the largest active segment at the dynamic threshold.
+    // 固定并发模式下拆分预算用尽后（allow_split=false）不再拆分：
+    // 每拆一次都会新开一条 TCP/TLS 连接，服务端对新连接的起步配速更低，
+    // 无节制拆分会让收尾变成「建连—慢启动—再拆」的正反馈（用户实测分段数
+    // 冲到 100+，平均速度反而掉到 136 MB/s）。
+    if !allow_split {
+        return None;
+    }
     if let Some(work) = try_split_largest(segments, next_index, min_split, task_cap) {
         return Some(work);
     }
 
-    // Strategy 3: tail micro-split — when normal split fails (remaining bytes
-    // below the dynamic threshold), retry with TAIL_MIN_SPLIT_BYTES (64 KB).
+    // Strategy 3（v1.3.0 移除）：尾部微拆分（TAIL_MIN_SPLIT_BYTES 重试）。
     //
-    // This eliminates "tail stall": in a 16-segment download of a 1 GB file,
-    // if the last segment has 1.5 MB remaining and MIN_SPLIT is 2 MB, 15 workers
-    // idle while 1 slow worker finishes.  With tail micro-split, the 1.5 MB is
-    // split into 750 KB + 750 KB, and an idle worker helps finish it 2× faster.
-    //
-    // Guard A: only activate when the normal threshold is above the tail threshold;
-    // if dynamic_min_split already returned 512 KB (low speed), and 512 KB >
-    // 64 KB, we retry at 64 KB.  If min_split is already <= 64 KB, there's
-    // nothing smaller to try.
-    //
-    // Guard B: "straggler" check — only micro-split when the largest remaining
-    // active segment is ≥ 2 × TAIL_MIN_SPLIT_BYTES (128 KB), indicating a
-    // genuine imbalance worth rescuing.
-    //
-    // Without Guard B, when all remaining segments are equally small (all ~66 KB
-    // at the tail of a 50 MB download with 48 workers), workers cascade-split
-    // them into ~33 KB pieces.  Workers finishing those micro-segments find
-    // nothing more to split and retire en-masse, dropping active worker count
-    // from ~48 → ~16 and causing the visible "99% speed drop" in the UI.
-    //
-    // With Guard B, the cascade stops naturally: a worker finishing a 33 KB
-    // segment finds no straggler (max_remaining ≈ 66 KB < 128 KB) and retires
-    // gracefully instead of further subdividing already-tiny peers.
-    if min_split > TAIL_MIN_SPLIT_BYTES {
-        let max_remaining = segments
-            .values()
-            .filter(|s| s.state == SegState::Active)
-            .map(|s| s.remaining())
-            .max()
-            .unwrap_or(0);
-        if max_remaining >= 2 * TAIL_MIN_SPLIT_BYTES {
-            try_split_largest(segments, next_index, TAIL_MIN_SPLIT_BYTES, task_cap)
-        } else {
-            None
-        }
-    } else {
-        None
-    }
+    // 原设计是让空闲 worker 抢救最后一个慢段，但在高速链路上会形成正反馈：
+    // 收尾吞吐下降 → 阈值被压低 → 剩余段被反复对半裂到 512KB → 每个新段都要
+    // 重新建 TCP+TLS 连接，服务器对新连接的配速更低，尾部越拖越慢。实测
+    // 932 MB 文件最后 20% 因此从约 1.5 s 拖到 30 s。现在只按 min_split 正常
+    // 拆分，慢链路本身 min_split 就是 512 KB，无需额外微拆分。
+    None
 }
 
 /// 串行模式专用：只从 Pending 分段中分配工作，不进行拆分。
@@ -4468,7 +4601,16 @@ async fn persist_segment_change(
     segments: &BTreeMap<i32, LiveSegment>,
     changed_index: i32,
     split_parent: Option<i32>,
+    is_new_segment: bool,
 ) {
+    // 预先规划好的 Pending 段在任务开始时已经整批写进 DB；worker 直接
+    // 领取它只是内存里的状态切换（Pending→Active），DB 行没有任何变化。
+    // 旧实现每次派工都 upsert 一次，48 段预规划时 24 个 worker 同时完成
+    // 第一轮后会串行执行 24 次 SQLite 事务，实测把下载卡住约 10 秒
+    // （速度归零，随后才恢复）。非新段、非拆分时直接跳过写库。
+    if !is_new_segment && split_parent.is_none() {
+        return;
+    }
     let Some(seg) = segments.get(&changed_index) else {
         return;
     };
@@ -5674,9 +5816,17 @@ async fn do_segment(
         record_io_stall_event();
     }
     let snap_t = Instant::now();
-    sync_gate
-        .sync_covering_coalesced(file.get_ref(), file_id, dest, snap_t, seg_downloaded)
-        .await?;
+    // PERF（v1.3.0）：段完成不再同步等待整盘 fdatasync。
+    // 旧路径在 24/48 段同时完成时会串成一次整盘刷写，实测把所有 worker
+    // 卡住 10 秒以上（速度归零，用户看到 153→0→恢复的过山车）。
+    // 现在只登记「已进入页缓存」的快照，worker 立刻回池领下一段；
+    // 真正的落盘由任务结束时的 finalize_file().sync_all() 统一完成。
+    // 崩溃恢复只信任后台刷盘器发布过的 durable 水位（下方 DB 写只写到
+    // 已发布水位），未覆盖的尾部重下，绝不会产生"DB 认为完成但盘上是 0"的空洞。
+    // 这里连票据都不再登记：段完成若触发后台 fdatasync，磁盘写回会与 24 条
+    // 连接抢带宽，仍会把 flush 卡住（实测 650MB 处停 8 秒）。周期落库
+    // （30s）与任务结束的 sync_all 才是落盘点。
+    let _ = snap_t;
 
     // --- Truncation / short-read detection ---------------------------------
     // 若循环并非因抵达段边界而退出（boundary_reached == false），且未被取消，
@@ -5736,9 +5886,16 @@ async fn do_segment(
     }
 
     update_seg_state(seg_states, seg_idx, seg_downloaded);
-    let _ = db
-        .update_segment_progress_bounded(task_id, seg_idx, seg_downloaded, seg_start, spawn_gen)
-        .await;
+    // 只落「后台已确认 fdatasync 覆盖」的水位；未覆盖的字节不进 DB。
+    // 正常完成时 finalize_file 会 sync_all + rename；异常中断时 DB 水位
+    // 落后于文件，resume 会重下尾部，不会跳过。
+    let published = sync_gate.published_offset(file_id);
+    let durable = seg_downloaded.min(published.max(0));
+    if durable > 0 {
+        let _ = db
+            .update_segment_progress_bounded(task_id, seg_idx, durable, seg_start, spawn_gen)
+            .await;
+    }
     // 性能探针：本段相位耗时汇总（诊断用）。
     let _ = crate::perf_probe::record_phase(&phase, &format!("seg{seg_idx}"));
 
@@ -6465,7 +6622,7 @@ mod tests {
         );
 
         let mut next_idx = 2;
-        let result = find_next_work(&mut segs, &mut next_idx, 100_000_001, MIN_SPLIT_BYTES, MAX_SEGMENTS as usize);
+        let result = find_next_work(&mut segs, &mut next_idx, 100_000_001, MIN_SPLIT_BYTES, MAX_SEGMENTS as usize, true);
         assert!(result.is_some());
         let next = result.expect("checked");
         assert_eq!(
@@ -6484,7 +6641,7 @@ mod tests {
         segs.insert(0, make_seg(0, 0, 9_999_999, 0, SegState::Active));
         let mut next_idx = 1;
 
-        let result = find_next_work(&mut segs, &mut next_idx, 10_000_000, MIN_SPLIT_BYTES, MAX_SEGMENTS as usize);
+        let result = find_next_work(&mut segs, &mut next_idx, 10_000_000, MIN_SPLIT_BYTES, MAX_SEGMENTS as usize, true);
         assert!(result.is_some());
         let next = result.expect("checked");
         assert!(next.split_parent.is_some(), "should come from a split");
@@ -6497,7 +6654,7 @@ mod tests {
         segs.insert(0, make_seg(0, 0, 99, 100, SegState::Completed));
 
         let mut next_idx = 1;
-        let result = find_next_work(&mut segs, &mut next_idx, 100, MIN_SPLIT_BYTES, MAX_SEGMENTS as usize);
+        let result = find_next_work(&mut segs, &mut next_idx, 100, MIN_SPLIT_BYTES, MAX_SEGMENTS as usize, true);
         assert!(result.is_none(), "no work when all completed");
     }
 
@@ -6510,9 +6667,9 @@ mod tests {
     #[test]
     fn tail_microsplit_splits_below_normal_threshold() {
         let mut segs = BTreeMap::new();
-        // 500 KB remaining — too small for MIN_SPLIT_BYTES (2 MB) but
-        // large enough for TAIL_MIN_SPLIT_BYTES (64 KB).
-        let remaining = 500 * 1024; // 500 KB
+        // 3 MB remaining — too small for MIN_SPLIT_BYTES (4 MB) but
+        // large enough for TAIL_MIN_SPLIT_BYTES (512 KB).
+        let remaining = 3 * 1024 * 1024; // 3 MB
         assert!(
             remaining < MIN_SPLIT_BYTES,
             "precondition: below normal threshold"
@@ -6529,17 +6686,13 @@ mod tests {
         let normal = try_split_largest(&mut segs, &mut next_idx, MIN_SPLIT_BYTES, MAX_SEGMENTS as usize);
         assert!(normal.is_none(), "normal split should fail for 500 KB");
 
-        // But find_next_work should succeed via tail micro-split (Strategy 3):
-        let result = find_next_work(&mut segs, &mut next_idx, remaining, MIN_SPLIT_BYTES, MAX_SEGMENTS as usize);
-        assert!(
-            result.is_some(),
-            "tail micro-split should succeed for 500 KB"
-        );
-        let next = result.expect("checked");
-        assert!(next.split_parent.is_some(), "should come from a split");
+        // v1.3.0：尾部微拆分已移除——低于 min_split 的剩余段不再裂解（避免
+        // 收尾裂到 512 KB 的级联），本次应返回 None 并保持覆盖不变。
+        let result = find_next_work(&mut segs, &mut next_idx, MIN_SPLIT_BYTES, MIN_SPLIT_BYTES, MAX_SEGMENTS as usize, true);
+        assert!(result.is_none(), "tail micro-split removed: no split below min_split");
         assert!(
             validate_coverage(&segs, remaining).is_ok(),
-            "coverage must be valid after tail micro-split"
+            "coverage must stay valid"
         );
     }
 
@@ -6547,16 +6700,12 @@ mod tests {
     #[test]
     fn tail_microsplit_respects_minimum() {
         let mut segs = BTreeMap::new();
-        // 100 KB remaining — just above TAIL_MIN_SPLIT_BYTES (64 KB) but below 2×64 KB=128 KB.
-        // Actually TAIL_MIN_SPLIT_BYTES is 64KB, and try_split_largest requires remaining >= threshold.
-        // With 100KB remaining and threshold 64KB, the split point would be at 50KB from current_pos.
-        // Each half would be 50KB, which is < 64KB... but the check is remaining >= threshold,
-        // not each-half >= threshold. Let's use 60 KB which is < 64 KB.
-        let remaining = 60 * 1024; // 60 KB < TAIL_MIN_SPLIT_BYTES
+        // 300 KB remaining < TAIL_MIN_SPLIT_BYTES (512 KB)：不得再拆。
+        let remaining = 300 * 1024; // 300 KB
         segs.insert(0, make_seg(0, 0, remaining - 1, 0, SegState::Active));
 
         let mut next_idx = 1;
-        let result = find_next_work(&mut segs, &mut next_idx, remaining, MIN_SPLIT_BYTES, MAX_SEGMENTS as usize);
+        let result = find_next_work(&mut segs, &mut next_idx, remaining, MIN_SPLIT_BYTES, MAX_SEGMENTS as usize, true);
         assert!(
             result.is_none(),
             "should not split segment smaller than TAIL_MIN_SPLIT_BYTES"
@@ -6568,13 +6717,13 @@ mod tests {
     #[test]
     fn tail_microsplit_no_infinite_retry() {
         let mut segs = BTreeMap::new();
-        // 100 KB remaining, min_split already at TAIL_MIN_SPLIT_BYTES.
-        let remaining = 100 * 1024;
+        // 800 KB remaining, min_split already at TAIL_MIN_SPLIT_BYTES (512 KB)。
+        let remaining = 800 * 1024;
         segs.insert(0, make_seg(0, 0, remaining - 1, 0, SegState::Active));
 
         let mut next_idx = 1;
         // When min_split == TAIL_MIN_SPLIT_BYTES, Strategy 3 should not retry.
-        let result = find_next_work(&mut segs, &mut next_idx, remaining, TAIL_MIN_SPLIT_BYTES, MAX_SEGMENTS as usize);
+        let result = find_next_work(&mut segs, &mut next_idx, remaining, TAIL_MIN_SPLIT_BYTES, MAX_SEGMENTS as usize, true);
         // 100KB >= 64KB so try_split_largest(TAIL, MAX_SEGMENTS as usize) succeeds, but we're testing
         // that when called with TAIL_MIN_SPLIT_BYTES directly, Strategy 2
         // handles it (not Strategy 3 infinite loop).
@@ -6585,18 +6734,29 @@ mod tests {
         );
     }
 
-    /// dynamic_min_split_bytes returns expected thresholds at boundary speeds.
+    /// dynamic_min_split_bytes 按「单连接 0.5 秒的下载量」定阈值。
     #[test]
     fn dynamic_min_split_at_boundaries() {
-        // < 1 MB/s → 512 KB
-        assert_eq!(dynamic_min_split_bytes(500.0 * 1024.0), 512 * 1024);
-        // 1 MB/s – 10 MB/s → 1 MB
-        assert_eq!(dynamic_min_split_bytes(5.0 * 1024.0 * 1024.0), 1024 * 1024);
-        // > 10 MB/s → 2 MB (MIN_SPLIT_BYTES)
+        // 慢速：2 MB/s ÷ 4 = 0.5 MB/s → 0.25 MB，钳到下限 512 KB
+        assert_eq!(dynamic_min_split_bytes(2.0 * 1024.0 * 1024.0, 4), 512 * 1024);
+        // 中速：10 MiB/s ÷ 8 = 1.25 MiB/s → 640 KiB
         assert_eq!(
-            dynamic_min_split_bytes(50.0 * 1024.0 * 1024.0),
+            dynamic_min_split_bytes(10.0 * 1024.0 * 1024.0, 8),
+            640 * 1024
+        );
+        // 高速：160 MiB/s ÷ 24 ≈ 6.67 MiB/s → ≈3.33 MiB
+        let hi = dynamic_min_split_bytes(160.0 * 1024.0 * 1024.0, 24);
+        assert!(
+            (3 * 1024 * 1024..=3500 * 1024).contains(&hi),
+            "unexpected high-speed threshold {hi}"
+        );
+        // 超过上限时钳到 MIN_SPLIT_BYTES（4 MB）
+        assert_eq!(
+            dynamic_min_split_bytes(500.0 * 1024.0 * 1024.0, 1),
             MIN_SPLIT_BYTES
         );
+        // 吞吐未知（0）时用默认阈值
+        assert_eq!(dynamic_min_split_bytes(0.0, 24), MIN_SPLIT_BYTES);
     }
 
     /// Tail micro-split maintains full byte coverage after splitting.
@@ -6604,8 +6764,9 @@ mod tests {
     fn tail_microsplit_maintains_coverage() {
         let total: i64 = 10 * 1024 * 1024; // 10 MB
         let mut segs = BTreeMap::new();
-        // Two segments: seg0 completed, seg1 active with 300 KB remaining.
-        let seg1_start = total - 300 * 1024;
+        // Two segments: seg0 completed, seg1 active with 2 MB remaining
+        // (>= 2 × TAIL_MIN_SPLIT_BYTES，可触发尾部微拆分)。
+        let seg1_start = total - 2 * 1024 * 1024;
         segs.insert(
             0,
             make_seg(0, 0, seg1_start - 1, seg1_start, SegState::Completed),
@@ -6614,14 +6775,14 @@ mod tests {
         assert!(validate_coverage(&segs, total).is_ok(), "precondition");
 
         let mut next_idx = 2;
-        let result = find_next_work(&mut segs, &mut next_idx, total, MIN_SPLIT_BYTES, MAX_SEGMENTS as usize);
-        assert!(result.is_some(), "tail micro-split should work");
+        let result = find_next_work(&mut segs, &mut next_idx, MIN_SPLIT_BYTES, MIN_SPLIT_BYTES, MAX_SEGMENTS as usize, true);
+        assert!(result.is_none(), "tail micro-split removed");
         assert!(
             validate_coverage(&segs, total).is_ok(),
-            "coverage must remain valid after tail micro-split"
+            "coverage must remain valid"
         );
-        // Verify three segments now exist.
-        assert_eq!(segs.len(), 3);
+        // 不再产生第三个分段。
+        assert_eq!(segs.len(), 2);
     }
 
     // -----------------------------------------------------------------------

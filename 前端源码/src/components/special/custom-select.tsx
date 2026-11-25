@@ -2,7 +2,6 @@ import { Box, HStack, Text, Badge, useColorModeValue } from "@chakra-ui/react";
 import { LuChevronDown, LuCheck } from "react-icons/lu";
 import { useState, useRef, useEffect, useCallback } from "react";
 import { createPortal } from "react-dom";
-import { LiquidGlassCard } from "./liquid-glass-card";
 import { useThemeColor } from "@/contexts/theme-color-context";
 
 interface SelectOption {
@@ -16,6 +15,8 @@ interface CustomSelectProps {
   onChange: (value: string) => void;
   options: SelectOption[];
   width?: string;
+  /** 触发区高度（如 "36px"），用于与同一行的输入框严格共线。 */
+  height?: string;
   placeholder?: string;
   direction?: "up" | "down";
 }
@@ -25,6 +26,7 @@ export function CustomSelect({
   onChange, 
   options, 
   width = "140px",
+  height = "auto",
   placeholder,
   direction = "down"
 }: CustomSelectProps) {
@@ -130,13 +132,23 @@ export function CustomSelect({
   return (
     <>
       <Box ref={selectRef} w={width} className="lunathbox-select">
-        <LiquidGlassCard
+        {/* 与输入框同一套视觉：实底、1px 边框、同样高度/圆角，不再用玻璃卡片。
+            用户反馈下拉触发区与旁边的 URL 输入框/按钮高度、材质不一致。 */}
+        <Box
           px={3}
-          py={1.5}
+          h={height === "auto" ? "36px" : height}
+          display="flex"
+          alignItems="center"
+          border="1px solid"
+          borderColor={useColorModeValue("rgba(15,23,42,0.18)", "rgba(255,255,255,0.25)")}
+          borderRadius="8px"
+          bg={useColorModeValue("white", "#15161a")}
           cursor="pointer"
           onClick={toggleSelect}
+          transition="border-color 150ms ease-out, box-shadow 150ms ease-out"
+          _focusWithin={{ borderColor: getActiveColor(), boxShadow: `0 0 0 1px ${getActiveColor()}` }}
         >
-          <HStack justify="space-between">
+          <HStack justify="space-between" w="100%">
             <Text fontSize="sm" color={textColor} noOfLines={1} minW={0}>
               {displayLabel}
             </Text>
@@ -150,7 +162,7 @@ export function CustomSelect({
               }}
             />
           </HStack>
-        </LiquidGlassCard>
+        </Box>
       </Box>
 
       {isOpen && dropdownPos && createPortal(

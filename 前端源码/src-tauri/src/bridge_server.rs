@@ -80,6 +80,25 @@ pub fn last_extension_ping_port() -> u16 {
     LAST_EXTENSION_PING_PORT.load(Ordering::SeqCst) as u16
 }
 
+/// 浏览器任务一律沿用桌面端下载页当前手选的线程档位（没有手选 = 自动）。
+///
+/// 旧行为：扩展请求体自带的 max_segments（旧版在 chrome.storage 里缓存过 64）
+/// 会盖掉桌面端设置 —— 用户在下载页明明选了 24 线程，任务行/弹窗却显示 64
+/// （实测投诉）。扩展侧的旧缓存不可信，桌面端手选值才是唯一权威：
+/// 这里彻底忽略请求体里的 max_segments。
+fn desktop_thread_setting(app: &AppHandle) -> Option<i32> {
+    let manual = crate::settings::read_settings_value(app, "accel_max_segments_manual")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !manual {
+        return None;
+    }
+    crate::settings::read_settings_value(app, "accel_max_segments")
+        .and_then(|v| v.as_i64())
+        .filter(|v| *v > 0)
+        .map(|v| v.clamp(1, 128) as i32)
+}
+
 async fn handle_download(
     State(state): State<BridgeState>,
     body: Json<DownloadRequest>,
@@ -95,13 +114,34 @@ async fn handle_download(
         return Err((StatusCode::BAD_REQUEST, "仅支持 http(s) 链接".into()));
     }
 
+    // 不读 req.max_segments：旧扩展缓存可能残留 64，会覆盖用户当前选的 24。
+    let _ = req.max_segments;
+    let max_segments = desktop_thread_setting(&state.app);
+
+    // 双扩展（旧版/新版同时启用）会对同一 URL 各发一次 POST。直接复用
+    // 已有活跃任务，避免同一文件被下两次、界面出现两张同名卡。
+    if let Some(existing) = crate::download_accelerator::find_active_by_url(&req.url) {
+        log::info!(
+            "[Bridge] 同 URL 活跃任务复用: url={} task={}",
+            req.url,
+            existing.id
+        );
+        return Ok(Json(DownloadResponse {
+            success: true,
+            file_name: existing.file_name,
+            save_dir: existing.save_dir,
+            task_id: existing.id,
+            error: None,
+        }));
+    }
+
     match crate::download_accelerator::accel_start_impl(
         state.app,
         req.url,
         req.file_name,
         // 扩展端不允许指定保存目录：统一走应用内「下载位置」设置
         None,
-        req.max_segments,
+        max_segments,
         "bridge",
     )
     .await

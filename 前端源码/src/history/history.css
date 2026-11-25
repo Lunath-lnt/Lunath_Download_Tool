@@ -1,0 +1,135 @@
+/* 历史详情窗口：复用 popup.css 的变量与基础控件，只补布局。 */
+
+.his-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 10px 12px 12px;
+}
+
+.his-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.his-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.his-badge {
+  flex: 0 0 auto;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.his-badge--completed {
+  background: rgba(22, 163, 74, 0.12);
+  color: var(--ok);
+}
+
+.his-badge--cancelled {
+  background: rgba(217, 119, 6, 0.12);
+  color: var(--warn);
+}
+
+.his-badge--failed {
+  background: rgba(224, 90, 90, 0.12);
+  color: var(--danger);
+}
+
+.his-stats {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.his-stat {
+  min-width: 0;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--card);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.his-stat__label {
+  font-size: 11px;
+  color: var(--sub);
+}
+
+.his-stat__value {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--fg);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.his-stat__value--accent {
+  color: var(--accent);
+}
+
+.his-linkbox {
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--card);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.his-linkbox__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--sub);
+}
+
+.his-copy {
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 2px 6px;
+  border-radius: 5px;
+}
+
+.his-copy:hover {
+  background: var(--hover);
+}
+
+.his-link {
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--accent);
+  word-break: break-all;
+  user-select: text;
+  max-height: 66px;
+  overflow: auto;
+}
+
+.his-actions {
+  margin-top: auto;
+  padding-top: 4px;
+}

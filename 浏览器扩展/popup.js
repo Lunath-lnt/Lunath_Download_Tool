@@ -28,7 +28,16 @@ async function load() {
 }
 
 elEnabled.addEventListener("change", async () => {
-  await chrome.storage.local.set({ enabled: elEnabled.checked });
+  // 走 background 的 set-enabled：同时写 enabled + userDisabled 并立即刷新徽标，
+  // 直接写 storage 会漏掉“用户主动关闭”偏好，下一次 alarm 同步又被桌面端打开。
+  let ok = false;
+  try {
+    const r = await chrome.runtime.sendMessage({ type: "set-enabled", enabled: elEnabled.checked });
+    ok = !!(r && r.ok);
+  } catch (e) {
+    console.debug("[LunathDownloadTool] 切换接管失败:", e);
+  }
+  if (!ok) elEnabled.checked = !elEnabled.checked;
   await refreshStatus();
 });
 

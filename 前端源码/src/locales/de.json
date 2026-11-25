@@ -34,6 +34,7 @@
     "threadsTitle": "Download-Threads",
     "threadsAuto": "Automatisch",
     "threadsCount": "{{count}} Threads",
+    "threadsLabel": "Threads",
     "historyTitle": "Download-Verlauf",
     "historyClear": "Leeren",
     "historyCleared": "Verlauf geleert",
@@ -91,7 +92,8 @@
       "finishedAt": "Abgeschlossen",
       "saveDir": "Speicherort",
       "copied": "Kopiert",
-      "copyFailed": "Kopieren fehlgeschlagen"
+      "details": "Details",
+            "copyFailed": "Kopieren fehlgeschlagen"
     },
     "clipboardFound": "Download-Link in der Zwischenablage gefunden",
     "clipboardUse": "Diesen Link verwenden"
@@ -117,18 +119,14 @@
     "langAuto": "System folgen",
     "themeMode": "Dunkler Modus",
     "themeModeDesc": "Zwischen hellem und dunklem Design wechseln",
+    "popupDataModeTitle": "Downloadfenster-Daten",
+    "popupDataModeDesc": "Anzeige von Geschwindigkeit und Restzeit bei Pause",
+    "popupDataModeRealtime": "Echtzeit",
+    "popupDataModeLast": "Zuletzt angezeigt",
     "speedLimitTitle": "Geschwindigkeitslimit",
-    "speedLimitDesc": "Gilt für alle Downloads und ist jederzeit änderbar"
-  },
-  "speedLimit": {
-    "unlimited": "Unbegrenzt",
-    "k64": "64 KB/s",
-    "k128": "128 KB/s",
-    "k256": "256 KB/s",
-    "k512": "512 KB/s",
-    "m1": "1 MB/s",
-    "m2": "2 MB/s",
-    "m5": "5 MB/s",
-    "m10": "10 MB/s"
+    "speedLimitDesc": "Gilt für alle Downloads; beliebiger Wert, 0 = unbegrenzt",
+    "speedLimitUnitKb": "KB/s",
+    "speedLimitUnitMb": "MB/s",
+    "extensionDesc": "Die Erweiterung ist im Microsoft Edge Add-ons-Shop verfügbar. Über „Erweiterungsshop öffnen“ installieren, dann mit dem Übernahme-Schalter Browser-Downloads steuern."
   }
 }

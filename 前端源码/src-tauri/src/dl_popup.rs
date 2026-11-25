@@ -1,40 +1,55 @@
-//! 下载进度展示窗口。
+//! 下载进度展示窗口（NDM 式，独立窗口/任务）。
 //!
-//! 形态（设置里二选一，可关）：
-//! - popup：每个下载任务一个独立小窗（NDM 式），标题栏是文件名，
-//!   下面有状态/大小/速度/剩余时间/分段块进度条/暂停继续取消。
-//!   浏览器扩展交来的任务自动弹窗，主窗口保持不动。
-//! - off：不弹任何窗口，进度只在下载器页面看。
+//! 设计（v1.3.1 起，去掉窗口复用池的竞态）：
+//! - 应用启动预建 **1 个** 隐藏的下载窗（只给第一个任务用），页面挂载完成后
+//!   任务到来直接 show，窗口出现即有内容。
+//! - 之后每个任务一个独立窗口；关闭即销毁，不再把窗口改派给别的任务。
+//!   旧池化实现会因 reset/assign 竞态出现同任务 2~3 个窗、旧任务内容回灌、
+//!   以及关窗时其他窗口白屏。
+//! - 新窗在页面 ready 前保持隐藏（避免先闪一块纯白），ready 后由命令显示。
 //!
-//! 设置键（settings.json）：`accel_progress_mode` = "popup" | "off"（默认 popup）。
+//! 设置键（settings.json）：`accel_progress_mode` = "popup" | "off"。
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{LazyLock, Mutex};
 use tauri::Emitter;
 use tauri::Manager;
 
-/// 弹窗创建串行锁：快速连续建窗时 WebView2 环境存在竞争，可能造出「窗口壳在、
-/// 内容永远白屏」的僵尸窗（webview 初始化失败）。创建段互斥降低触发概率。
-static CREATE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
-
-/// 「已建窗但 webview 尚未回报任何打点」登记表：超时未回报视为初始化失败。
-struct PendingWin {
-    name: String,
-    url: String,
-    retries: u32,
-}
-static PENDING: LazyLock<Mutex<HashMap<String, PendingWin>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
 /// 全项目窗口共用的 WebView2 启动参数（与 tauri.conf.json 逐字一致）。
-/// 不一致会导致 WebView2 环境不匹配、窗口创建失败。
 pub const WINDOW_BROWSER_ARGS: &str = "--disable-features=MediaSessionService,HardwareMediaKeyHandling,msWebOOUI,msPdfOOUI,msSmartScreenProtection,msEdgeAutofill,msEdgeShopping,msEdgeWallet --autoplay-policy=no-user-gesture-required --disable-background-networking --disable-client-side-phishing-detection --disable-component-update --disable-default-apps --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-extensions --disable-sync";
 
-/// 弹窗级联偏移序号：递增计数器，避免窗口关闭后基准回退造成位置跳动
+/// 级联窗口序号（位置错开）。
 static POPUP_SEQ: AtomicU32 = AtomicU32::new(0);
 
-/// 进度展示模式读取（默认 popup）
+/// 窗口 label → 待领取的任务数据（页面挂载时查询）。
+static ASSIGN: LazyLock<Mutex<HashMap<String, PopupAssignment>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// 任务 id → 窗口 label（同一任务只开一个窗；空串 = 正在建窗）。
+static TASK_LABEL: LazyLock<Mutex<HashMap<String, String>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// 已回报页面脚本就绪的窗口 label。
+static READY: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// 预建但还没派任务的空闲窗口 label（一次性消费，不回收复用）。
+static IDLE: LazyLock<Mutex<Vec<String>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// 是否已经预建过空闲窗（失败可重试）。
+static PREWARM_DONE: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PopupAssignment {
+    pub task_id: String,
+    pub name: String,
+    pub url: String,
+    pub t0: i64,
+    pub dark: bool,
+    pub lang: String,
+}
+
 fn progress_mode(app: &tauri::AppHandle) -> String {
     match crate::settings::read_settings_value(app, "accel_progress_mode") {
         Some(serde_json::Value::String(s)) => match s.as_str() {
@@ -45,313 +60,365 @@ fn progress_mode(app: &tauri::AppHandle) -> String {
     }
 }
 
-/// 任务 ID → 窗口 label。任务 ID 是去重后的文件名（可能含非法字符），
-/// 统一 hash 成短标签，同一任务天然幂等（不会重复开窗）。
-fn popup_label(task_id: &str) -> String {
-    let mut hash: u64 = 0xcbf29ce484222325; // FNV-1a
-    for b in task_id.as_bytes() {
-        hash ^= *b as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    format!("dlpop-{:016x}", hash)
+fn should_show_popup(app: &tauri::AppHandle) -> bool {
+    progress_mode(app) == "popup"
 }
 
-/// 现在是否该弹窗：桥接来源的任务始终弹（用户不在主窗口前，
-/// 浏览器发起的下载需要一个独立窗口告诉他进度）；
-/// 界面手动加的任务只在主窗口不可见时才弹 —— 主窗口就在眼前时再叠一层只会挡界面。
-fn should_show_popup(app: &tauri::AppHandle, source: &str) -> bool {
-    source == "bridge" || {
-        app.get_webview_window("main")
-            .map(|w| !w.is_visible().unwrap_or(false) || w.is_minimized().unwrap_or(false))
-            .unwrap_or(false)
+pub fn prewarm_pool(app: &tauri::AppHandle) {
+    if !should_show_popup(app) {
+        return;
+    }
+    if PREWARM_DONE.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if let Err(e) = create_slot(app, true) {
+        PREWARM_DONE.store(false, Ordering::SeqCst);
+        log::warn!("[dl-popup] 预热窗口失败（下载时会按需创建）: {e}");
     }
 }
 
-/// 为新任务打开下载弹窗（幂等：同一任务只开一个，重复调用聚焦到已有窗口）
+fn next_label() -> String {
+    let idx = POPUP_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("dlpop-task-{idx}")
+}
+
+/// 建一个隐藏窗口；idle=true 时放入空闲列表供第一个任务直接使用。
+fn create_slot(app: &tauri::AppHandle, idle: bool) -> Result<String, String> {
+    use tauri::WebviewWindowBuilder;
+
+    let label = next_label();
+    let is_dark = popup_theme_dark(app);
+    let is_en = ui_is_en(app);
+    let query = format!(
+        "popup.html?warm=1&theme={}&lang={}",
+        if is_dark { "dark" } else { "light" },
+        if is_en { "en" } else { "zh" }
+    );
+
+    let builder = WebviewWindowBuilder::new(app, &label, tauri::WebviewUrl::App(query.into()))
+        .title("Lunath Download Tool")
+        .inner_size(480.0, 352.0)
+        .min_inner_size(460.0, 336.0)
+        .decorations(false)
+        .resizable(true)
+        .maximizable(false)
+        .skip_taskbar(false)
+        .visible(false)
+        .shadow(true)
+        .background_color(popup_bg(app))
+        .additional_browser_args(WINDOW_BROWSER_ARGS);
+
+    let win = builder.build().map_err(|e| e.to_string())?;
+    let destroyed_label = label.clone();
+    win.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::Destroyed) {
+            forget_label(&destroyed_label);
+        }
+    });
+
+    if idle {
+        IDLE.lock().unwrap().push(label.clone());
+    }
+
+    // 白屏看门狗：8 秒内页面没回报 ready → 销毁（不展示白板）。
+    let watchdog_app = app.clone();
+    let watchdog_label = label.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(8));
+        if READY.lock().unwrap().contains(&watchdog_label) {
+            return;
+        }
+        // 窗口已被用户关闭/取消（hide + 后台 destroy）或已被回收：不再报警。
+        if watchdog_app.get_webview_window(&watchdog_label).is_none() {
+            return;
+        }
+        log::warn!("[dl-popup] 窗口 8s 未就绪，销毁: {watchdog_label}");
+        if let Some(win) = watchdog_app.get_webview_window(&watchdog_label) {
+            let _ = win.destroy();
+        }
+        forget_label(&watchdog_label);
+    });
+
+    let _ = win.hide();
+    Ok(label)
+}
+
+/// 清理 label 的所有登记（窗口销毁时调用）。
+fn forget_label(label: &str) {
+    log::info!("[dl-popup] forget label={label}");
+    ASSIGN.lock().unwrap().remove(label);
+    READY.lock().unwrap().remove(label);
+    IDLE.lock().unwrap().retain(|l| l != label);
+    let mut map = TASK_LABEL.lock().unwrap();
+    map.retain(|_, v| v != label);
+}
+
+/// 取一个空闲/新窗口；空闲列表里的窗口可能已被看门狗销毁，跳过。
+fn take_window(app: &tauri::AppHandle) -> Result<String, String> {
+    loop {
+        let next = IDLE.lock().unwrap().pop();
+        match next {
+            Some(label) => {
+                if app.get_webview_window(&label).is_some() {
+                    return Ok(label);
+                }
+                forget_label(&label);
+            }
+            None => return create_slot(app, false),
+        }
+    }
+}
+
+/// 下载弹窗的位置：贴主窗口内容区，**永不覆盖左侧导航栏**。
+///
+/// 旧实现按屏幕绝对坐标 140 + idx*28 摆放，第一个弹窗正好压在侧边栏上；
+/// 用户点「设置/下载」时点到的其实是弹窗，表现成“下载时主界面完全点不动”。
+/// 这里以主窗口为基准：x 让出约 330 逻辑像素的侧边栏，y 让出标题栏；
+/// 再按当前显示器边界夹取，并在多窗时轻微级联。
+fn popup_position(app: &tauri::AppHandle, idx: u64) -> tauri::LogicalPosition<f64> {
+    let fallback = tauri::LogicalPosition::new(
+        140.0 + (idx % 8) as f64 * 28.0,
+        100.0 + (idx % 8) as f64 * 28.0,
+    );
+    let Some(main) = app.get_webview_window("main") else {
+        return fallback;
+    };
+    let Ok(pos) = main.outer_position() else {
+        return fallback;
+    };
+    if pos.x < -10_000 || pos.y < -10_000 {
+        return fallback;
+    }
+    let scale = main.scale_factor().unwrap_or(1.0);
+    let cascade = (idx % 6) as f64 * 26.0 * scale;
+    let mut x = pos.x as f64 + 330.0 * scale + cascade;
+    let mut y = pos.y as f64 + 64.0 * scale + cascade;
+    if let Ok(Some(monitor)) = main.current_monitor() {
+        let mp = monitor.position();
+        let ms = monitor.size();
+        let max_x = mp.x as f64 + ms.width as f64 - 496.0 * scale - 8.0;
+        let max_y = mp.y as f64 + ms.height as f64 - 372.0 * scale - 8.0;
+        x = x.max(mp.x as f64 + 8.0).min(max_x.max(mp.x as f64 + 8.0));
+        y = y.max(mp.y as f64 + 8.0).min(max_y.max(mp.y as f64 + 8.0));
+    }
+    tauri::LogicalPosition::new(x / scale, y / scale)
+}
+
+fn assign_task(
+    app: &tauri::AppHandle,
+    task_id: &str,
+    file_name: &str,
+    url: &str,
+    require_alive: bool,
+) -> Result<String, String> {
+    // 原子占位：同一任务并发 show 时只允许一个建窗。
+    {
+        let mut map = TASK_LABEL.lock().unwrap();
+        match map.get(task_id).cloned() {
+            Some(label) if !label.is_empty() => {
+                drop(map);
+                if let Some(win) = app.get_webview_window(&label) {
+                    let _ = win.show();
+                    let _ = win.unminimize();
+                }
+                return Ok(label);
+            }
+            Some(_) => return Ok(String::new()),
+            None => {
+                map.insert(task_id.to_string(), String::new());
+            }
+        }
+    }
+
+    let label = match take_window(app) {
+        Ok(l) => l,
+        Err(e) => {
+            let mut map = TASK_LABEL.lock().unwrap();
+            if map.get(task_id).map(|v| v.is_empty()).unwrap_or(false) {
+                map.remove(task_id);
+            }
+            return Err(e);
+        }
+    };
+
+    if require_alive && !crate::download_accelerator::task_alive(task_id) {
+        if let Some(win) = app.get_webview_window(&label) {
+            let _ = win.destroy();
+        }
+        forget_label(&label);
+        let mut map = TASK_LABEL.lock().unwrap();
+        if map.get(task_id).map(|v| v.is_empty()).unwrap_or(false) {
+            map.remove(task_id);
+        }
+        return Ok(String::new());
+    }
+
+    let assignment = PopupAssignment {
+        task_id: task_id.to_string(),
+        name: file_name.to_string(),
+        url: url.to_string(),
+        t0: now_ms(),
+        dark: popup_theme_dark(app),
+        lang: if ui_is_en(app) { "en" } else { "zh" }.to_string(),
+    };
+
+    log::info!(
+        "[dl-popup] assign label={} task={} t0={}",
+        label,
+        task_id,
+        assignment.t0
+    );
+    TASK_LABEL
+        .lock()
+        .unwrap()
+        .insert(task_id.to_string(), label.clone());
+    ASSIGN.lock().unwrap().insert(label.clone(), assignment.clone());
+
+    let win = app
+        .get_webview_window(&label)
+        .ok_or_else(|| format!("窗口 {label} 不存在"))?;
+    let _ = win.set_title(file_name);
+    let idx = POPUP_SEQ.load(Ordering::Relaxed) as u64;
+    let _ = win.set_position(popup_position(app, idx));
+    // 建窗/赋值期间任务被取消：立刻销毁，不给已取消任务留鬼窗。
+    if require_alive && !crate::download_accelerator::task_alive(task_id) {
+        let _ = win.destroy();
+        forget_label(&label);
+        let mut map = TASK_LABEL.lock().unwrap();
+        map.remove(task_id);
+        return Ok(String::new());
+    }
+    // 页面 ready 前保持隐藏；ready 命令会显示。
+    if READY.lock().unwrap().contains(&label) {
+        // 不抢焦点：下载窗只是进度展示，抢焦点会让主窗口第一次点击
+        // 只起到“激活窗口”的作用，用户感觉主界面卡住/切不动。
+        let _ = win.show();
+        let _ = win.unminimize();
+    }
+    // 不再广播 assign 事件：每个弹窗按自己的 label 轮询/查询任务，
+    // 避免同期多窗时“最后一个任务”串到所有窗口（同任务名双窗的根因）。
+    Ok(label)
+}
+
 pub fn show_task_popup(
     app: &tauri::AppHandle,
     task_id: &str,
     file_name: &str,
     url: &str,
-    source: &str,
+    _source: &str,
 ) {
-    let mode = progress_mode(app);
-    if mode == "off" {
+    if !should_show_popup(app) {
         return;
     }
-    if !should_show_popup(app, source) {
-        return;
-    }
-    if let Err(e) = ensure_popup_window(app, task_id, file_name, url, 0) {
-        log::warn!("[dl-popup] 打开下载弹窗失败: {}", e);
+    if let Err(e) = assign_task(app, task_id, file_name, url, true) {
+        log::warn!("[dl-popup] 打开下载弹窗失败: {e}");
     }
 }
 
-fn ensure_popup_window(
-    app: &tauri::AppHandle,
-    task_id: &str,
-    file_name: &str,
-    url: &str,
-    retries: u32,
-) -> Result<(), String> {
-    use tauri::{WebviewUrl, WebviewWindowBuilder};
-
-    let label = popup_label(task_id);
-    if let Some(win) = app.get_webview_window(&label) {
-        let _ = win.show();
-        let _ = win.unminimize();
-        let _ = win.set_focus();
-        return Ok(());
-    }
-
-    // t0：窗口创建时刻（epoch 毫秒）。弹窗页据此回报「窗口出现 → 内容可见」的耗时，
-    // 真机验证脚本直接读打点文件，不用靠外部工具掐表。
-    let t0 = now_ms();
-    // v1.2.0 修复：theme-mode 缺省或为 "system" 时也要跟随系统深色。
-    // 旧实现只认显式 "dark"，而绝大多数用户从没手动切过主题（settings.json 里
-    // 根本没有 theme-mode 键），Windows 深色模式下弹窗被判成 light——主窗黑、
-    // 弹窗白，正是用户投诉的"阴间拼贴"之一。判定收敛到 popup_theme_dark。
-    let is_dark = popup_theme_dark(app);
-    let is_en = crate::settings::read_settings_value(app, "ui_language")
-        .and_then(|v| v.as_str().map(|s| s.to_string()))
-        .map(|s| s == "en")
-        .unwrap_or(false);
-    // 独立轻量入口：popup.html 只加载 React + tauri api，不再等整套主界面产物。
-    let query = format!(
-        "popup.html?id={}&name={}&t0={}&theme={}&lang={}",
-        urlencoding::encode(task_id),
-        urlencoding::encode(file_name),
-        t0,
-        if is_dark { "dark" } else { "light" },
-        if is_en { "en" } else { "zh" }
-    );
-    // 骨架：不依赖主前端产物（i18n/主题那套要几百毫秒），WebView 首次绘制就有
-    // 文件名/来源/状态，窗口不再是白屏。弹窗页首帧把它移除。
-    let (label_url, label_status, label_size, status_text) = skeleton_labels(app);
-    let meta = serde_json::json!({
-        "id": task_id,
-        "name": file_name,
-        "url": url,
-        "labelUrl": label_url,
-        "labelStatus": label_status,
-        "labelSize": label_size,
-        "statusText": status_text,
-    });
-    let script = SKELETON_JS
-        .replace("__T0__", &t0.to_string())
-        .replace("__META__", &meta.to_string());
-    // 级联偏移用递增序号：窗口关掉后序号不回退，位置不会跳
-    let idx = POPUP_SEQ.fetch_add(1, Ordering::Relaxed) as f64;
-    let builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::App(query.into()))
-        .title(file_name)
-        .inner_size(460.0, 420.0)
-        .min_inner_size(410.0, 330.0)
-        .decorations(false)
-        .resizable(true)
-        .maximizable(false)
-        .skip_taskbar(false)
-        .shadow(true)
-        .background_color(popup_bg(app))
-        .initialization_script(script)
-        .additional_browser_args(WINDOW_BROWSER_ARGS);
-
-    let builder = if idx > 0.0 {
-        builder.position(160.0 + idx * 26.0, 120.0 + idx * 26.0)
-    } else {
-        builder.center()
-    };
-
-    let win = {
-        let _create = CREATE_LOCK.lock().unwrap();
-        builder.build().map_err(|e| e.to_string())?
-    };
-    let _ = win.set_size(tauri::PhysicalSize::new(580, 520));
-    let _ = win.show();
-    let _ = win.set_focus();
-
-    // 存活看门狗：弹窗页任何打点（骨架/挂载/绘制）都算 webview 活着。
-    // 8 秒无任何回报 → webview 初始化失败（白屏僵尸窗），销毁后重建一次。
-    {
-        PENDING.lock().unwrap().insert(
-            task_id.to_string(),
-            PendingWin { name: file_name.to_string(), url: url.to_string(), retries },
-        );
-    }
-    let app2 = app.clone();
-    let aid = task_id.to_string();
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(8));
-        let entry = PENDING.lock().unwrap().remove(&aid);
-        let Some(entry) = entry else { return; };
-        log::warn!("[dl-popup] webview 8s 未回报（白屏僵尸窗），销毁重建: {aid}");
-        if let Some(win) = app2.get_webview_window(&popup_label(&aid)) {
-            let _ = win.destroy();
-        }
-        if entry.retries == 0 {
-            if let Err(e) = ensure_popup_window(&app2, &aid, &entry.name, &entry.url, 1) {
-                log::warn!("[dl-popup] 重建失败: {e}");
-            }
-        }
-    });
-    // 不再短暂置顶 + 起线程 sleep：置顶切换会触发窗口管理器重排，是弹窗慢半拍的来源。
-    // show + focus 已足够让用户看到窗口，且无额外线程/延时。
-
-    Ok(())
-}
-
-/// 关闭某个任务的弹窗（任务被移除时由前端触发命令）
 pub fn close_task_popup(app: &tauri::AppHandle, task_id: &str) {
-    let label = popup_label(task_id);
-    if let Some(win) = app.get_webview_window(&label) {
-        let _ = win.close();
+    let label = TASK_LABEL.lock().unwrap().remove(task_id);
+    log::info!("[dl-popup] close task={} label={:?}", task_id, label);
+    if let Some(label) = label {
+        if label.is_empty() {
+            return;
+        }
+        ASSIGN.lock().unwrap().remove(&label);
+        READY.lock().unwrap().remove(&label);
+        // 先 hide 再异步 destroy：WebView2 的销毁在 Windows 上可能阻塞数百毫秒
+        // 到 1 秒（用户投诉“点取消后窗口 1 秒多才消失”）。hide 是即时的，
+        // 先把窗口从屏幕上拿走，真正的资源回收放到后台线程，命令立刻返回。
+        if let Some(win) = app.get_webview_window(&label) {
+            let _ = win.hide();
+        }
+        forget_label(&label);
+        let destroy_app = app.clone();
+        let destroy_label = label.clone();
+        std::thread::spawn(move || {
+            if let Some(win) = destroy_app.get_webview_window(&destroy_label) {
+                let _ = win.destroy();
+            }
+        });
+        log::info!("[dl-popup] 窗口已隐藏并转入后台销毁: {label} task={task_id}");
     }
 }
+
+/// 兼容旧调用（v1.3.0 的退出放行逻辑）；现在不拦截 CloseRequested。
+pub fn allow_popup_close() {}
 
 // ---------------------------------------------------------------------------
 // Tauri 命令
 // ---------------------------------------------------------------------------
 
-/// 手动打开某个任务的弹窗（下载器页「弹窗预览」按钮等场景）
 #[tauri::command]
-pub fn accel_popup_open(app: tauri::AppHandle, id: String, file_name: String) -> Result<(), String> {
-    let mode = progress_mode(&app);
-    if mode == "off" {
-        return Err("下载进度展示已设为「不展示」，请先在设置里开启".into());
-    }
-    // 手动开窗场景（下载器页预览按钮）只有 id 与文件名，来源留空
-    ensure_popup_window(&app, &id, &file_name, "", 0)
+pub fn accel_popup_assignment(label: String) -> Option<PopupAssignment> {
+    ASSIGN.lock().unwrap().get(&label).cloned()
 }
 
-/// 手动关闭某个任务的弹窗
+#[tauri::command]
+pub fn accel_popup_ready(app: tauri::AppHandle, label: String) {
+    READY.lock().unwrap().insert(label.clone());
+    if ASSIGN.lock().unwrap().contains_key(&label) {
+        if let Some(win) = app.get_webview_window(&label) {
+            let _ = win.show();
+            let _ = win.unminimize();
+        }
+    }
+}
+
+#[tauri::command]
+pub fn accel_popup_open(app: tauri::AppHandle, id: String, file_name: String) -> Result<(), String> {
+    if progress_mode(&app) == "off" {
+        return Err("下载进度展示已设为「不展示」，请先在设置里开启".into());
+    }
+    assign_task(&app, &id, &file_name, "", false).map(|_| ())
+}
+
 #[tauri::command]
 pub fn accel_popup_close(app: tauri::AppHandle, id: String) -> Result<(), String> {
     close_task_popup(&app, &id);
     Ok(())
 }
 
-/// 进度展示模式写入（前端设置卡调用；读侧在 progress_mode）
 #[tauri::command]
 pub fn accel_progress_mode_set(app: tauri::AppHandle, mode: String) -> Result<(), String> {
     if !matches!(mode.as_str(), "popup" | "off") {
         return Err(format!("未知模式: {}", mode));
     }
     crate::settings::save_settings_value(&app, "accel_progress_mode", serde_json::json!(mode));
+    if mode == "popup" {
+        prewarm_pool(&app);
+    }
     Ok(())
 }
 
-/// 弹窗骨架注入脚本（在页面任何脚本之前执行）。
-///
-/// 独立弹窗走的是主前端产物（含 i18n/主题等一整套初始化），首帧要等几百毫秒；
-/// 骨架让「窗口出现到看见任务信息」压缩到 WebView 首次绘制，随后由弹窗页首帧移除。
-/// 占位符：__T0__ 开窗时刻（epoch 毫秒）、__META__ 任务元信息。
-const SKELETON_JS: &str = r##"(function () {
-  try {
-    var T0 = __T0__;
-    var META = __META__;
-    window.__DLP = { t0: T0, skelMs: -1 };
-    function esc(s) {
-      return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
-        return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
-      });
-    }
-    function hostOf(u) {
-      try { return new URL(u).host; } catch (e) { return ""; }
-    }
-    function isDark() {
-      try { return localStorage.getItem("chakra-ui-color-mode") === "dark"; } catch (e) { return false; }
-    }
-    function paint() {
-      if (document.getElementById("dlp-skel")) return;
-      var dark = isDark();
-      var bg = dark ? "#1c1e24" : "#ffffff";
-      var fg = dark ? "#f2f4f8" : "#2d3748";
-      var sub = dark ? "#a0aec0" : "#718096";
-      var card = dark ? "rgba(255,255,255,0.04)" : "rgba(0,0,0,0.03)";
-      var line = dark ? "rgba(255,255,255,0.09)" : "rgba(0,0,0,0.08)";
-      var track = dark ? "#2a2d36" : "#edf2f7";
-      var accent = "#3B82F6";
-      var css =
-        "#dlp-skel{position:fixed;left:0;top:0;right:0;bottom:0;z-index:2147483647;background:" + bg +
-        ";color:" + fg + ";font:13px/1.5 'Segoe UI','Microsoft YaHei',system-ui,sans-serif;display:flex;flex-direction:column;user-select:none}" +
-        "#dlp-skel .tb{height:40px;display:flex;align-items:center;gap:8px;padding:0 12px;border-bottom:1px solid " + line + ";background:" + card + "}" +
-        "#dlp-skel .nm{font-weight:600;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}" +
-        "#dlp-skel .bd{flex:1;padding:16px;box-sizing:border-box}" +
-        "#dlp-skel .row{background:" + card + ";border-radius:10px;padding:12px;display:flex;flex-direction:column;gap:8px;box-sizing:border-box}" +
-        "#dlp-skel .l{display:flex;justify-content:space-between;gap:10px}" +
-        "#dlp-skel .l span{color:" + sub + ";min-width:104px;flex-shrink:0}" +
-        "#dlp-skel .l b{font-weight:500;color:" + fg + ";overflow:hidden;text-overflow:ellipsis;white-space:nowrap}" +
-        "#dlp-skel .bar{height:16px;border-radius:6px;background:" + track + ";overflow:hidden;margin-top:14px}" +
-        "#dlp-skel .bar i{display:block;height:100%;width:30%;background:linear-gradient(90deg," + accent + "88," + accent + ");animation:dlp 1.2s ease-in-out infinite}" +
-        "@keyframes dlp{0%{transform:translateX(-110%)}100%{transform:translateX(340%)}}";
-      var st = document.createElement("style");
-      st.textContent = css;
-      (document.head || document.documentElement).appendChild(st);
-      var d = document.createElement("div");
-      d.id = "dlp-skel";
-      d.setAttribute("aria-hidden", "true");
-      d.innerHTML =
-        '<div class="tb"><div class="nm">' + esc(META.name) + "</div></div>" +
-        '<div class="bd"><div class="row">' +
-        '<div class="l"><span>' + esc(META.labelUrl) + "</span><b>" + esc(hostOf(META.url)) + "</b></div>" +
-        '<div class="l"><span>' + esc(META.labelStatus) + "</span><b style=\"color:" + accent + "\">" + esc(META.statusText) + "</b></div>" +
-        '<div class="l"><span>' + esc(META.labelSize) + "</span><b>&mdash;</b></div>" +
-        "</div><div class=\"bar\"><i></i></div></div>";
-      document.body.appendChild(d);
-      window.__DLP.skelMs = Date.now() - T0;
-      reportSkel(window.__DLP.skelMs);
-    }
-    // 把「窗口创建 -> 骨架可见」的毫秒数回报后端打点（IPC 可能还没就绪，轮询重试）
-    function reportSkel(ms) {
-      var tries = 0;
-      function attempt() {
-        try {
-          var inv = window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke;
-          if (inv) {
-            inv("accel_popup_timing", { id: META.id, phase: "skeleton", ms: ms }).catch(function () {});
-            return;
-          }
-        } catch (e) {}
-        if (++tries < 80) { setTimeout(attempt, 50); }
-      }
-      attempt();
-    }
-    function whenBody() {
-      if (document.body) { paint(); return; }
-      var mo = new MutationObserver(function () {
-        if (document.body) { mo.disconnect(); paint(); }
-      });
-      try { mo.observe(document.documentElement, { childList: true, subtree: true }); } catch (e) {}
-      var n = 0;
-      var iv = setInterval(function () {
-        if (document.body) { clearInterval(iv); paint(); }
-        else if (++n > 100) { clearInterval(iv); }
-      }, 30);
-    }
-    if (document.readyState === "loading") { whenBody(); } else { paint(); }
-    // 兜底：页面异常时不让骨架一直盖着（正常路径由页面首帧移除）
-    setTimeout(function () {
-      var el = document.getElementById("dlp-skel");
-      if (el) { el.parentNode.removeChild(el); }
-    }, 12000);
-  } catch (e) {}
-})();"##;
-
-/// 弹窗骨架用的界面文案（跟随设置里的界面语言）。
-fn skeleton_labels(app: &tauri::AppHandle) -> (&'static str, &'static str, &'static str, &'static str) {
-    let en = crate::settings::read_settings_value(app, "ui_language")
-        .and_then(|v| v.as_str().map(|s| s.to_string()))
-        .map(|s| s == "en")
-        .unwrap_or(false);
-    if en {
-        ("Link", "Status", "Size", "Preparing\u{2026}")
-    } else {
-        ("\u{94FE}\u{63A5}", "\u{72B6}\u{6001}", "\u{5927}\u{5C0F}", "\u{6B63}\u{5728}\u{51C6}\u{5907}\u{2026}")
+#[tauri::command]
+pub fn accel_popup_timing(id: String, phase: String, ms: f64) {
+    let at = now_ms();
+    log::info!("[popup-timing] task={id} phase={phase} ms={ms:.1} at={at}");
+    let path = std::env::temp_dir().join("lunath-popup-timing.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        use std::io::Write;
+        let _ = writeln!(f, "{} {} {:.1} {}", id, phase, ms, at);
     }
 }
 
-/// 弹窗首帧底色：读设置里的主题模式，避免深色主题下先闪一下白。
-/// 判定与 ensure_popup_window 共用 popup_theme_dark（含 system 跟随）。
-fn popup_bg(app: &tauri::AppHandle) -> tauri::window::Color {
+pub fn emit_task_removed(app: &tauri::AppHandle, id: &str) {
+    let _ = app.emit("accel-task-removed", id);
+    close_task_popup(app, id);
+}
+
+fn ui_is_en(app: &tauri::AppHandle) -> bool {
+    crate::settings::read_settings_value(app, "ui_language")
+        .and_then(|v| v.as_str().map(|s| s.to_string()))
+        .map(|s| s == "en")
+        .unwrap_or(false)
+}
+
+pub(crate) fn popup_bg(app: &tauri::AppHandle) -> tauri::window::Color {
     if popup_theme_dark(app) {
         tauri::window::Color(28, 30, 36, 255)
     } else {
@@ -359,8 +426,7 @@ fn popup_bg(app: &tauri::AppHandle) -> tauri::window::Color {
     }
 }
 
-/// 弹窗应否按深色渲染：显式 dark/light 优先，"system" 或未设置时跟随系统。
-fn popup_theme_dark(app: &tauri::AppHandle) -> bool {
+pub(crate) fn popup_theme_dark(app: &tauri::AppHandle) -> bool {
     match crate::settings::read_settings_value(app, "theme-mode")
         .and_then(|v| v.as_str().map(|s| s.to_string()))
         .as_deref()
@@ -371,7 +437,6 @@ fn popup_theme_dark(app: &tauri::AppHandle) -> bool {
     }
 }
 
-/// 当前 Unix 毫秒时间戳。
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -379,8 +444,6 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// 系统是否处于深色模式（HKCU\...\Themes\Personalize\AppsUseLightTheme == 0）。
-/// 读不到（异常/非 Windows）按浅色处理。
 #[cfg(windows)]
 fn system_prefers_dark() -> bool {
     use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
@@ -398,29 +461,4 @@ fn system_prefers_dark() -> bool {
 #[cfg(not(windows))]
 fn system_prefers_dark() -> bool {
     false
-}
-
-/// 弹窗加载耗时打点（真机验证用）：前端把「窗口创建 → 各阶段」的毫秒数回报，
-/// 这里同时写普通日志与 %TEMP%/lunath-popup-timing.log，便于自动化脚本直接读取。
-#[tauri::command]
-pub fn accel_popup_timing(id: String, phase: String, ms: f64) {
-    // 任何打点都代表 webview 已在执行脚本，解除白屏看门狗。
-    PENDING.lock().unwrap().remove(&id);
-    let at = now_ms();
-    log::info!("[popup-timing] task={id} phase={phase} ms={ms:.1} at={at}");
-    let path = std::env::temp_dir().join("lunath-popup-timing.log");
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
-        use std::io::Write;
-        // at 与 ms 一起写出：at-ms 即窗口创建时刻，可与提交下载的墙钟时间对齐
-        let _ = writeln!(f, "{} {} {:.1} {}", id, phase, ms, at);
-    }
-}
-
-/// 任务移除广播（弹窗页据此关闭自己）
-pub fn emit_task_removed<R: tauri::Runtime>(app: &tauri::AppHandle<R>, id: &str) {
-    let _ = app.emit("accel-task-removed", id);
 }

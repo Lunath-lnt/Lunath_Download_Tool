@@ -1,86 +1,138 @@
+/**
+ * 下载任务弹窗。
+ *
+ * 视觉沿用主界面：浅色卡片、圆角、蓝色强调、细标题栏。
+ * 版面按 NDM 的紧凑窗口尺寸（480×320）收：一行一个字段、进度条、分段条、
+ * 居中的暂停/取消。不抄 NDM 的经典灰控件。
+ *
+ * 窗口由 Rust 侧预热池创建并隐藏；本组件挂载时先回报 ready，然后通过
+ * `accel-popup-assign` 事件或 `accel_popup_assignment` 命令领取任务。
+ */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { useSmoothedTasks } from "@/lib/accel-shared";
+import { loadSetting } from "@/lib/settings-persist";
+import {
+  STATUS_COMPLETED,
+  STATUS_DOWNLOADING,
+  STATUS_ERROR,
+  STATUS_FINALIZING,
+  STATUS_PAUSED,
+  STATUS_PENDING,
+  STATUS_PREPARING,
+  buildSegmentBuckets,
+  fileNameForDisplay,
+  useAccelTasks,
+  useSmoothedTasks,
+  type AccelTask,
+} from "@/lib/accel-shared";
+import "./popup.css";
 
-interface Segment {
-  index: number;
-  startByte: number;
-  endByte: number;
-  downloadedBytes: number;
-}
-
-interface Task {
-  id: string;
+interface Assignment {
+  taskId: string;
+  name: string;
   url: string;
-  fileName: string;
-  saveDir: string;
-  totalBytes: number;
-  downloadedBytes: number;
-  speedBps: number;
-  status: number;
-  errorMessage: string;
-  segments: Segment[];
+  t0: number;
+  dark: boolean;
+  lang: "zh" | "en";
 }
 
-const STATUS_DOWNLOADING = 1;
-const STATUS_PAUSED = 2;
-const STATUS_COMPLETED = 3;
-const STATUS_ERROR = 4;
-const STATUS_PREPARING = 5;
+type Tab = "download" | "options" | "connections";
 
 const T = {
   zh: {
+    tabDownload: "下载",
+    tabOptions: "选项",
+    tabConnections: "连接数",
     link: "链接",
     status: "状态",
-    size: "大小",
-    speed: "速度",
+    size: "文件大小",
+    downloaded: "已下载",
+    speed: "带宽",
     eta: "剩余时间",
-    segments: "分段",
-    downloading: "下载中",
+    threads: "线程",
+    currentConns: "当前连接",
+    segmentsLabel: "分段",
+    saveDir: "保存位置",
+    fileName: "文件名",
+    afterDone: "完成后窗口",
+    keepOpen: "保留窗口",
+    autoClose: "自动关闭",
+    progressWindow: "进度窗口",
+    independent: "独立窗口",
+    optionsHint: "下载位置与完成后行为可在下载器「设置 → 下载」中修改。",
+    connHint: "线程数在主界面选择，下载期间固定；实际并发不会超过所选线程。",
+    downloading: "下载中…",
+    merging: "合并中…",
     completed: "已完成",
-    failed: "失败",
-    preparing: "准备中",
+    failed: "下载失败",
+    preparing: "准备中…",
     paused: "已暂停",
+    pending: "等待中…",
     unknown: "大小未知",
+    auto: "自动",
     pause: "暂停",
     resume: "继续",
     retry: "重试",
-    openFile: "打开文件",
-    openFolder: "打开所在目录",
     cancel: "取消",
     close: "关闭",
-    gone: "任务已结束或不存在",
+    openFile: "打开文件",
+    openFolder: "打开目录",
     failedAction: "操作失败",
+    sec: "秒",
+    segments: "Segments : {n}",
+    speedUnit: "MB/秒",
+    speedUnitKb: "KB/秒",
   },
   en: {
+    tabDownload: "Download",
+    tabOptions: "Options",
+    tabConnections: "Connections",
     link: "URL",
     status: "Status",
-    size: "Size",
+    size: "File size",
+    downloaded: "Downloaded",
     speed: "Speed",
     eta: "Time left",
-    segments: "Segments",
-    downloading: "Downloading",
+    threads: "Threads",
+    currentConns: "Connections",
+    segmentsLabel: "Segments",
+    saveDir: "Save to",
+    fileName: "File name",
+    afterDone: "After finish",
+    keepOpen: "Keep window",
+    autoClose: "Close window",
+    progressWindow: "Progress",
+    independent: "Separate window",
+    optionsHint: "Save folder and post-download behavior live in Settings → Download.",
+    connHint: "Thread count is chosen on the main page and stays fixed for this task.",
+    downloading: "Downloading…",
+    merging: "Finalizing…",
     completed: "Completed",
     failed: "Failed",
-    preparing: "Preparing",
+    preparing: "Preparing…",
     paused: "Paused",
+    pending: "Waiting…",
     unknown: "size unknown",
+    auto: "Auto",
     pause: "Pause",
     resume: "Resume",
     retry: "Retry",
-    openFile: "Open file",
-    openFolder: "Show in folder",
     cancel: "Cancel",
     close: "Close",
-    gone: "Task finished or no longer exists",
+    openFile: "Open file",
+    openFolder: "Show in folder",
     failedAction: "Action failed",
+    sec: "s",
+    segments: "Segments : {n}",
+    speedUnit: "MB/s",
+    speedUnitKb: "KB/s",
   },
 };
 
-function formatBytes(n: number): string {
-  if (!n || n <= 0) return "0 B";
+/** NDM 风格的容量格式：MB 三位小数，1 MB = 1024 KB。 */
+function formatSizeNDM(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return "0 B";
   const units = ["B", "KB", "MB", "GB", "TB"];
   let v = n;
   let i = 0;
@@ -88,188 +140,312 @@ function formatBytes(n: number): string {
     v /= 1024;
     i++;
   }
-  return `${v >= 100 || i === 0 ? Math.round(v) : v.toFixed(1)} ${units[i]}`;
+  if (i === 0) return `${Math.round(v)} B`;
+  return `${v.toFixed(3)} ${units[i]}`;
 }
 
-function formatSpeed(bps: number): string {
-  return bps > 0 ? `${formatBytes(bps)}/s` : "0 KB/s";
+/**
+ * 速度按 SI 十进制 MB/秒，保留三位小数（NDM 的 "159.446 MB/sec" 同款精度；
+ * 文件大小仍按 MiB 展示）。中文界面用「MB/秒」，不夹英文 MB/s。
+ */
+function formatSpeedNDM(bps: number, lang: "zh" | "en"): string {
+  if (!bps || bps <= 0 || !Number.isFinite(bps)) return "--";
+  const unit = lang === "zh" ? "MB/秒" : "MB/s";
+  const kbUnit = lang === "zh" ? "KB/秒" : "KB/s";
+  if (bps >= 1_000_000) return `${(bps / 1_000_000).toFixed(3)} ${unit}`;
+  if (bps >= 1_000) return `${(bps / 1_000).toFixed(1)} ${kbUnit}`;
+  return `${Math.round(bps)} B/s`;
 }
 
-function formatEta(sec: number): string {
+function formatEta(sec: number, lang: "zh" | "en"): string {
   if (!Number.isFinite(sec) || sec <= 0) return "--";
   const s = Math.round(sec);
+  if (s <= 120) return `${s} ${lang === "zh" ? T.zh.sec : T.en.sec}`;
   const h = Math.floor(s / 3600);
   const m = Math.floor((s % 3600) / 60);
   const rest = s % 60;
   if (h > 0) return `${h}:${String(m).padStart(2, "0")}:${String(rest).padStart(2, "0")}`;
-  if (m > 0) return `${m}:${String(rest).padStart(2, "0")}`;
-  return `0:${String(rest).padStart(2, "0")}`;
+  return `${m}:${String(rest).padStart(2, "0")}`;
 }
 
-function summarizeUrl(raw: string): string {
-  if (!raw) return "";
-  try {
-    const u = new URL(raw);
-    const last = u.pathname.split("/").filter(Boolean).pop();
-    return last ? `${u.host}/…/${last}` : u.host;
-  } catch {
-    return raw;
-  }
-}
-
-function readAccent(): { accent: string; hover: string } {
-  let accent = "#3B82F6";
-  let hoverAlpha = 0.22;
-  try {
-    const saved = localStorage.getItem("theme-primary-color");
-    if (saved && /^#[0-9a-f]{6}$/i.test(saved)) accent = saved;
-    const h = Number(localStorage.getItem("theme-hover-opacity"));
-    if (Number.isFinite(h) && h > 0 && h <= 1) hoverAlpha = h;
-  } catch {
-    // localStorage 不可用时用默认色
-  }
-  const r = parseInt(accent.slice(1, 3), 16);
-  const g = parseInt(accent.slice(3, 5), 16);
-  const b = parseInt(accent.slice(5, 7), 16);
-  return { accent, hover: `rgba(${r},${g},${b},${hoverAlpha})` };
-}
 
 function joinPath(dir: string, name: string): string {
   const sep = dir.includes("/") && !dir.includes("\\") ? "/" : "\\";
   return dir.endsWith(sep) ? dir + name : dir + sep + name;
 }
 
-export function PopupApp() {
-  const params = useMemo(() => new URLSearchParams(window.location.search), []);
-  const taskId = params.get("id") || "";
-  const nameFromUrl = params.get("name") || "";
-  const dark = params.get("theme") === "dark";
-  const lang = params.get("lang") === "en" ? "en" : "zh";
-  const t0 = Number(params.get("t0") || 0) || 0;
-  const L = T[lang];
+function applyTheme(dark: boolean) {
+  document.body.classList.toggle("dark", dark);
+  document.documentElement.style.colorScheme = dark ? "dark" : "light";
+}
 
-  const [rawTask, setTask] = useState<Task | null>(null);
-  // rAF 逐帧平滑（与任务弹窗同一实现）：后端约 200ms 一帧，直接画会一段一段跳。
-  // 下游一律用 task（平滑快照，status/url 等非数值字段原样透传）。
-  const smoothed = useSmoothedTasks(rawTask ? { [rawTask.id]: rawTask } : {});
-  const task = smoothed[taskId] ?? rawTask;
-  const [ready, setReady] = useState(false);
-  const [keepOpen, setKeepOpen] = useState(true);
+/** 外层：领取任务数据（预热窗已挂载，事件可能早于监听）。 */
+export function PopupApp() {
+  const [assignment, setAssignment] = useState<Assignment | null>(null);
+  const label = useMemo(() => getCurrentWindow().label, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    let timer = 0;
+
+    // 每 80ms 按【自己的窗口 label】查询一次任务。不用全局事件：
+    // 多窗并发时事件会串到所有窗口（两个窗显示同一个任务名），
+    // 按 label 查询是物理隔离的。
+    const tick = async () => {
+      if (cancelled) return;
+      await invoke("accel_popup_ready", { label }).catch(() => {});
+      const a = await invoke<Assignment | null>("accel_popup_assignment", { label }).catch(
+        () => null,
+      );
+      if (cancelled) return;
+      if (a) {
+        applyTheme(a.dark);
+        setAssignment(a);
+        return;
+      }
+      timer = window.setTimeout(() => void tick(), 80);
+    };
+    void tick();
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [label]);
+
+  if (!assignment) {
+    // 窗口在分配任务前保持隐藏；万一被提前显示，也给出品牌加载态而不是白板。
+    const lang = new URLSearchParams(window.location.search).get("lang") === "en" ? "en" : "zh";
+    return (
+      <div className="dlp dlp--idle">
+        <div className="dlp-title">
+          <span className="dlp-title__icon">
+            <img src="/icon.png" alt="" width={16} height={16} draggable={false} />
+          </span>
+          <span className="dlp-title__name">Lunath Download Tool</span>
+        </div>
+        <div className="dlp-idle-body">
+          <span className="dlp-spinner" />
+          <span>{lang === "en" ? "Preparing…" : "正在准备…"}</span>
+        </div>
+      </div>
+    );
+  }
+  return <TaskScreen key={assignment.taskId + ":" + assignment.t0} a={assignment} />;
+}
+
+function TaskScreen({ a }: { a: Assignment }) {
+  const L = T[a.lang] ?? T.zh;
+  const taskId = a.taskId;
+  const win = useMemo(() => getCurrentWindow(), []);
+  const [tab, setTab] = useState<Tab>("download");
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState("");
-  const removedRef = useRef(false);
+  const [keepOpen, setKeepOpen] = useState(true);
+  // 暂停时数据显示方式：realtime = 显示 --；last = 冻结暂停前一刻的速度/ETA。
+  const [dataMode, setDataMode] = useState<"realtime" | "last">("realtime");
+  const lastActiveRef = useRef<{ speedBps: number; downloadedBytes: number; totalBytes: number } | null>(
+    null,
+  );
   const timingSent = useRef(false);
+  const closedRef = useRef(false);
+  // 保留最后一个多段布局：完成帧只带一个"整文件"占位段，直接用会把
+  // 分段条画成 1 格（用户会以为线程数丢了）。
+  const lastSegsRef = useRef<{ index: number; startByte: number; endByte: number; downloadedBytes: number }[]>([]);
 
-  const win = useMemo(() => getCurrentWindow(), []);
-  const { accent, hover } = useMemo(readAccent, []);
+  const { task, ready } = useAccelTasks(taskId);
+  const smoothed = useSmoothedTasks(task ? { [taskId]: task } : {});
+  const t: AccelTask | undefined = smoothed[taskId] ?? task;
 
-  // 撤掉后端注入的骨架 + 记录耗时。骨架必须在首帧后移除，否则会盖住完成态
-  // （v1.1 初版漏了这一步，实测弹窗上半截一直显示"正在准备…"）。
   useEffect(() => {
-    if (t0) {
-      void invoke("accel_popup_timing", { id: taskId, phase: "bundle", ms: Date.now() - t0 }).catch(() => {});
-      void invoke("accel_popup_timing", { id: taskId, phase: "mount", ms: Date.now() - t0 }).catch(() => {});
-    }
+    applyTheme(a.dark);
+    void invoke("accel_popup_timing", {
+      id: taskId,
+      phase: "assign",
+      ms: Math.max(0, Date.now() - a.t0),
+    }).catch(() => {});
     const raf = requestAnimationFrame(() =>
       requestAnimationFrame(() => {
-        document.getElementById("dlp-skel")?.remove();
-        if (t0) {
-          void invoke("accel_popup_timing", { id: taskId, phase: "paint", ms: Date.now() - t0 }).catch(() => {});
-        }
+        void invoke("accel_popup_timing", {
+          id: taskId,
+          phase: "paint",
+          ms: Math.max(0, Date.now() - a.t0),
+        }).catch(() => {});
       }),
     );
     return () => cancelAnimationFrame(raf);
-  }, [t0, taskId]);
+  }, [a.dark, a.t0, taskId]);
 
   useEffect(() => {
-    if (!t0 || !task || timingSent.current) return;
+    if (!t || timingSent.current) return;
     timingSent.current = true;
-    requestAnimationFrame(() =>
-      requestAnimationFrame(() => {
-        void invoke("accel_popup_timing", { id: taskId, phase: "content", ms: Date.now() - t0 }).catch(() => {});
-      }),
-    );
-  }, [t0, taskId, task]);
-
-  const closeWin = useCallback(() => {
-    void win.hide();
-    void win.close();
-  }, [win]);
+    void invoke("accel_popup_timing", {
+      id: taskId,
+      phase: "content",
+      ms: Math.max(0, Date.now() - a.t0),
+    }).catch(() => {});
+  }, [a.t0, taskId, t]);
 
   useEffect(() => {
     void invoke<boolean>("get_keep_open_after_download")
       .then((v) => setKeepOpen(v !== false))
       .catch(() => {});
+    void loadSetting<string>("accel_popup_data_mode")
+      .then((v) => {
+        if (v === "last") setDataMode("last");
+      })
+      .catch(() => {});
   }, []);
 
-  useEffect(() => {
-    let unlistenProgress: UnlistenFn | null = null;
-    let unlistenRemoved: UnlistenFn | null = null;
-    let cancelled = false;
-
-    (async () => {
-      unlistenProgress = await listen<Task>("accel-progress", (e) => {
-        if (e.payload.id === taskId) setTask(e.payload);
-      });
-      if (cancelled) {
-        unlistenProgress();
-        return;
-      }
-      unlistenRemoved = await listen<string>("accel-task-removed", (e) => {
-        if (e.payload === taskId) {
-          removedRef.current = true;
-          setTask(null);
-        }
-      });
-      if (cancelled) return;
-      const list = await invoke<Task[] | null>("accel_list").catch(() => null);
-      if (cancelled) return;
-      if (Array.isArray(list)) {
-        const hit = list.find((t) => t.id === taskId);
-        if (hit) setTask(hit);
-      }
-      setReady(true);
-    })().catch(() => {
-      if (!cancelled) setReady(true);
-    });
-
-    return () => {
-      cancelled = true;
-      unlistenProgress?.();
-      unlistenRemoved?.();
-    };
-  }, [taskId]);
-
-  const removed = Boolean(taskId) && ready && !task;
+  const pct =
+    t?.status === STATUS_COMPLETED
+      ? 100
+      : t && t.totalBytes > 0
+        ? Math.min(100, (t.downloadedBytes / t.totalBytes) * 100)
+        : 0;
+  const active = t?.status === STATUS_DOWNLOADING;
+  const status = t?.status ?? STATUS_PREPARING;
+  const segs = t?.segments ?? [];
+  const maxThreads = t?.maxSegments && t.maxSegments > 0 ? t.maxSegments : 0;
+  const conns = t?.activeConns ?? 0;
 
   useEffect(() => {
-    if (!removed) return;
-    const timer = window.setTimeout(closeWin, 900);
+    if (active && t && t.speedBps > 0) {
+      lastActiveRef.current = {
+        speedBps: t.speedBps,
+        downloadedBytes: t.downloadedBytes,
+        totalBytes: t.totalBytes,
+      };
+    }
+  }, [active, t?.speedBps, t?.downloadedBytes, t?.totalBytes]);
+  // 速度读数指数平滑（时间常数 0.8s，与主窗口同口径）：后端 800ms 窗口
+  // 本身就在抖，26 条连接每段收尾时读数还会掉一截，直接上屏就是数字乱跳。
+  const [smoothSpeed, setSmoothSpeed] = useState(0);
+  const speedEmaRef = useRef<{ v: number; at: number } | null>(null);
+  useEffect(() => {
+    const raw = t?.speedBps ?? 0;
+    if (!active || raw <= 0) {
+      speedEmaRef.current = null;
+      setSmoothSpeed(0);
+      return;
+    }
+    const now = Date.now();
+    const s = speedEmaRef.current;
+    if (!s) {
+      speedEmaRef.current = { v: raw, at: now };
+      setSmoothSpeed(raw);
+      return;
+    }
+    const dt = Math.max(0.05, (now - s.at) / 1000);
+    const v = s.v + (raw - s.v) * (1 - Math.exp(-dt / 0.8));
+    speedEmaRef.current = { v, at: now };
+    setSmoothSpeed(Math.round(v));
+  }, [active, t?.speedBps]);
+  useEffect(() => {
+    if (segs.length > 1) lastSegsRef.current = segs;
+  }, [segs]);
+  const displaySegs =
+    (status === STATUS_COMPLETED || status === STATUS_FINALIZING) &&
+    segs.length <= 1 &&
+    lastSegsRef.current.length > 1
+      ? lastSegsRef.current
+      : segs;
+
+  const closeSelf = useCallback(() => {
+    if (closedRef.current) return;
+    closedRef.current = true;
+    // 埋点：区分「用户点关闭」「任务结束自动关」「任务被移除」三条路径，
+    // 排查弹窗提前消失时不用靠猜。
+    void invoke("accel_popup_timing", {
+      id: taskId,
+      phase: "close-request",
+      ms: Math.max(0, Date.now() - a.t0),
+    }).catch(() => {});
+    // 先隐藏，关窗命令只负责后台回收 WebView2。用户点取消/关闭时窗口必须
+    // 在同一帧内消失，不能等 Rust 侧的 destroy 走完（Windows 上可达数百毫秒）。
+    void getCurrentWindow().hide().catch(() => {});
+    void invoke("accel_popup_close", { id: taskId }).catch(() => {});
+  }, [a.t0, taskId]);
+
+  useEffect(() => {
+    if (ready && !task) closeSelf();
+  }, [ready, task, closeSelf]);
+
+  useEffect(() => {
+    if (status !== STATUS_COMPLETED || keepOpen) return;
+    const timer = window.setTimeout(closeSelf, 500);
     return () => window.clearTimeout(timer);
-  }, [removed, closeWin]);
+  }, [status, keepOpen, closeSelf]);
 
-  // 任务 id 缺失（URL 参数丢失）→ 立即关窗，杜绝空白僵尸窗。
-  useEffect(() => {
-    if (taskId) return;
-    closeWin();
-  }, [taskId, closeWin]);
+  const statusText = (() => {
+    switch (status) {
+      case STATUS_DOWNLOADING:
+        return L.downloading;
+      case STATUS_COMPLETED:
+        return L.completed;
+      case STATUS_FINALIZING:
+        return L.merging;
+      case STATUS_ERROR:
+        return L.failed;
+      case STATUS_PAUSED:
+        return L.paused;
+      case STATUS_PENDING:
+        return L.pending;
+      default:
+        return L.preparing;
+    }
+  })();
 
-  // 兜底：12 秒仍未加载到任何任务（查询挂死等异常）→ 关窗，不给用户看白板。
-  const taskRef = useRef<Task | null>(null);
-  taskRef.current = task;
-  useEffect(() => {
-    const timer = window.setTimeout(() => {
-      if (!taskRef.current) closeWin();
-    }, 12000);
-    return () => window.clearTimeout(timer);
-  }, [closeWin]);
+  const statusClass =
+    status === STATUS_ERROR
+      ? "dlp-val--danger"
+      : status === STATUS_COMPLETED
+        ? "dlp-val--ok"
+        : status === STATUS_PAUSED || status === STATUS_FINALIZING
+          ? "dlp-val--warn"
+          : "dlp-val--accent";
 
+  // 窗口标题 = 正在下载的文件名（用户要求：链接下载的是哪个文件，窗口就叫哪个名）。
+  // 百分比单独放在自绘标题栏的蓝色小徽章里，不挤占文件名。
+  const title = t?.fileName || a.name;
   useEffect(() => {
-    if (task?.status !== STATUS_COMPLETED) return;
-    if (keepOpen) return;
-    const timer = window.setTimeout(closeWin, 250);
-    return () => window.clearTimeout(timer);
-  }, [task?.status, keepOpen, closeWin]);
+    void win.setTitle(title).catch(() => {});
+  }, [title, win]);
+
+  const pctChip =
+    status === STATUS_PREPARING || !t
+      ? "--"
+      : status === STATUS_FINALIZING
+        ? "100%"
+        : `${pct.toFixed(0)}%`;
+  const totalText = t && t.totalBytes > 0 ? formatSizeNDM(t.totalBytes) : L.unknown;
+  const downloadedText = t
+    ? `${formatSizeNDM(t.downloadedBytes)}  ( ${pct.toFixed(2)} % )`
+    : "—";
+  // 「最后显示」：暂停后冻结暂停前一刻的速度，并按当前剩余字节算 ETA。
+  const frozen = status === STATUS_PAUSED && dataMode === "last" ? lastActiveRef.current : null;
+  const liveSpeed = active ? smoothSpeed : 0;
+  const speedText = active && liveSpeed > 0
+    ? formatSpeedNDM(liveSpeed, a.lang)
+    : frozen
+      ? formatSpeedNDM(frozen.speedBps, a.lang)
+      : "--";
+  const etaText =
+    active && t && liveSpeed > 0 && t.totalBytes > t.downloadedBytes
+      ? formatEta((t.totalBytes - t.downloadedBytes) / liveSpeed, a.lang)
+      : frozen && frozen.speedBps > 0 && t && t.totalBytes > t.downloadedBytes
+        ? formatEta((t.totalBytes - t.downloadedBytes) / frozen.speedBps, a.lang)
+        : "--";
+  const threadText = maxThreads > 0 ? `${maxThreads}` : `${L.auto} (${conns})`;
+  // NDM 的 Segments 显示的是并发连接数；手选 24 就画 24 格，绝不把内部
+  // 2N 个工作段（48）露成条形码，也不让“设置 24、显示 64”再次出现。
+  const segCount = Math.max(1, maxThreads || conns || displaySegs.length || 1);
+  const buckets = buildSegmentBuckets(
+    t?.totalBytes ?? 0,
+    segCount,
+    displaySegs,
+    status === STATUS_COMPLETED,
+  );
 
   const run = useCallback(async (fn: () => Promise<unknown>) => {
     setBusy(true);
@@ -283,259 +459,214 @@ export function PopupApp() {
     }
   }, []);
 
-  const pct =
-    task?.status === STATUS_COMPLETED
-      ? 100
-      : task && task.totalBytes > 0
-        ? Math.min(100, (task.downloadedBytes / task.totalBytes) * 100)
-        : 0;
+  const pause = () => void run(() => invoke("accel_pause", { id: taskId }));
+  const resume = () => void run(() => invoke("accel_resume", { id: taskId }));
+  const cancel = () => {
+    // 先消失再取消：关窗不等引擎收尾（取消是幂等的，收尾在后台）。
+    closeSelf();
+    void invoke("accel_cancel", { id: taskId, seq: t?.createdSeq }).catch(() => {});
+  };
+  const openFile = () =>
+    void run(() =>
+      invoke("accel_open_file", { path: joinPath(t?.saveDir || "", t?.fileName || a.name) }),
+    );
+  const openFolder = () =>
+    void run(() =>
+      invoke("accel_reveal_file", { path: joinPath(t?.saveDir || "", t?.fileName || a.name) }),
+    );
 
-  // task 即平滑快照，pct/分段填充值天然逐帧连续；不要再叠 CSS width transition。
-  const active = task?.status === STATUS_DOWNLOADING;
-  const eta =
-    active && task && task.speedBps > 0 && task.totalBytes > task.downloadedBytes
-      ? formatEta((task.totalBytes - task.downloadedBytes) / task.speedBps)
-      : "--";
-  const segs = task?.segments ?? [];
-
-  const colors = dark
-    ? {
-        bg: "#1c1e24",
-        fg: "#f2f4f8",
-        sub: "#a0aec0",
-        card: "rgba(255,255,255,0.04)",
-        border: "rgba(255,255,255,0.09)",
-        track: "#2a2d36",
-        pending: "#3a3d47",
-        titlebar: "rgba(255,255,255,0.03)",
-      }
-    : {
-        bg: "#ffffff",
-        fg: "#2d3748",
-        sub: "#718096",
-        card: "rgba(0,0,0,0.03)",
-        border: "rgba(0,0,0,0.08)",
-        track: "#edf2f7",
-        pending: "#e2e8f0",
-        titlebar: "rgba(0,0,0,0.02)",
-      };
-
-  const statusText = (() => {
-    if (!task) return removedRef.current || removed ? L.gone : L.preparing;
-    switch (task.status) {
-      case STATUS_DOWNLOADING:
-        return L.downloading;
-      case STATUS_COMPLETED:
-        return L.completed;
-      case STATUS_ERROR:
-        return task.errorMessage || L.failed;
-      case STATUS_PAUSED:
-        return L.paused;
-      default:
-        return L.preparing;
-    }
-  })();
-  const statusColor =
-    task?.status === STATUS_ERROR
-      ? "#e05a5a"
-      : task?.status === STATUS_COMPLETED
-        ? "#35c86a"
-        : active
-          ? accent
-          : "#e8a33d";
-
-  const title = task?.fileName || nameFromUrl || taskId || "Lunath Download Tool";
-
-  const Row = ({ label, value, color, title }: { label: string; value: string; color?: string; title?: string }) => (
-    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10 }}>
-      <span style={{ fontSize: 13, color: colors.sub, flexShrink: 0, width: 104 }}>{label}</span>
-      <span
-        title={title ?? value}
-        style={{
-          fontSize: 13,
-          fontWeight: 500,
-          color: color || colors.fg,
-          textAlign: "right",
-          flex: 1,
-          minWidth: 0,
-          wordBreak: "break-all",
-        }}
-      >
+  const Row = ({
+    label,
+    value,
+    className,
+    title: rowTitle,
+  }: {
+    label: string;
+    value: string;
+    className?: string;
+    title?: string;
+  }) => (
+    <div className="dlp-row">
+      <span className="dlp-label">{label}</span>
+      <span className={`dlp-val ${className || ""}`} title={rowTitle ?? value}>
         {value}
       </span>
     </div>
   );
 
-  const btn = (kind: "solid" | "outline" | "ghost", label: string, color: string, onClick: () => void) => (
-    <button
-      disabled={busy}
-      onClick={onClick}
-      style={{
-        height: 30,
-        padding: "0 12px",
-        borderRadius: 6,
-        fontSize: 12.5,
-        cursor: busy ? "default" : "pointer",
-        border: kind === "outline" ? `1px solid ${colors.border}` : "1px solid transparent",
-        background: kind === "solid" ? accent : "transparent",
-        color: kind === "solid" ? "#fff" : color,
-        transition: "background 150ms ease-out, opacity 150ms ease-out",
-        opacity: busy ? 0.6 : 1,
-      }}
-    >
-      {label}
-    </button>
-  );
+  const pctTone =
+    status === STATUS_ERROR
+      ? "is-danger"
+      : status === STATUS_COMPLETED
+        ? "is-ok"
+        : status === STATUS_PAUSED || status === STATUS_FINALIZING
+          ? "is-warn"
+          : "is-accent";
+  const fullUrl = t?.url || a.url;
+  // 用户要求：弹窗只显示链接本体，不带 http(s):// 前缀（title 里仍保留完整 URL 便于复制/核对）。
+  const displayUrl = fullUrl.replace(/^https?:\/\//i, "");
 
   return (
-    <div
-      style={{
-        width: "100vw",
-        height: "100vh",
-        background: colors.bg,
-        color: colors.fg,
-        fontFamily: "'Segoe UI','Microsoft YaHei',system-ui,sans-serif",
-        display: "flex",
-        flexDirection: "column",
-        overflow: "hidden",
-        userSelect: "none",
-      }}
-    >
-      <div
-        data-tauri-drag-region
-        style={{
-          height: 40,
-          flexShrink: 0,
-          display: "flex",
-          alignItems: "center",
-          gap: 8,
-          padding: "0 10px 0 12px",
-          background: colors.titlebar,
-          borderBottom: `1px solid ${colors.border}`,
-        }}
-      >
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke={active ? accent : colors.sub} strokeWidth="2" data-tauri-drag-region>
-          <path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z" />
-          <path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06A1.7 1.7 0 0 0 15 19.4a1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 9 19.4a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09A1.7 1.7 0 0 0 15 4.6a1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9v.09A1.7 1.7 0 0 0 21 10h.09a2 2 0 1 1 0 4H21a1.7 1.7 0 0 0-1.6 1Z" />
-        </svg>
-        <span
-          data-tauri-drag-region
-          title={title}
-          style={{
-            flex: 1,
-            fontSize: 13,
-            fontWeight: 600,
-            overflow: "hidden",
-            textOverflow: "ellipsis",
-            whiteSpace: "nowrap",
-          }}
-        >
-          {title}
+    <div className={`dlp ${a.dark ? "dlp--dark" : ""}`}>
+      <div className="dlp-title" data-tauri-drag-region>
+        <span className="dlp-title__icon" data-tauri-drag-region>
+          <img src="/icon.png" alt="" width={16} height={16} draggable={false} />
         </span>
-        <button
-          aria-label="minimize"
-          onClick={() => void win.minimize()}
-          style={{ width: 26, height: 26, border: 0, background: "transparent", color: colors.sub, cursor: "pointer", borderRadius: 6, fontSize: 15 }}
-        >
+        <span className={`dlp-title__pct ${pctTone}`} data-tauri-drag-region>
+          {pctChip}
+        </span>
+        <span className="dlp-title__name" title={t?.fileName || a.name} data-tauri-drag-region>
+          {fileNameForDisplay(t?.fileName || a.name, 40)}
+        </span>
+        <button type="button" className="dlp-winbtn" aria-label="minimize" onClick={() => void win.minimize()}>
           ─
         </button>
         <button
+          type="button"
+          className="dlp-winbtn dlp-winbtn--close"
           aria-label="close"
-          onClick={closeWin}
-          style={{ width: 26, height: 26, border: 0, background: "transparent", color: colors.sub, cursor: "pointer", borderRadius: 6, fontSize: 14 }}
+          onClick={closeSelf}
         >
           ✕
         </button>
       </div>
 
-      <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column", padding: "14px 14px 12px" }}>
-        {removed ? null : (
-          <>
-            <div style={{ flex: 1, minHeight: 0, overflowY: "auto", display: "flex", flexDirection: "column", gap: 12 }}>
-              <div style={{ background: colors.card, borderRadius: 10, padding: 12, display: "flex", flexDirection: "column", gap: 8 }}>
-                <Row label={L.link} value={summarizeUrl(task?.url || "")} title={task?.url} />
-                <Row label={L.status} value={statusText} color={statusColor} />
+      <div className="dlp-tabs" role="tablist">
+        {(
+          [
+            ["download", L.tabDownload],
+            ["options", L.tabOptions],
+            ["connections", L.tabConnections],
+          ] as const
+        ).map(([id, label]) => (
+          <button
+            key={id}
+            type="button"
+            role="tab"
+            aria-selected={tab === id}
+            className="dlp-tab"
+            onClick={() => setTab(id)}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
+      <div className="dlp-body">
+        <div className="dlp-tabview">
+          {tab === "download" && (
+            <>
+              <div className="dlp-link" title={fullUrl}>
+                <span className="dlp-label">{L.link}</span>
+                <span className="dlp-link__value">{displayUrl}</span>
+              </div>
+
+              <div className="dlp-fields">
+                <Row label={L.status} value={statusText} className={statusClass} />
+                <Row label={L.size} value={totalText} />
+                <Row label={L.downloaded} value={downloadedText} />
                 <Row
-                  label={L.size}
-                  value={
-                    task
-                      ? task.totalBytes > 0
-                        ? `${formatBytes(task.downloadedBytes)} / ${formatBytes(task.totalBytes)}`
-                        : `${formatBytes(task.downloadedBytes)} · ${L.unknown}`
-                      : "—"
-                  }
+                  label={L.speed}
+                  value={speedText}
+                  className={active ? "dlp-val--speed" : undefined}
                 />
-                <Row label={L.speed} value={active ? formatSpeed(task?.speedBps || 0) : "--"} color={active ? accent : undefined} />
-                <Row label={L.eta} value={eta} />
-                <Row
-                  label={L.segments}
-                  value={segs.length > 0 ? `× ${segs.length}` : "--"}
+                <Row label={L.eta} value={etaText} />
+                <Row label={L.threads} value={threadText} />
+              </div>
+
+              <div
+                className={`dlp-progress ${
+                  status === STATUS_FINALIZING ? "dlp-progress--merging" : ""
+                }`}
+              >
+                <i
+                  style={{
+                    width:
+                      t && t.totalBytes > 0
+                        ? `${status === STATUS_FINALIZING ? 100 : pct}%`
+                        : "0%",
+                  }}
                 />
               </div>
 
-              <div>
-                <div style={{ height: 16, width: "100%", background: colors.track, borderRadius: 6, overflow: "hidden" }}>
-                  <div
-                    style={{
-                      height: "100%",
-                      width: task && task.totalBytes > 0 ? `${pct}%` : "30%",
-                      background: `linear-gradient(90deg, ${hover}, ${accent})`,
-                    }}
-                  />
-                </div>
-                {segs.length > 1 && (
-                  <div style={{ display: "flex", gap: 2, marginTop: 8, height: 14, width: "100%" }}>
-                    {segs.map((s) => {
-                      const span = s.endByte - s.startByte + 1;
-                      const fill =
-                        task?.status === STATUS_COMPLETED
-                          ? 100
-                          : span > 0
-                            ? Math.min(100, (s.downloadedBytes / span) * 100)
-                            : 0;
-                      return (
-                        <div key={s.index} style={{ flex: Math.max(span, 1), background: colors.pending, borderRadius: 3, overflow: "hidden" }}>
-                          <div style={{ height: "100%", width: `${fill}%`, background: accent, opacity: fill >= 99.5 ? 1 : 0.7 }} />
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-                <div style={{ fontSize: 11.5, color: colors.sub, marginTop: 8, textAlign: "center" }}>
-                  {task && task.totalBytes > 0 ? `${pct.toFixed(1)}%` : L.unknown}
-                </div>
+              <div className="dlp-segline">
+                Segments : <b>{segCount}</b>
               </div>
-            </div>
-
-            {actionError && (
-              <div title={actionError} style={{ fontSize: 11, color: "#e05a5a", paddingTop: 8, textAlign: "center", maxHeight: 48, overflow: "hidden" }}>
-                {L.failedAction}: {actionError}
+              <div className="dlp-segs" aria-hidden>
+                {buckets.map((fill, i) => (
+                  <span key={i} className={`dlp-seg ${fill >= 0.999 ? "is-done" : ""}`}>
+                    <i style={{ width: `${fill * 100}%` }} />
+                  </span>
+                ))}
               </div>
-            )}
+            </>
+          )}
 
-            <div style={{ display: "flex", justifyContent: "center", gap: 10, paddingTop: 10, flexShrink: 0 }}>
-              {task && (task.status === STATUS_DOWNLOADING || task.status === STATUS_PREPARING) &&
-                btn("outline", L.pause, colors.fg, () => void run(() => invoke("accel_pause", { id: task.id })))}
-              {task && (task.status === STATUS_PAUSED || task.status === STATUS_ERROR) &&
-                btn("outline", task.status === STATUS_ERROR ? L.retry : L.resume, colors.fg, () =>
-                  void run(() => invoke("accel_resume", { id: task.id })),
-                )}
-              {task?.status === STATUS_COMPLETED && (
-                <>
-                  {btn("solid", L.openFile, "#fff", () =>
-                    void run(() => invoke("accel_open_file", { path: joinPath(task.saveDir, task.fileName) })),
-                  )}
-                  {btn("outline", L.openFolder, colors.fg, () =>
-                    void run(() => invoke("accel_reveal_file", { path: joinPath(task.saveDir, task.fileName) })),
-                  )}
-                </>
-              )}
-              {task && task.status !== STATUS_COMPLETED &&
-                btn("ghost", L.cancel, "#e05a5a", () => { closeWin(); void invoke("accel_cancel", { id: task.id }).catch(() => {}); })}
-              {(!task || task.status === STATUS_COMPLETED) && btn("ghost", L.close, colors.sub, closeWin)}
-            </div>
-          </>
+          {tab === "options" && (
+            <>
+              <div className="dlp-fields">
+                <Row label={L.saveDir} value={t?.saveDir || "—"} title={t?.saveDir || ""} />
+                <Row label={L.fileName} value={t?.fileName || a.name} title={t?.fileName || a.name} />
+                <Row label={L.afterDone} value={keepOpen ? L.keepOpen : L.autoClose} />
+                <Row label={L.progressWindow} value={L.independent} />
+              </div>
+              <div className="dlp-hint">{L.optionsHint}</div>
+            </>
+          )}
+
+          {tab === "connections" && (
+            <>
+              <div className="dlp-fields">
+                <Row label={L.threads} value={threadText} />
+                <Row label={L.currentConns} value={String(conns || "—")} />
+                <Row label="Segments" value={String(segCount)} />
+              </div>
+              <div className="dlp-hint">{L.connHint}</div>
+            </>
+          )}
+        </div>
+
+        {actionError && (
+          <div className="dlp-error" title={actionError}>
+            {L.failedAction}: {actionError}
+          </div>
         )}
+
+        <div className="dlp-actions">
+          {status === STATUS_COMPLETED ? (
+            <>
+              <button type="button" className="dlp-btn" disabled={busy} onClick={openFile}>
+                {L.openFile}
+              </button>
+              <button
+                type="button"
+                className="dlp-btn dlp-btn--outline"
+                disabled={busy}
+                onClick={openFolder}
+              >
+                {L.openFolder}
+              </button>
+              <button type="button" className="dlp-btn dlp-btn--outline" onClick={closeSelf}>
+                {L.close}
+              </button>
+            </>
+          ) : (
+            <>
+              {status === STATUS_PAUSED || status === STATUS_ERROR ? (
+                <button type="button" className="dlp-btn" disabled={busy} onClick={resume}>
+                  {status === STATUS_ERROR ? L.retry : L.resume}
+                </button>
+              ) : (
+                <button type="button" className="dlp-btn" disabled={busy} onClick={pause}>
+                  {L.pause}
+                </button>
+              )}
+              <button type="button" className="dlp-btn dlp-btn--outline" onClick={cancel}>
+                {L.cancel}
+              </button>
+            </>
+          )}
+        </div>
       </div>
     </div>
   );

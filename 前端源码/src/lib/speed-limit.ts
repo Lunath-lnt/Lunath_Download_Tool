@@ -14,25 +14,40 @@ import { loadSetting, saveSetting } from "@/lib/settings-persist";
 /** settings.json 键：全局限速（bytes/sec，0 = 不限速）。 */
 export const SPEED_LIMIT_KEY = "accel_speed_limit_bps";
 
-/** 可选档位（bytes/sec）。0 = 不限速。 */
-export const SPEED_LIMIT_OPTIONS: { bps: number; labelKey: string }[] = [
-  { bps: 0, labelKey: "speedLimit.unlimited" },
-  { bps: 64 * 1024, labelKey: "speedLimit.k64" },
-  { bps: 128 * 1024, labelKey: "speedLimit.k128" },
-  { bps: 256 * 1024, labelKey: "speedLimit.k256" },
-  { bps: 512 * 1024, labelKey: "speedLimit.k512" },
-  { bps: 1024 * 1024, labelKey: "speedLimit.m1" },
-  { bps: 2 * 1024 * 1024, labelKey: "speedLimit.m2" },
-  { bps: 5 * 1024 * 1024, labelKey: "speedLimit.m5" },
-  { bps: 10 * 1024 * 1024, labelKey: "speedLimit.m10" },
-];
+/** 限速单位。UI 为「数字输入框 + 单位下拉」，可输入任意数值。 */
+export const SPEED_LIMIT_UNITS = ["KB", "MB"] as const;
+export type SpeedLimitUnit = (typeof SPEED_LIMIT_UNITS)[number];
 
-/** 把任意读到的值夹到合法档位上（脏数据/越界都归到不限速）。 */
+/** 1 KB/s 对应的字节数（与界面显示一致，按 1024 进制）。 */
+export const KB = 1024;
+export const MB = 1024 * 1024;
+
+/** 上限：100 GB/s，防止误输入天文数字把 token 桶计算撑爆。 */
+const MAX_BPS = 100 * 1024 * 1024 * 1024;
+
+/** 数值 + 单位 → bytes/sec。 */
+export function toBps(value: number, unit: SpeedLimitUnit): number {
+  if (!Number.isFinite(value) || value <= 0) return 0;
+  const bps = Math.round(value * (unit === "MB" ? MB : KB));
+  return Math.min(Math.max(bps, KB), MAX_BPS);
+}
+
+/**
+ * 把 bps 拆成 {value, unit} 供输入框回显。
+ * 能整除 MB 时用 MB（1536 KB → 1.5 MB），否则用 KB 并取整。
+ */
+export function fromBps(bps: number): { value: string; unit: SpeedLimitUnit } {
+  if (!Number.isFinite(bps) || bps <= 0) return { value: "0", unit: "MB" };
+  if (bps % MB === 0) return { value: String(bps / MB), unit: "MB" };
+  if (bps % KB === 0) return { value: String(bps / KB), unit: "KB" };
+  return { value: (bps / MB).toFixed(2), unit: "MB" };
+}
+
+/** 清洗持久化值：任意正整数都合法（v1.3.0 起不再限定固定档位）。 */
 export function sanitizeSpeedLimit(value: unknown): number {
   const n = typeof value === "number" ? value : Number(value);
   if (!Number.isFinite(n) || n <= 0) return 0;
-  const hit = SPEED_LIMIT_OPTIONS.find((o) => o.bps === Math.round(n));
-  return hit ? hit.bps : 0;
+  return Math.min(Math.max(Math.round(n), KB), MAX_BPS);
 }
 
 /** 读取已保存的限速档位。 */

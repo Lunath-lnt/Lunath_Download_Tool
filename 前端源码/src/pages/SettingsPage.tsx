@@ -13,23 +13,31 @@ import {
   useToast,
 } from "@chakra-ui/react";
 import { invoke } from "@tauri-apps/api/core";
-import { BookOpenCheck, ExternalLink, Puzzle, RotateCcw, ShieldCheck } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { ExternalLink, Puzzle, RotateCcw, ShieldCheck } from "lucide-react";
+import { openUrl } from "@tauri-apps/plugin-opener";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Panel } from "@/components/ui/panel";
 import { CustomSelect } from "@/components/special/custom-select";
-import { ExtensionGuideModal } from "@/components/special/extension-guide-modal";
+import { loadSetting, saveSetting } from "@/lib/settings-persist";
 import { useThemeMode } from "@/contexts/theme-mode-context";
+import { useThemeColor } from "@/contexts/theme-color-context";
 import { explainErrorText } from "@/lib/error-explain";
 import {
-  SPEED_LIMIT_OPTIONS,
   applySpeedLimitOnStartup,
+  fromBps,
   loadSpeedLimit,
   saveSpeedLimit,
+  toBps,
+  type SpeedLimitUnit,
 } from "@/lib/speed-limit";
 
 /** 退出行为：close = 直接退出；tray = 最小化到托盘；ask = 每次询问 */
 type ExitBehavior = "close" | "tray" | "ask";
+
+/** 微软 Edge 加载项商店页（审核已通过，v1.3.0 起为唯一推荐安装方式）。 */
+const EXTENSION_STORE_URL =
+  "https://microsoftedge.microsoft.com/addons/detail/lunath_download_expand/cbmdmclfflfoljmgbplpgmlflhhppmon";
 
 /**
  * 设置页。
@@ -51,8 +59,13 @@ export default function SettingsPage() {
   const [keepOpen, setKeepOpen] = useState(true);
   const [lang, setLang] = useState<"zh" | "en">("zh");
   const [busy, setBusy] = useState(false);
-  // 全局限速（NDM 式）：对所有并发任务生效
-  const [speedLimit, setSpeedLimit] = useState(0);
+  // 全局限速（NDM 式）：对所有并发任务生效。v1.3.0 起为「任意数值 + 单位」。
+  const [, setSpeedLimit] = useState(0);
+  const [limitValue, setLimitValue] = useState("0");
+  const [limitUnit, setLimitUnit] = useState<SpeedLimitUnit>("MB");
+  // 下载窗口暂停时的数据显示：realtime = 实时（暂停显示 --）；
+  // last = 冻结暂停前一刻的速度与按该速度算出的剩余时间。
+  const [popupDataMode, setPopupDataMode] = useState<"realtime" | "last">("realtime");
   // 「重置站点学习」已从下载页搬到这里：它是一次性维护动作，不该占主界面
   const [resetDone, setResetDone] = useState(false);
   // 扩展状态（安装/接管/连接分开）
@@ -77,8 +90,6 @@ export default function SettingsPage() {
   const [extInstalling, setExtInstalling] = useState(false);
   const [extVerifying, setExtVerifying] = useState(false);
   // 图文教程弹层（设置页按钮展开，不常驻）
-  const [guideOpen, setGuideOpen] = useState(false);
-  const [extManualBusy, setExtManualBusy] = useState(false);
   const [extResult, setExtResult] = useState<{
     ok: boolean;
     message: string;
@@ -96,8 +107,12 @@ export default function SettingsPage() {
   const textColor = useColorModeValue("gray.800", "#f2f4f8");
   const subTextColor = useColorModeValue("gray.500", "gray.400");
   const divider = useColorModeValue("gray.200", "rgba(255,255,255,0.10)");
+  const fieldBg = useColorModeValue("white", "#15161a");
+  const segmentedBg = useColorModeValue("gray.100", "whiteAlpha.100");
   const okColor = useColorModeValue("green.600", "green.300");
   const warnColor = useColorModeValue("orange.600", "orange.300");
+  const { getActiveColor } = useThemeColor();
+  const themeColor = getActiveColor();
   // lucide 的 color 需要真实 CSS 颜色；Chakra 的 "gray.500" 不是合法颜色，
   // 传进去会导致图标不绘制、只留一块空白（用户截图里的错位就是这个）。
   const iconMuted = useColorModeValue("#718096", "#a0aec0");
@@ -120,7 +135,15 @@ export default function SettingsPage() {
         setLang(l === "en" ? "en" : "zh");
         setExitBehavior(eb === "tray" || eb === "ask" ? eb : "close");
         setStartupDelay(Number.isFinite(Number(d)) ? Number(d) : 0);
-        setSpeedLimit(await loadSpeedLimit());
+        const savedLimit = await loadSpeedLimit();
+        setSpeedLimit(savedLimit);
+        {
+          const shown = fromBps(savedLimit);
+          setLimitValue(shown.value);
+          setLimitUnit(shown.unit);
+          lastAppliedRef.current = savedLimit;
+          settingsReadyRef.current = true;
+        }
         // 引擎侧的限速器默认不限速，重启后必须把设置推回去
         void applySpeedLimitOnStartup();
       } catch (e) {
@@ -172,11 +195,56 @@ export default function SettingsPage() {
     [toast]
   );
 
+  useEffect(() => {
+    void loadSetting<string>("accel_popup_data_mode").then((v) => {
+      if (v === "last") setPopupDataMode("last");
+    });
+  }, []);
+
+  const applyPopupDataMode = useCallback(async (mode: "realtime" | "last") => {
+    setPopupDataMode(mode);
+    try {
+      await saveSetting("accel_popup_data_mode", mode);
+    } catch (e) {
+      console.error("保存下载窗口数据显示方式失败:", e);
+    }
+  }, []);
+
   /** 全局限速：写盘 + 立刻推给引擎 */
   const applySpeedLimit = useCallback(async (bps: number) => {
     setSpeedLimit(bps);
     await saveSpeedLimit(bps);
   }, []);
+
+  /** 输入框提交：空/非法 → 回到不限速；否则按当前单位换算成 bytes/sec。 */
+  const commitSpeedLimit = useCallback(() => {
+    if (limitValue.trim() === "" || limitValue === ".") {
+      setLimitValue("0");
+      void applySpeedLimit(0);
+      return;
+    }
+    const n = Number(limitValue);
+    const bps = toBps(n, limitUnit);
+    void applySpeedLimit(bps);
+    if (bps === 0) setLimitValue("0");
+  }, [applySpeedLimit, limitUnit, limitValue]);
+
+  // 输入即生效（400ms 防抖）：不等失焦，避免"输了数字没存上"。
+  // 失焦/回车仍会立即提交一次，两者幂等。
+  const lastAppliedRef = useRef<number | null>(null);
+  // 设置还没从磁盘读回来之前，不能让初始 "0" 的 400ms 防抖先写盘/推引擎，
+  // 否则慢机上打开设置页会把已保存的限速清成“不限速”。
+  const settingsReadyRef = useRef(false);
+  useEffect(() => {
+    if (!settingsReadyRef.current) return;
+    const bps = toBps(Number(limitValue), limitUnit);
+    if (lastAppliedRef.current === bps) return;
+    const timer = setTimeout(() => {
+      lastAppliedRef.current = bps;
+      void applySpeedLimit(bps);
+    }, 400);
+    return () => clearTimeout(timer);
+  }, [limitValue, limitUnit, applySpeedLimit]);
 
   const applyLanguage = useCallback(
     async (next: "zh" | "en") => {
@@ -216,8 +284,13 @@ export default function SettingsPage() {
     [exitBehavior, t, toast]
   );
 
+  // 扩展状态查询可能偶发卡在注册表/文件扫描上；用单飞锁避免 5 秒轮询
+  // 层层叠加，把 Tauri IPC 线程池堵满（表现为进设置页越来越卡/卡死）。
+  const extStatusInFlight = useRef(false);
   /** 查一次扩展状态；后端命令未就绪时保持 null（界面显示 —） */
   const refreshExtStatus = useCallback(async () => {
+    if (extStatusInFlight.current) return;
+    extStatusInFlight.current = true;
     try {
       const s = await invoke<{
         bridge_running: boolean;
@@ -236,6 +309,8 @@ export default function SettingsPage() {
       setExtStatus(s);
     } catch {
       setExtStatus(null);
+    } finally {
+      extStatusInFlight.current = false;
     }
   }, []);
 
@@ -310,41 +385,6 @@ export default function SettingsPage() {
       setExtInstalling(false);
     }
   }, [extInstalling, t, toast, verifyExtension]);
-
-  /**
-   * 手动安装：把内嵌扩展解压到「程序目录\手动安装扩展\Lunath_Download_Expand_<版本>」（深层可见目录），
-   * 复制的是这个文件夹本身的路径，由用户粘贴到可复制的扩展管理页地址框对应流程里。不生成 zip，没有残留压缩包。
-   */
-  const manualInstall = useCallback(async () => {
-    if (extManualBusy) return;
-    setExtManualBusy(true);
-    try {
-      const r = await invoke<{ ok: boolean; dir: string; browser: string }>(
-        "extension_prepare_manual",
-      );
-      let copied = false;
-      try {
-        const { writeText } = await import("@tauri-apps/plugin-clipboard-manager");
-        await writeText(r.dir);
-        copied = true;
-      } catch (e) {
-        console.error("复制扩展路径失败:", e);
-      }
-      toast({ id: "ldt-settings", containerStyle: { maxW: "380px" },
-        title: t("settings.extManualCopied"),
-        description: copied ? r.dir : t("settings.extManualCopyFailed"),
-        status: "success",
-        duration: 6000,
-        isClosable: true,
-      });
-      await refreshExtStatus();
-    } catch (e) {
-      console.error("准备手动安装目录失败:", e);
-      toast({ id: "ldt-settings", containerStyle: { maxW: "380px" }, title: explainErrorText(e), status: "error", duration: 4500, isClosable: true });
-    } finally {
-      setExtManualBusy(false);
-    }
-  }, [extManualBusy, refreshExtStatus, t, toast]);
 
   /** 启用 / 停用接管：只改应用层开关，扩展后台通过桥接同步，不重装。 */
   const setExtensionTakeover = useCallback(
@@ -470,26 +510,44 @@ export default function SettingsPage() {
                     {t("settings.startupDelayDesc")}
                   </Text>
                 </Box>
-                <HStack spacing={2} flexShrink={0}>
+                <Flex
+                  flexShrink={0}
+                  align="center"
+                  h="36px"
+                  border="1px solid"
+                  borderColor={divider}
+                  borderRadius="8px"
+                  bg={fieldBg}
+                  opacity={!autostart || busy ? 0.6 : 1}
+                  _focusWithin={{ borderColor: themeColor, boxShadow: `0 0 0 1px ${themeColor}` }}
+                >
                   <Input
-                    type="number"
-                    min={0}
-                    max={300}
-                    w="82px"
-                    size="sm"
-                    textAlign="center"
-                    value={startupDelay}
+                    variant="unstyled"
+                    inputMode="numeric"
+                    h="34px"
+                    w="72px"
+                    px={3}
+                    textAlign="right"
+                    fontSize="13px"
+                    fontWeight={600}
+                    sx={{ fontVariantNumeric: "tabular-nums" }}
+                    color={textColor}
+                    value={String(startupDelay)}
                     isDisabled={!autostart || busy}
-                    onChange={(e) => setStartupDelay(Math.max(0, Math.min(300, Number(e.target.value) || 0)))}
+                    onChange={(e) =>
+                      setStartupDelay(
+                        Math.max(0, Math.min(300, Number(e.target.value.replace(/[^0-9]/g, "")) || 0)),
+                      )
+                    }
                     onBlur={() => void applyAutostart(autostart, silent, startupDelay)}
                     onKeyDown={(e) => {
                       if (e.key === "Enter") void applyAutostart(autostart, silent, startupDelay);
                     }}
                   />
-                  <Text fontSize="12px" color={subTextColor}>
+                  <Text px={3} fontSize="12px" color={subTextColor} flexShrink={0}>
                     {t("settings.startupDelayUnit")}
                   </Text>
-                </HStack>
+                </Flex>
               </Flex>
             </Box>
           </Box>
@@ -501,6 +559,67 @@ export default function SettingsPage() {
             <Text fontSize="11px" letterSpacing="0.14em" fontWeight="600" color={subTextColor}>
               {t("settings.groupDownload")}
             </Text>
+          </Box>
+          <Box borderTop="1px solid" borderColor={divider} py={4}>
+            <Flex align="center" justify="space-between" gap={6}>
+              <Box minW={0}>
+                <Text fontSize="13.5px" fontWeight="500" color={textColor} mb={1}>
+                  {t("settings.speedLimitTitle")}
+                </Text>
+                <Text fontSize="12px" color={subTextColor} lineHeight="1.55">
+                  {t("settings.speedLimitDesc")}
+                </Text>
+              </Box>
+              {/* 单位下拉直接复用主界面的 CustomSelect（线程下拉同款：
+                  createPortal 向下浮层、280px 内滚动、主题色选中项、开关
+                  旋转箭头、lunathbox-pop-in 动效）。不再自己仿一套。 */}
+              <HStack spacing={3} flexShrink={0} align="center">
+                <Input
+                  className="ldt-input"
+                  value={limitValue}
+                  onChange={(e) => {
+                    const next = e.target.value.replace(/[^0-9.]/g, "");
+                    if (/^\d*\.?\d*$/.test(next)) setLimitValue(next);
+                  }}
+                  onBlur={commitSpeedLimit}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.currentTarget.blur();
+                    }
+                  }}
+                  h="36px"
+                  w="96px"
+                  px={3}
+                  fontSize="13.5px"
+                  fontWeight={600}
+                  textAlign="center"
+                  sx={{ fontVariantNumeric: "tabular-nums" }}
+                  color={textColor}
+                  inputMode="decimal"
+                  borderColor={useColorModeValue("rgba(15,23,42,0.18)", "rgba(255,255,255,0.25)")}
+                  bg={useColorModeValue("white", "#15161a")}
+                  borderRadius="8px"
+                  _focus={{ borderColor: themeColor, boxShadow: `0 0 0 1px ${themeColor}` }}
+                  aria-label={t("settings.speedLimitTitle")}
+                />
+                <CustomSelect
+                  value={limitUnit}
+                  onChange={(v) => {
+                    const unit = v as SpeedLimitUnit;
+                    if (unit === limitUnit) return;
+                    setLimitUnit(unit);
+                    void applySpeedLimit(toBps(Number(limitValue), unit));
+                  }}
+                  options={[
+                    { value: "KB", label: t("settings.speedLimitUnitKb") },
+                    { value: "MB", label: t("settings.speedLimitUnitMb") },
+                  ]}
+                  width="116px"
+                  height="36px"
+                  direction="down"
+                />
+              </HStack>
+            </Flex>
           </Box>
           <Box borderTop="1px solid" borderColor={divider}>
             <Row
@@ -514,21 +633,43 @@ export default function SettingsPage() {
             <Flex align="center" justify="space-between" gap={6}>
               <Box minW={0}>
                 <Text fontSize="13.5px" fontWeight="500" color={textColor} mb={1}>
-                  {t("settings.speedLimitTitle")}
+                  {t("settings.popupDataModeTitle")}
                 </Text>
                 <Text fontSize="12px" color={subTextColor} lineHeight="1.55">
-                  {t("settings.speedLimitDesc")}
+                  {t("settings.popupDataModeDesc")}
                 </Text>
               </Box>
-              <CustomSelect
-                value={String(speedLimit)}
-                onChange={(v) => void applySpeedLimit(Number(v))}
-                options={SPEED_LIMIT_OPTIONS.map((o) => ({
-                  value: String(o.bps),
-                  label: t(o.labelKey),
-                }))}
-                width="160px"
-              />
+              <HStack spacing="2px" bg={segmentedBg} borderRadius="6px" p="2px" flexShrink={0}>
+                {(
+                  [
+                    ["realtime", t("settings.popupDataModeRealtime")],
+                    ["last", t("settings.popupDataModeLast")],
+                  ] as const
+                ).map(([mode, label]) => {
+                  const selected = popupDataMode === mode;
+                  return (
+                    <Box
+                      as="button"
+                      key={mode}
+                      type="button"
+                      h="28px"
+                      px="10px"
+                      borderRadius="5px"
+                      fontSize="12px"
+                      fontWeight={600}
+                      whiteSpace="nowrap"
+                      bg={selected ? fieldBg : "transparent"}
+                      color={selected ? themeColor : subTextColor}
+                      boxShadow={selected ? "0 1px 2px rgba(15,23,42,0.16)" : "none"}
+                      cursor="pointer"
+                      transition="background-color 120ms ease-out, color 120ms ease-out"
+                      onClick={() => void applyPopupDataMode(mode)}
+                    >
+                      {label}
+                    </Box>
+                  );
+                })}
+              </HStack>
             </Flex>
           </Box>
           <Box borderTop="1px solid" borderColor={divider} py={4}>
@@ -603,12 +744,7 @@ export default function SettingsPage() {
 
         {/* 浏览器扩展 */}
         <Panel px={5} py={1}>
-          <Box pt={4} pb={1}>
-            <Text fontSize="11px" letterSpacing="0.14em" fontWeight="600" color={subTextColor}>
-              {t("settings.groupExtension")}
-            </Text>
-          </Box>
-          <Box borderTop="1px solid" borderColor={divider} py={4}>
+          <Box pt={5} pb={4}>
             <HStack spacing={2} mb={1}>
               <Puzzle size={14} color={iconMuted} />
               <Text fontSize="13.5px" fontWeight="500" color={textColor}>
@@ -636,10 +772,35 @@ export default function SettingsPage() {
                   : t("settings.extNotInstalled")}
             </Text>
             {/* 操作区：横向一排、占满整行，按钮大而明显（不再竖着挤在右边） */}
-            <Flex align="center" gap={3} wrap="wrap" mt={4}>
+            <Flex align="center" gap={2} wrap="wrap" mt={4}>
               <Button
                 className="ldt-button"
                 size="sm"
+                colorScheme="blue"
+                px={4}
+                leftIcon={<ExternalLink size={14} />}
+                onClick={async () => {
+                  try {
+                    await openUrl(EXTENSION_STORE_URL);
+                    return;
+                  } catch (e) {
+                    console.error("打开扩展商店失败:", e);
+                  }
+                  try {
+                    const { writeText } = await import("@tauri-apps/plugin-clipboard-manager");
+                    await writeText(EXTENSION_STORE_URL);
+                    toast({ id: "ldt-settings", title: t("settings.extStoreCopied"), status: "success", duration: 2200, isClosable: true, containerStyle: { maxW: "380px" } });
+                  } catch (e) {
+                    toast({ id: "ldt-settings", title: explainErrorText(e), status: "error", duration: 2600, isClosable: true, containerStyle: { maxW: "380px" } });
+                  }
+                }}
+              >
+                {t("settings.extStoreBtn")}
+              </Button>
+              <Button
+                className="ldt-button"
+                size="sm"
+                variant="outline"
                 colorScheme="blue"
                 px={4}
                 leftIcon={<Puzzle size={14} />}
@@ -649,39 +810,21 @@ export default function SettingsPage() {
               >
                 {extStatus?.installed ? t("settings.extRepair") : t("settings.extInstallBtn")}
               </Button>
+
+            {/* 接管开关只在扩展真正装好后出现：未安装时显示「接管已开启」
+                既不可点也与「未安装」自相矛盾。 */}
+            {extStatus?.installed && (
               <Button
                 className="ldt-button"
                 size="sm"
-                variant="outline"
+                variant={extStatus.takeover ? "solid" : "outline"}
                 colorScheme="blue"
                 px={4}
-                leftIcon={<BookOpenCheck size={14} />}
-                onClick={() => setGuideOpen(true)}
+                onClick={() => void setExtensionTakeover(!extStatus.takeover)}
               >
-                {t("settings.guideBtn")}
+                {extStatus.takeover ? t("settings.extTakeoverOn") : t("settings.extTakeover")}
               </Button>
-              <Button
-                className="ldt-button"
-                size="sm"
-                variant="outline"
-                px={4}
-                isLoading={extManualBusy}
-                leftIcon={<ExternalLink size={14} />}
-                onClick={() => void manualInstall()}
-              >
-                {t("settings.extManualBtn")}
-              </Button>
-                            <Button
-                className="ldt-button"
-                size="sm"
-                variant={extStatus?.takeover ? "solid" : "outline"}
-                colorScheme="blue"
-                px={4}
-                isDisabled={!extStatus?.installed}
-                onClick={() => void setExtensionTakeover(!extStatus?.takeover)}
-              >
-                {extStatus?.takeover ? t("settings.extTakeoverOn") : t("settings.extTakeover")}
-              </Button>
+            )}
             </Flex>
             <Flex align="center" gap={2} mt={3}>
               <Input
@@ -751,7 +894,7 @@ export default function SettingsPage() {
                   {t("settings.extStatusTitle")}
                 </Text>
                 <VStack align="flex-start" spacing={1} mt={1}>
-                  <Text fontSize="12px" color={subTextColor}>
+                  <Text fontSize="12px" color={extStatus?.bridge_running ? okColor : subTextColor}>
                     {t("settings.extBridge")}：
                     {extStatus
                       ? extStatus.bridge_running
@@ -774,7 +917,7 @@ export default function SettingsPage() {
                         : t("settings.extLinkOff")
                       : "—"}
                   </Text>
-                  <Text fontSize="12px" color={subTextColor}>
+                  <Text fontSize="12px" color={extStatus?.extracted ? okColor : warnColor}>
                     {t("settings.extFiles")}：
                     {extStatus ? (extStatus.extracted ? t("settings.extFilesOn") : t("settings.extFilesOff")) : "—"}
                   </Text>
@@ -832,7 +975,6 @@ export default function SettingsPage() {
       </VStack>
 
       {/* 浏览器扩展图文教程：按钮展开的弹层，不常驻页面 */}
-      <ExtensionGuideModal isOpen={guideOpen} onClose={() => setGuideOpen(false)} />
     </>
   );
 }

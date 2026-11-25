@@ -34,6 +34,7 @@
     "threadsTitle": "下載執行緒數",
     "threadsAuto": "自動執行緒",
     "threadsCount": "{{count}} 執行緒",
+    "threadsLabel": "執行緒",
     "historyTitle": "歷史下載記錄",
     "historyClear": "清空記錄",
     "historyCleared": "記錄已清空",
@@ -91,7 +92,8 @@
       "finishedAt": "完成時間",
       "saveDir": "儲存目錄",
       "copied": "已複製",
-      "copyFailed": "複製失敗"
+      "details": "詳情",
+            "copyFailed": "複製失敗"
     },
     "clipboardFound": "偵測到剪貼簿裡的下載連結",
     "clipboardUse": "使用此連結"
@@ -117,18 +119,14 @@
     "langAuto": "跟隨系統",
     "themeMode": "深色模式",
     "themeModeDesc": "切換淺色 / 深色配色",
+    "popupDataModeTitle": "下載視窗資料顯示",
+    "popupDataModeDesc": "暫停時速度與剩餘時間的顯示方式",
+    "popupDataModeRealtime": "即時顯示",
+    "popupDataModeLast": "最後顯示",
     "speedLimitTitle": "全域限速",
-    "speedLimitDesc": "對所有下載工作生效，隨時可調"
-  },
-  "speedLimit": {
-    "unlimited": "不限速",
-    "k64": "64 KB/s",
-    "k128": "128 KB/s",
-    "k256": "256 KB/s",
-    "k512": "512 KB/s",
-    "m1": "1 MB/s",
-    "m2": "2 MB/s",
-    "m5": "5 MB/s",
-    "m10": "10 MB/s"
+    "speedLimitDesc": "對所有下載任務生效，輸入任意數值，0 表示不限速",
+    "speedLimitUnitKb": "KB/秒",
+    "speedLimitUnitMb": "MB/秒",
+    "extensionDesc": "擴充功能已在微軟 Edge 擴充商店上架，點「前往擴充商店」取得；安裝後用「接管」開關控制是否接管瀏覽器下載。"
   }
 }

@@ -4,10 +4,10 @@
 //!
 //! 状态码语义（对齐上游）：0=等待 1=下载中 2=暂停 3=完成 4=错误 5=准备中。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, Once};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -28,6 +28,21 @@ use nx_dl_engine::segment_coordinator::{
 };
 use nx_dl_engine::speed_limiter::SpeedLimiter;
 
+/// 每个任务新建一个 HTTP 客户端（连接池随任务结束释放）。
+///
+/// 旧实现是进程级共享客户端，想复用“已证明快”的连接；但站点会按连接做
+/// 限速/配额，上一个任务跑完后这些连接本身已经处于被限速状态，下一个任务
+/// 接着用就能把 156 MB/s 直接拖到 30~40 MB/s（实测同进程第二个任务必掉、
+/// 重启进程后同配置立刻恢复 156.6）。每个任务独立连接池后，任务内仍复用
+/// 连接（48 段/24 worker 不重复握手），任务之间不再互相污染。
+fn shared_client() -> Result<nx_dl_engine::reqwest::Client, String> {
+    let proxy = ProxyConfig {
+        mode: nx_dl_engine::proxy_config::ProxyMode::System,
+        ..Default::default()
+    };
+    build_client(&proxy, "").map_err(|e| e.to_string())
+}
+
 /// 引擎状态目录（域名连接策略学习缓存等持久化位置）。
 fn engine_dir() -> PathBuf {
     dirs::config_dir()
@@ -40,6 +55,8 @@ fn engine_dir() -> PathBuf {
 const STATUS_PAUSED: i32 = 2;
 const STATUS_COMPLETED: i32 = 3;
 const STATUS_ERROR: i32 = 4;
+/// 数据已收完，正在 sync/rename 合并落盘（NDM 的“合并中”阶段）。
+const STATUS_FINALIZING: i32 = 6;
 
 // ---------------------------------------------------------------------------
 // 任务注册表
@@ -79,6 +96,20 @@ pub struct TaskEntry {
     /// 是否还在探测准备阶段（占位任务 status=5，还没 spawn runner）。
     /// 这个窗口期内「继续」只需取消暂停意图，由 prepare_and_launch 接着启动。
     preparing: AtomicBool,
+    /// 用户为该任务选定的分段数（0 = 自动）。暂停/继续、探测重注册、重启恢复
+    /// 都必须沿用同一个值——旧实现 resume 传 0，任务会从 24 线程变回自动 64，
+    /// 正是「设置线程无效」的另一条路径。
+    pub max_segments: AtomicI32,
+    /// 真实存活 worker（TCP 连接）数，由引擎进度帧每 200ms 回填。
+    /// 界面「活跃连接」直接显示它；旧逻辑用「有字节增长的段」推算，动态拆分后
+    /// 会把 32 线程显示成 146 线程（用户实测）。
+    pub active_conns: AtomicI32,
+    /// 本任务实际达到过的最大并发连接数（历史详情「最高分段」用）。
+    pub peak_conns: AtomicI32,
+    /// 实际传输耗时（毫秒，不含探测/准备；完成帧写入）。
+    pub download_elapsed_ms: AtomicI64,
+    /// 实际传输字节数（与 download_elapsed_ms 配对，用于准确平均速）。
+    pub download_bytes: AtomicI64,
 }
 
 impl TaskEntry {
@@ -113,9 +144,30 @@ const MAX_FINISHED_TASKS: usize = 50;
 static SPAWN_GEN: AtomicI64 = AtomicI64::new(1);
 /// 全局限速器（v1 不限速；后续接设置面板 set_limit 即可生效于所有任务）。
 static LIMITER: LazyLock<SpeedLimiter> = LazyLock::new(|| SpeedLimiter::new(0));
+/// 限速器补 token 后台任务只允许启动一次。
+static LIMITER_REFILL: LazyLock<Once> = LazyLock::new(Once::new);
+
+/// 确保限速器补 token 任务已启动。
+///
+/// v1.3.0 修复：此前从未调用 `spawn_refill_task()`——限速一旦设为非 0，token
+/// 桶永远是 0，所有 worker 在 consume() 上永久等待，任务卡死且无任何错误。
+/// 必须在运行时上下文内调用（Tauri 命令或 async 任务里）。
+fn ensure_limiter_refill() {
+    LIMITER_REFILL.call_once(|| LIMITER.spawn_refill_task());
+}
 
 fn tasks() -> &'static Mutex<HashMap<String, Arc<TaskEntry>>> {
     &TASKS
+}
+
+/// 文件名去重 + 注册的串行锁：两个任务同时探测同一 URL 时，避免都算出
+/// 同一个 "(3)" 后缀（后一个覆盖前一个的注册表项，同 id 两个弹窗）。
+static NAME_REG_LOCK: LazyLock<tokio::sync::Mutex<()>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+/// 任务是否仍存在于内存注册表（弹窗建窗期间被取消时用于丢弃鬼窗）。
+pub fn task_alive(id: &str) -> bool {
+    tasks().lock().unwrap().contains_key(id)
 }
 
 #[derive(Clone, Serialize)]
@@ -141,6 +193,16 @@ pub struct AccelTaskSnapshot {
     pub status: i32,
     pub error_message: String,
     pub segments: Vec<SegmentDto>,
+    /// 真实存活连接数（引擎回填；0 表示未知/尚未开始）。
+    /// 前端「活跃连接 ≈N」直接显示本字段，不再从分段增长推算。
+    #[serde(default)]
+    pub active_conns: i32,
+    /// 该任务手选的分段数（0 = 自动）。弹窗用它显示「线程」而不是可能更多的分段数。
+    #[serde(default)]
+    pub max_segments: i32,
+    /// 任务创建序号。取消时带上它，避免旧弹窗/旧卡片误杀同名新任务。
+    #[serde(default)]
+    pub created_seq: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -175,6 +237,18 @@ pub struct DownloadHistoryItem {
     pub status: String,
     /// 保存目录（用于「打开所在文件夹」）。
     pub save_dir: String,
+    /// 用户手选/自动档的线程数（0 = 自动）。旧记录缺省为 0。
+    #[serde(default)]
+    pub max_segments: i32,
+    /// 本任务实际达到过的最大并发连接数。旧记录缺省为 0。
+    #[serde(default)]
+    pub peak_conns: i32,
+    /// 实际传输平均速度（bytes/s，不含探测/准备）。旧记录缺省为 0。
+    #[serde(default)]
+    pub avg_bps: i64,
+    /// 实际传输耗时（毫秒，不含探测/准备）。旧记录缺省为 0。
+    #[serde(default)]
+    pub elapsed_ms: i64,
 }
 
 /// 历史记录文件所在目录：%LOCALAPPDATA%\LunathDownloadTool
@@ -222,10 +296,14 @@ fn merge_history_item(
     rows
 }
 
+/// 历史文件读-改-写串行锁：两个任务同时完成/取消时不能丢记录。
+static HISTORY_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// 把一条历史记录写入磁盘（最新在前，保留最近 MAX_HISTORY_ROWS 条）。
 ///
 /// 写盘失败只记日志，不 panic —— 历史记录是辅助信息，不能因为它把下载流程带崩。
 fn write_history_item(item: DownloadHistoryItem) {
+    let _guard = HISTORY_WRITE_LOCK.lock().unwrap();
     let dir = history_dir();
     if std::fs::create_dir_all(&dir).is_err() {
         log::info!("[accel] 创建历史目录失败，跳过历史记录写入");
@@ -235,8 +313,15 @@ fn write_history_item(item: DownloadHistoryItem) {
     let Ok(text) = serde_json::to_string_pretty(&rows) else {
         return;
     };
-    if let Err(e) = std::fs::write(history_path(), text) {
-        log::info!("[accel] 写入下载历史失败: {e}");
+    // 先写临时文件再 rename，避免写一半断电/崩溃留下坏 JSON。
+    let target = history_path();
+    let tmp = target.with_extension(format!("json.tmp-{}", std::process::id()));
+    match std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &target)) {
+        Ok(()) => {}
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            log::info!("[accel] 写入下载历史失败: {e}");
+        }
     }
 }
 
@@ -252,6 +337,25 @@ fn record_history(entry: &TaskEntry, status: &str, size: i64) {
         finished_at: now_ms(),
         status: status.to_string(),
         save_dir: entry.save_dir.to_string_lossy().into_owned(),
+        max_segments: entry.max_segments.load(Ordering::Relaxed),
+        peak_conns: entry.peak_conns.load(Ordering::Relaxed),
+        avg_bps: {
+            let ms = entry.download_elapsed_ms.load(Ordering::Relaxed);
+            let b = entry.download_bytes.load(Ordering::Relaxed);
+            if ms > 0 && b > 0 {
+                (b as f64 / (ms as f64 / 1000.0)) as i64
+            } else {
+                0
+            }
+        },
+        elapsed_ms: {
+            let ms = entry.download_elapsed_ms.load(Ordering::Relaxed);
+            if ms > 0 {
+                ms
+            } else {
+                entry.started_at.elapsed().as_millis() as i64
+            }
+        },
     });
 }
 
@@ -278,28 +382,15 @@ pub async fn accel_history_clear() -> Result<(), String> {
     Ok(())
 }
 
-/// 进度速度平滑时间常数（秒）。
+/// 界面速度的统计窗口（毫秒）。
 ///
-/// 用户实测反馈：选 32 线程后界面速度在 40 多到 160 MB/s 之间来回跳，用户要的是「稳」。
-/// 原实现是固定 α=0.3 的 EMA（等效时间常数 ≈0.67s），压不住 200ms 上报粒度下的
-/// 突发抖动（32 条连接的到达分布本身就不均匀）。改为按实际 dt 计算系数的指数滑动
-/// 平均，时间常数 1.5s：真实吞吐发生阶跃时显示值仍在 ~1.5s 内跟上（ETA 不失真），
-/// 而 200ms 级的窗口抖动被平均掉。
-const SPEED_EMA_TAU_SECS: f64 = 1.5;
+/// 旧实现是时间常数 1.5s 的 EMA：真实吞吐 1 秒就到 157 MB/s，界面却要
+/// 4~5 秒才爬到接近值，用户截图里「峰值 142」正是被 EMA 压过的显示值，
+/// 于是判定「峰值都达不到 NDM 的平均值」。改成 800ms 滑动窗口后：
+/// - 起步第一帧（约 200ms）就能按真实字节差/时间给出接近满速的读数；
+/// - 窗口内取平均，仍然能压住 200ms 级的到达抖动，不是瞬时毛刺。
+const SPEED_WINDOW_MS: u128 = 1200;
 
-/// 按真实经过时间推进速度 EMA（与上报节奏解耦：dt 越大，本帧权重越高）。
-/// 首帧（ema 尚未建立）直接取瞬时值，避免从 0 缓慢爬升造成「起步很慢」的观感。
-fn speed_ema_step(ema: f64, inst: f64, dt: f64) -> f64 {
-    if !inst.is_finite() {
-        return ema.max(0.0);
-    }
-    let inst = inst.max(0.0);
-    if ema <= 0.0 || !ema.is_finite() {
-        return inst;
-    }
-    let alpha = (dt / SPEED_EMA_TAU_SECS).clamp(0.0, 1.0);
-    ema * (1.0 - alpha) + inst * alpha
-}
 fn snapshot(entry: &TaskEntry, speed_bps: i64, segments: Vec<SegmentDto>) -> AccelTaskSnapshot {
     AccelTaskSnapshot {
         id: entry.id.clone(),
@@ -312,6 +403,9 @@ fn snapshot(entry: &TaskEntry, speed_bps: i64, segments: Vec<SegmentDto>) -> Acc
         status: entry.status.load(Ordering::Relaxed),
         error_message: entry.error_message.lock().unwrap().clone(),
         segments,
+        active_conns: entry.active_conns.load(Ordering::Relaxed),
+        max_segments: entry.max_segments.load(Ordering::Relaxed),
+        created_seq: entry.created_seq,
     }
 }
 
@@ -385,6 +479,11 @@ pub async fn accel_start_impl(
     if url.is_empty() {
         return Err("URL 不能为空".into());
     }
+    // 线程档位归一：<=0 视为自动；手选档硬上限 64（引擎 MAX_SEGMENTS）。
+    // 快照里显示的 max_segments 必须就是引擎真实使用的上限，不能出现
+    // “设置 128 / 显示 128 / 实际 64”这种对不上账的情况。
+    let max_segments = max_segments.and_then(|v| if v > 0 { Some(v.min(64)) } else { None });
+    ensure_limiter_refill();
 
     // 保存目录优先级：调用方显式指定 > 应用内「下载位置」设置 > 系统下载目录
     // （同步段就定下来，占位任务立刻有落点；探测挪进异步段不再阻塞弹窗）
@@ -417,6 +516,7 @@ pub async fn accel_start_impl(
         .or(if url_last.is_empty() { None } else { Some(url_last) })
         .unwrap_or_else(|| "download.bin".to_string());
     let placeholder_name = nx_dl_engine::downloader::sanitize_filename(&placeholder_name);
+    let name_guard = NAME_REG_LOCK.lock().await;
     let avoid_ids: HashSet<String> = tasks()
         .lock()
         .unwrap()
@@ -448,11 +548,20 @@ pub async fn accel_start_impl(
         runner_gen: AtomicI64::new(0),
         runner_active: AtomicBool::new(false),
         preparing: AtomicBool::new(true),
+        active_conns: AtomicI32::new(0),
+        peak_conns: AtomicI32::new(0),
+        download_elapsed_ms: AtomicI64::new(0),
+        download_bytes: AtomicI64::new(0),
+        max_segments: AtomicI32::new(max_segments.unwrap_or(0)),
     });
     tasks().lock().unwrap().insert(entry.id.clone(), entry.clone());
+    drop(name_guard);
 
-    // 下载开始即弹独立下载窗（NDM 式）：占位任务一注册就弹，转圈时间不再挡住弹窗
-    crate::dl_popup::show_task_popup(&app, &entry.id, &entry.file_name, &entry.url, source);
+    // v1.3.1：占位任务阶段不弹窗。探测拿到真实文件名后由 prepare_and_launch
+    // 统一弹一次——旧实现“占位先弹、改名再弹”在并发任务下会开出同名的多个
+    // 窗口/旧内容回灌（用户看到的叠窗与白屏）。晚 0.2~0.4 秒，但窗口出现即
+    // 带真实文件名，且每个任务只有一个窗口。
+    let _ = source;
 
     // 异步段：探测 + 规划 + 重注册 + 启动下载。占位任务取消后这里要能感知并退出。
     let spawn_app = app.clone();
@@ -494,11 +603,7 @@ async fn prepare_and_launch(
         return Err("任务已取消".into());
     }
 
-    let proxy = ProxyConfig {
-        mode: nx_dl_engine::proxy_config::ProxyMode::System,
-        ..Default::default()
-    };
-    let client = build_client(&proxy, "").map_err(|e| e.to_string())?;
+    let client = shared_client()?;
     let spec = RequestSpec::empty_get();
     let info = match resolve_file_info(&client, &url, &spec).await {
         Ok(i) => i,
@@ -524,10 +629,14 @@ async fn prepare_and_launch(
 
     // 真实文件名：探测结果优先（服务器 Content-Disposition / 重定向路径），
     // 调用方显式指定 > 探测 > 占位名。一律过引擎清洗。
-    let raw_name = file_name_hint
+    // v1.3.1：服务器探测出的真实文件名优先（含后缀），调用方 hint 只做兜底。
+    // 旧顺序是 hint 优先——浏览器扩展把 Chrome 的临时名（如 V5.bin）带进来时，
+    // 窗口和落盘文件都会用临时名，而不是服务器上的 winsetup_xxx.exe。
+    // 用户要求“下载窗口显示真实文件名 + 后缀”，这里以 probe/Content-Disposition
+    // 的完整文件名为准；probe 为空时才退回 hint/占位名。
+    let raw_name = Some(info.file_name.clone())
         .filter(|s| !s.trim().is_empty())
-        .or(Some(info.file_name.clone()))
-        .filter(|s| !s.trim().is_empty())
+        .or_else(|| file_name_hint.filter(|s| !s.trim().is_empty()))
         .unwrap_or_else(|| placeholder.file_name.clone());
     let raw_name = nx_dl_engine::downloader::sanitize_filename(&raw_name);
 
@@ -556,6 +665,7 @@ async fn prepare_and_launch(
 
     // 真实文件名去重（内存现役 id 全部避开；但排除占位任务自身——否则真实名与
     // 占位名相同时会被去重成 "(1)"，多注册一个任务、多弹一个窗）
+    let name_guard = NAME_REG_LOCK.lock().await;
     let placeholder_id_lc = placeholder.id.to_lowercase();
     let avoid_ids: HashSet<String> = tasks()
         .lock()
@@ -573,6 +683,10 @@ async fn prepare_and_launch(
 
     let db = Db::open(&engine_dir()).await.map_err(|e| e.to_string())?;
     load_domain_conn_caps(&db).await;
+    // 记住本任务手选的线程数：暂停后继续 / 重启恢复都要沿用同一档位。
+    let _ = db
+        .set_config(&format!("task_seg:{name}"), &max_segments.to_string())
+        .await;
     if !info.etag.is_empty() || !info.last_modified.is_empty() {
         let _ = db.set_task_validator(&name, &info.etag, &info.last_modified).await;
     }
@@ -621,6 +735,11 @@ async fn prepare_and_launch(
             runner_gen: AtomicI64::new(0),
             runner_active: AtomicBool::new(false),
             preparing: AtomicBool::new(true),
+            active_conns: AtomicI32::new(0),
+            peak_conns: AtomicI32::new(0),
+            download_elapsed_ms: AtomicI64::new(0),
+            download_bytes: AtomicI64::new(0),
+            max_segments: AtomicI32::new(removed.as_ref().map(|e| e.max_segments.load(Ordering::Relaxed)).unwrap_or(0)),
         });
         if cancelled {
             fresh.token().cancel();
@@ -630,6 +749,7 @@ async fn prepare_and_launch(
         crate::dl_popup::emit_task_removed(&app, &placeholder.id);
         fresh
     };
+    drop(name_guard);
 
     // 准备阶段结束（无论后面是否真的启动 runner）
     placeholder.preparing.store(false, Ordering::SeqCst);
@@ -688,13 +808,13 @@ pub async fn accel_resume(app: AppHandle, id: String) -> Result<(), String> {
     let entry = match entry {
         Some(entry) => entry,
         None => {
-            let Some(total) = db
+            let Some((total, done)) = db
                 .list_unfinished_tasks()
                 .await
                 .map_err(|e| e.to_string())?
                 .into_iter()
                 .find(|(tid, ..)| *tid == id)
-                .map(|(_, _, _, _, total, _)| total)
+                .map(|(_, _, _, _, total, done)| (total, done))
             else {
                 return Err(format!("任务不存在或已完成: {id}"));
             };
@@ -714,7 +834,9 @@ pub async fn accel_resume(app: AppHandle, id: String) -> Result<(), String> {
                 final_path,
                 temp_path,
                 total_bytes: AtomicI64::new(total),
-                downloaded_bytes: AtomicI64::new(0),
+                // 重启续传的起点必须带上 DB 里已下的字节数，否则进度泵会把
+                // 首帧的“累计已下载”当成本次传输量，速度/平均速都会虚高。
+                downloaded_bytes: AtomicI64::new(done),
                 status: AtomicI32::new(5),
                 error_message: Mutex::new(String::new()),
                 created_seq: SEQ.fetch_add(1, Ordering::Relaxed),
@@ -725,6 +847,11 @@ pub async fn accel_resume(app: AppHandle, id: String) -> Result<(), String> {
                 runner_gen: AtomicI64::new(0),
                 runner_active: AtomicBool::new(false),
                 preparing: AtomicBool::new(false),
+                active_conns: AtomicI32::new(0),
+                peak_conns: AtomicI32::new(0),
+                download_elapsed_ms: AtomicI64::new(0),
+                download_bytes: AtomicI64::new(0),
+                max_segments: AtomicI32::new(0),
             });
             tasks().lock().unwrap().insert(entry.id.clone(), entry.clone());
             entry
@@ -757,22 +884,24 @@ pub async fn accel_resume(app: AppHandle, id: String) -> Result<(), String> {
 
     // 旧 runner 可能还在收尾（取消要等下个 chunk 边界）。等它退出再启动，
     // 否则两拨 worker 会同时写同一个临时文件。
+    // 旧 runner 的取消检查发生在 chunk 边界，遇到慢连接/写盘阻塞时可能
+    // 拖到十几秒。旧实现只等 3s 就报「任务正在停止」，用户连点几次都失败，
+    // 看起来就是「继续按钮没用」。这里等到 12s，并把等待过程写日志。
     let mut waited_ms = 0u32;
-    while entry.runner_active.load(Ordering::SeqCst) && waited_ms < 3000 {
+    while entry.runner_active.load(Ordering::SeqCst) && waited_ms < 12_000 {
+        if waited_ms % 1000 == 0 {
+            log::info!("[accel] resume 等待旧 runner 收尾: {} waited={}ms", entry.id, waited_ms);
+        }
         tokio::time::sleep(Duration::from_millis(50)).await;
         waited_ms += 50;
     }
     if entry.runner_active.load(Ordering::SeqCst) {
-        // 等待期间仍然没退出：把暂停意图放回去，界面保持「已暂停」，用户可再点
         entry.pause_requested.store(true, Ordering::SeqCst);
-        return Err("任务正在停止，请稍候再点继续".into());
+        return Err("任务正在停止（旧连接尚未退出），请 5 秒后再点继续".into());
     }
+    log::info!("[accel] resume {}: 旧 runner 已退出 waited={}ms", entry.id, waited_ms);
 
-    let proxy = ProxyConfig {
-        mode: nx_dl_engine::proxy_config::ProxyMode::System,
-        ..Default::default()
-    };
-    let client = build_client(&proxy, "").map_err(|e| e.to_string())?;
+    let client = shared_client()?;
     let spec = RequestSpec::empty_get();
 
     let total = entry.total_bytes.load(Ordering::Relaxed);
@@ -789,7 +918,21 @@ pub async fn accel_resume(app: AppHandle, id: String) -> Result<(), String> {
     };
     entry.status.store(5, Ordering::Relaxed);
     emit_snapshot(&app, &entry, 0, Vec::new());
-    spawn_runner(app, entry, client, info, spec, db, 0);
+    // 沿用任务原定的线程档位：内存态优先，重启后的任务从持久层取回。
+    let mem_seg = entry.max_segments.load(Ordering::Relaxed);
+    let seg = if mem_seg > 0 {
+        mem_seg
+    } else {
+        db.get_config(&format!("task_seg:{}", entry.id))
+            .await
+            .ok()
+            .flatten()
+            .and_then(|v| v.parse::<i32>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(0)
+    };
+    entry.max_segments.store(seg, Ordering::Relaxed);
+    spawn_runner(app, entry, client, info, spec, db, seg);
     Ok(())
 }
 
@@ -797,8 +940,24 @@ pub async fn accel_resume(app: AppHandle, id: String) -> Result<(), String> {
 /// 下载中移除同样生效（先取消令牌，worker 逐 chunk 检查取消后很快退出，
 /// 延迟删除避开 Windows 上句柄未释放导致的删除失败）。
 #[tauri::command]
-pub async fn accel_cancel(app: AppHandle, id: String) -> Result<(), String> {
-    let removed = tasks().lock().unwrap().remove(&id);
+pub async fn accel_cancel(
+    app: AppHandle,
+    id: String,
+    seq: Option<u64>,
+) -> Result<(), String> {
+    // seq 是前端卡片/弹窗看到的任务创建序号。同名新任务复用 id 时，旧弹窗
+    // 迟到的取消不能把新任务删掉；None/0（重启扫描出的旧卡片）保留旧语义。
+    let strict_seq = seq.filter(|s| *s > 0);
+    let removed = {
+        let mut map = tasks().lock().unwrap();
+        match strict_seq {
+            Some(want) => match map.get(&id) {
+                Some(entry) if entry.created_seq == want => map.remove(&id),
+                _ => None,
+            },
+            None => map.remove(&id),
+        }
+    };
     match removed {
         Some(entry) => {
             entry.token().cancel();
@@ -809,25 +968,62 @@ pub async fn accel_cancel(app: AppHandle, id: String) -> Result<(), String> {
             // 写一条「已取消」历史（写盘失败不影响取消流程）
             let done = entry.downloaded_bytes.load(Ordering::Relaxed);
             record_history(&entry, HISTORY_STATUS_CANCELLED, done);
-            // 持久层立即清理：worker 后续的段进度写入因行不存在静默失效
-            // （与 epoch 守卫同语义），不会复活已删除任务。
-            let _ = remove_state_rows(&entry.id).await;
-            let temp = entry.temp_path.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(1500)).await;
-                let _ = tokio::fs::remove_file(&temp).await;
-            });
-            // 任务已移除：通知所有窗口（下载弹窗据此关闭自己）
+            // 先广播移除：界面卡片与下载弹窗必须「立刻消失」。
+            // v1.3.0 之前这里 await 完 SQLite 删行才返回，前端又 await 完才删卡片，
+            // 实测取消到消失要 1 秒以上（用户投诉）。DB 清理与临时文件删除
+            // 都不是用户可见路径，挪到后台任务里做。
             crate::dl_popup::emit_task_removed(&app, &id);
+            tokio::spawn(async move {
+                // 同名新任务已经接手（同一 id 指向新 entry）：绝不能删它刚写入
+                // 的 DB 行或临时文件。
+                if tasks().lock().unwrap().contains_key(&entry.id) {
+                    return;
+                }
+                // 持久层清理：worker 后续的段进度写入因行不存在静默失效
+                // （与 epoch 守卫同语义），不会复活已删除任务。
+                let _ = remove_state_rows(&entry.id).await;
+                // 临时文件可能还被 worker 的写句柄占着：重试到 6 秒，
+                // 避免取消后残留 .fdownloading（Windows 删除会失败）。
+                let temp = entry.temp_path.clone();
+                for _ in 0..20 {
+                    if tasks().lock().unwrap().contains_key(&entry.id) {
+                        break;
+                    }
+                    match tokio::fs::remove_file(&temp).await {
+                        Ok(()) => break,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                        Err(_) => tokio::time::sleep(Duration::from_millis(300)).await,
+                    }
+                }
+            });
             Ok(())
         }
         // 取消是幂等操作：重复取消（弹窗自动关闭时再次触发）不应报「任务不存在」。
-        // 即使任务已被移除，也广播一次移除事件让残留弹窗立即关闭，然后静默成功。
+        // seq 明确不匹配时说明卡片/弹窗已过期：绝不能再广播 remove（那会关掉
+        // 同名新任务的窗口/卡片）；只有旧式无 seq 调用才补一次移除事件。
         None => {
-            crate::dl_popup::emit_task_removed(&app, &id);
+            if strict_seq.is_none() {
+                crate::dl_popup::emit_task_removed(&app, &id);
+            }
             Ok(())
         },
     }
+}
+
+/// 查找同一 URL 的活跃任务（准备中/下载中/已暂停）。
+///
+/// 浏览器里同时存在旧版与新版扩展时，同一个下载会被两个扩展各 POST 一次；
+/// 桥接层用这个函数复用已有任务，避免生成两个同名文件和两条进度。
+pub fn find_active_by_url(url: &str) -> Option<AccelTaskSnapshot> {
+    let target = crate::url_norm::normalize_url(url);
+    let map = tasks().lock().unwrap();
+    map.values()
+        .find(|e| {
+            e.url == target
+                && !e.explicit_cancel.load(Ordering::Relaxed)
+                && matches!(e.status.load(Ordering::Relaxed), 0 | 1 | 2 | 5)
+        })
+        .map(|e| snapshot(e, 0, Vec::new()))
 }
 
 #[tauri::command]
@@ -909,6 +1105,7 @@ pub fn accel_reveal_file(path: String) -> Result<(), String> {
 /// 全局限速（字节/秒，0 = 不限速）。Token bucket 对所有并发任务生效。
 #[tauri::command]
 pub async fn accel_set_speed_limit(limit_bps: u64) -> Result<(), String> {
+    ensure_limiter_refill();
     LIMITER.set_limit(limit_bps);
     Ok(())
 }
@@ -954,6 +1151,9 @@ pub async fn accel_scan_unfinished() -> Vec<AccelTaskSnapshot> {
             status: STATUS_PAUSED,
             error_message: String::new(),
             segments: Vec::new(),
+            active_conns: 0,
+            max_segments: 0,
+            created_seq: 0,
         });
     }
     out
@@ -1040,6 +1240,16 @@ pub async fn auto_resume_unfinished(app: AppHandle) {
 // 下载执行
 // ---------------------------------------------------------------------------
 
+/// 注册表里当前 id 对应的还是不是这个 Arc（被取消/被同名新任务取代时 false）。
+fn registry_owns(entry: &Arc<TaskEntry>) -> bool {
+    tasks()
+        .lock()
+        .unwrap()
+        .get(&entry.id)
+        .map(|e| std::sync::Arc::ptr_eq(e, entry))
+        .unwrap_or(false)
+}
+
 fn spawn_runner(
     app: AppHandle,
     entry: Arc<TaskEntry>,
@@ -1049,6 +1259,12 @@ fn spawn_runner(
     db: Db,
     max_segments: i32,
 ) {
+    // 探测/继续期间任务可能已经被取消并从注册表移除；此时绝不能再起 runner，
+    // 否则卡片消失了文件还在后台下，甚至写出 completed 历史。
+    if !registry_owns(&entry) {
+        log::info!("[accel] spawn skipped (task removed): {}", entry.id);
+        return;
+    }
     // 新一代 runner：旧 runner（暂停收尾中的那个）从这一刻起作废，它的终态
     // 写入不再生效，不会把刚「继续」起来的任务又改回暂停/失败。
     let gen = entry.runner_gen.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1086,6 +1302,13 @@ async fn run_task(
         return;
     }
     if !entry.is_current(gen) {
+        return;
+    }
+    // 被取消（移出注册表）或取消令牌已触发：不要在界面上再点亮“下载中”。
+    if entry.explicit_cancel.load(Ordering::Relaxed)
+        || cancel.is_cancelled()
+        || !registry_owns(&entry)
+    {
         return;
     }
 
@@ -1152,6 +1375,9 @@ async fn run_task(
     if !entry.is_current(gen) {
         return;
     }
+    if entry.explicit_cancel.load(Ordering::Relaxed) || !registry_owns(&entry) {
+        return;
+    }
 
     match result {
         Ok(bytes) => {
@@ -1164,8 +1390,27 @@ async fn run_task(
                 finish_error(&app, &entry, msg).await;
                 return;
             }
+            // 数据已收完，进入合并/落盘阶段：先把状态推给界面，避免
+            // 用户看到 100% 但速度 0、以为卡死（NDM 有合并进度条）。
+            entry.status.store(STATUS_FINALIZING, Ordering::Relaxed);
+            emit_snapshot(&app, &entry, 0, Vec::new());
+            let finalize_started = Instant::now();
             if let Err(e) = finalize_file(&entry.temp_path, &entry.final_path).await {
                 finish_error(&app, &entry, format!("落盘失败：{e}")).await;
+                return;
+            }
+            log::info!(
+                "[accel] task {} finalize (sync+rename) took {:.2}s",
+                entry.id,
+                finalize_started.elapsed().as_secs_f64()
+            );
+            // 取消恰好撞上收尾：不能写 completed 历史，也不能把文件留给用户。
+            // 只有确认没有同名新任务时才删 final，避免误删新任务的落盘文件。
+            if entry.explicit_cancel.load(Ordering::Relaxed) || !registry_owns(&entry) {
+                let has_new = tasks().lock().unwrap().contains_key(&entry.id);
+                if !has_new {
+                    let _ = tokio::fs::remove_file(&entry.final_path).await;
+                }
                 return;
             }
             entry.status.store(STATUS_COMPLETED, Ordering::Relaxed);
@@ -1225,8 +1470,18 @@ async fn run_task(
                             .await;
                             return;
                         }
+                        if entry.explicit_cancel.load(Ordering::Relaxed) || !registry_owns(&entry) {
+                            return;
+                        }
                         if let Err(e) = finalize_file(&entry.temp_path, &entry.final_path).await {
                             finish_error(&app, &entry, format!("落盘失败：{e}")).await;
+                            return;
+                        }
+                        if entry.explicit_cancel.load(Ordering::Relaxed) || !registry_owns(&entry) {
+                            let has_new = tasks().lock().unwrap().contains_key(&entry.id);
+                            if !has_new {
+                                let _ = tokio::fs::remove_file(&entry.final_path).await;
+                            }
                             return;
                         }
                         entry.status.store(STATUS_COMPLETED, Ordering::Relaxed);
@@ -1273,7 +1528,11 @@ async fn download_multi(
         supports_range: info.supports_range,
     });
     let count = if max_segments > 0 {
-        advice.segments.min(max_segments)
+        // 用户手选线程数是权威值：不再被 segment_advisor 的“建议值”压小
+        // （旧实现 min(advice, max) 会在中小文件上把 24 线程悄悄变成 16）。
+        // 硬上限仍由 MAX_SEGMENTS / 任务大小约束。这样“设置 24 ⇒ 实际 24 连接”，
+        // 与 NDM 的 24 线程口径一致，也是用户复核线程数的依据。
+        max_segments.clamp(1, AUTO_SEGMENT_CEILING)
     } else {
         advice.segments.min(AUTO_SEGMENT_CEILING)
     };
@@ -1291,11 +1550,17 @@ async fn download_multi(
     let pump_app = app.clone();
     let pump_entry = entry.clone();
     let pump_cancel = cancel.clone();
+    let transfer_started = Instant::now();
+    let configured_threads = max_segments;
+    // 本 session 开始前已落盘的字节数：续传时首帧兜底速度只能算增量。
+    let session_start_bytes = entry.downloaded_bytes.load(Ordering::Relaxed);
     let pump = tokio::spawn(async move {
         let mut last_emit = Instant::now() - Duration::from_secs(1);
-        let mut last_bytes: i64 = 0;
-        let mut last_time = Instant::now();
-        let mut speed_ema: f64 = 0.0;
+        let mut samples: VecDeque<(Instant, i64)> = VecDeque::new();
+        let mut speed_bps: f64 = 0.0;
+        let mut max_active_conns: i32 = 0;
+        let mut logged_100 = false;
+        let mut logged_150 = false;
         while let Some(up) = progress_rx.recv().await {
             pump_entry
                 .total_bytes
@@ -1303,13 +1568,58 @@ async fn download_multi(
             pump_entry
                 .downloaded_bytes
                 .store(up.downloaded_bytes, Ordering::Relaxed);
+            pump_entry
+                .active_conns
+                .store(up.active_conns, Ordering::Relaxed);
+            pump_entry
+                .peak_conns
+                .fetch_max(up.active_conns, Ordering::Relaxed);
+            max_active_conns = max_active_conns.max(up.active_conns);
             let now = Instant::now();
-            let dt = now.duration_since(last_time).as_secs_f64();
-            if up.downloaded_bytes >= last_bytes && dt > 0.05 {
-                let inst = (up.downloaded_bytes - last_bytes) as f64 / dt;
-                speed_ema = speed_ema_step(speed_ema, inst, dt);
-                last_bytes = up.downloaded_bytes;
-                last_time = now;
+            samples.push_back((now, up.downloaded_bytes));
+            // 只保留最近 800ms；首帧不足一个窗口时按「实际经过时间」算，
+            // 既不会把起步速度除以整个窗口而低估，也不会拿旧任务残留样本。
+            while samples.len() > 2
+                && now
+                    .duration_since(samples.front().map(|s| s.0).unwrap_or(now))
+                    .as_millis()
+                    > SPEED_WINDOW_MS
+            {
+                samples.pop_front();
+            }
+            if let (Some(first), Some(last)) = (samples.front(), samples.back()) {
+                let span = last.0.duration_since(first.0).as_secs_f64();
+                if span > 0.05 && last.1 >= first.1 {
+                    speed_bps = (last.1 - first.1) as f64 / span;
+                }
+            }
+            let elapsed = transfer_started.elapsed().as_secs_f64();
+            // 首帧只有 1 个采样点时还差不出瞬时速度，界面会先显示“--”；
+            // 用“已下载 / 已用时”兜底，让弹窗从第一帧就有真实速度可看
+            // （后续帧自动切回 800ms 窗口的瞬时值）。
+            let session_bytes = (up.downloaded_bytes - session_start_bytes).max(0);
+            if speed_bps <= 0.0 && session_bytes > 0 && elapsed > 0.05 {
+                speed_bps = session_bytes as f64 / elapsed;
+            }
+            if !logged_100 && speed_bps >= 100.0 * 1_000_000.0 {
+                logged_100 = true;
+                log::info!(
+                    "[accel] task {} speed ramp: {:.1} MB/s at {:.2}s (configured_threads={})",
+                    pump_entry.id,
+                    speed_bps / 1_000_000.0,
+                    elapsed,
+                    configured_threads
+                );
+            }
+            if !logged_150 && speed_bps >= 150.0 * 1_000_000.0 {
+                logged_150 = true;
+                log::info!(
+                    "[accel] task {} speed ramp: {:.1} MB/s at {:.2}s (configured_threads={})",
+                    pump_entry.id,
+                    speed_bps / 1_000_000.0,
+                    elapsed,
+                    configured_threads
+                );
             }
             let status_now = pump_entry.status.load(Ordering::Relaxed);
             let terminal = status_now == 2 || status_now == 3 || status_now == 4;
@@ -1329,7 +1639,7 @@ async fn download_multi(
                 emit_snapshot(
                     &pump_app,
                     &pump_entry,
-                    speed_ema as i64,
+                    speed_bps as i64,
                     segs,
                 );
             }
@@ -1337,6 +1647,7 @@ async fn download_multi(
                 break;
             }
         }
+        max_active_conns
     });
 
     let gen = SPAWN_GEN.fetch_add(1, Ordering::Relaxed);
@@ -1360,11 +1671,39 @@ async fn download_multi(
         gen,
         max_segments <= 0, // 只有 Auto 档允许 hint 解封；用户显式段数为硬上限
         None,
+        max_segments > 0, // 用户手选段数：固定并发，立即满速起步
     )
     .await;
 
     drop(progress_tx);
-    let _ = pump.await;
+    let max_active_conns = pump.await.unwrap_or(0);
+    let elapsed = transfer_started.elapsed().as_secs_f64();
+    let bytes = match &result {
+        Ok(b) => *b as f64,
+        Err(_) => entry.downloaded_bytes.load(Ordering::Relaxed) as f64,
+    };
+    let session_bytes = (bytes as i64 - session_start_bytes).max(0);
+    let avg_mb_s = if elapsed > 0.0 {
+        session_bytes as f64 / 1_000_000.0 / elapsed
+    } else {
+        0.0
+    };
+    entry
+        .download_elapsed_ms
+        .store((elapsed * 1000.0) as i64, Ordering::Relaxed);
+    // 历史平均只用本次 session 的字节数（续传时不含已落盘的旧进度）。
+    entry
+        .download_bytes
+        .store(session_bytes, Ordering::Relaxed);
+    log::info!(
+        "[accel] task {} transfer summary: bytes={} elapsed={:.2}s avg={:.1} MB/s max_conns={} configured_threads={}",
+        entry.id,
+        bytes as u64,
+        elapsed,
+        avg_mb_s,
+        max_active_conns,
+        max_segments
+    );
     result.map(|b| b as u64)
 }
 
@@ -1383,6 +1722,7 @@ async fn single_stream(
     resume_from: u64,
     validator: &str,
 ) -> Result<u64, DownloadError> {
+    let stream_started = Instant::now();
     let mut req_spec = spec.clone();
     if resume_from > 0 {
         req_spec
@@ -1433,9 +1773,8 @@ async fn single_stream(
     let mut stream = resp.bytes_stream();
     let mut downloaded: u64 = start;
     let mut last_emit = Instant::now() - Duration::from_secs(1);
-    let mut last_bytes: u64 = start;
-    let mut last_time = Instant::now();
-    let mut speed_ema: f64 = 0.0;
+    let mut samples: VecDeque<(Instant, u64)> = VecDeque::new();
+    let mut speed_bps: f64 = 0.0;
 
     use futures_util::StreamExt;
     use tokio::io::AsyncWriteExt;
@@ -1449,12 +1788,20 @@ async fn single_stream(
         entry.downloaded_bytes.store(downloaded as i64, Ordering::Relaxed);
 
         let now = Instant::now();
-        let dt = now.duration_since(last_time).as_secs_f64();
-        if dt > 0.05 {
-            let inst = (downloaded - last_bytes) as f64 / dt;
-            speed_ema = speed_ema_step(speed_ema, inst, dt);
-            last_bytes = downloaded;
-            last_time = now;
+        samples.push_back((now, downloaded));
+        while samples.len() > 2
+            && now
+                .duration_since(samples.front().map(|s| s.0).unwrap_or(now))
+                .as_millis()
+                > SPEED_WINDOW_MS
+        {
+            samples.pop_front();
+        }
+        if let (Some(first), Some(last)) = (samples.front(), samples.back()) {
+            let span = last.0.duration_since(first.0).as_secs_f64();
+            if span > 0.05 && last.1 >= first.1 {
+                speed_bps = (last.1 - first.1) as f64 / span;
+            }
         }
         if now.duration_since(last_emit).as_millis() >= 200 {
             last_emit = now;
@@ -1464,12 +1811,18 @@ async fn single_stream(
                 end_byte: total as i64 - 1,
                 downloaded_bytes: downloaded as i64,
             }];
-            let snap = snapshot(entry, speed_ema as i64, seg);
+            let snap = snapshot(entry, speed_bps as i64, seg);
             let _ = app.emit(PROGRESS_EVENT, &snap);
         }
     }
     file.flush().await?;
     file.get_ref().sync_all().await?;
+    entry
+        .download_elapsed_ms
+        .store(stream_started.elapsed().as_millis() as i64, Ordering::Relaxed);
+    entry
+        .download_bytes
+        .store(downloaded as i64, Ordering::Relaxed);
     Ok(downloaded)
 }
 
@@ -1556,8 +1909,11 @@ fn range_fatal(e: &DownloadError) -> bool {
 }
 
 async fn finalize_file(temp: &std::path::Path, dest: &std::path::Path) -> std::io::Result<()> {
+    // 最终 sync 最多等 2 秒：本机实测 1 GB 文件在后台刷盘/杀软扫描撞车时
+    // sync_all 可拖到 28 秒，界面就是“合并中卡死”。2 秒后数据已在页缓存，
+    // 直接 rename 让文件可用，OS 继续后台写回；常态仍能在 0.4 秒内完成。
     if let Ok(f) = tokio::fs::OpenOptions::new().append(true).open(temp).await {
-        let _ = f.sync_all().await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), f.sync_all()).await;
     }
     tokio::fs::rename(temp, dest).await
 }
@@ -1614,6 +1970,17 @@ fn full_segments(total: i64) -> Vec<SegmentDto> {
 }
 
 fn emit_snapshot(app: &AppHandle, entry: &TaskEntry, speed_bps: i64, segments: Vec<SegmentDto>) {
+    // 取消后的迟到帧必须丢弃：accel_cancel 已把任务移出注册表，但旧 runner
+    // 的暂停收尾还会 emit 一帧 status=2。前端收到后会把刚删掉的卡片重新
+    // 加回列表（用户看到「取消了还留在任务列表，继续也点不动」）。
+    // 用 Arc 指针判等而不是只看 id：同名新任务不能被旧 runner 的帧覆盖。
+    let current = tasks().lock().unwrap().get(&entry.id).cloned();
+    let Some(current) = current else {
+        return;
+    };
+    if !std::ptr::eq(std::sync::Arc::as_ptr(&current), entry) {
+        return;
+    }
     let snap = snapshot(entry, speed_bps, segments);
     let _ = app.emit(PROGRESS_EVENT, &snap);
 }
@@ -1636,6 +2003,10 @@ mod tests {
             finished_at,
             status: HISTORY_STATUS_COMPLETED.to_string(),
             save_dir: "C:\\Users\\me\\Downloads".to_string(),
+            max_segments: 24,
+            peak_conns: 26,
+            avg_bps: 0,
+            elapsed_ms: 10_000,
         }
     }
 

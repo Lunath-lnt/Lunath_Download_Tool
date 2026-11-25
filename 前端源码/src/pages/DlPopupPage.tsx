@@ -317,7 +317,8 @@ export default function DlPopupPage() {
       <VStack flex={1} minH={0} align="stretch" spacing={0} p={4} pb={3} overflow="hidden">
         {removed ? null : (
           <>
-            <VStack align="stretch" spacing={4} flex={1} minH={0} overflowY="auto">
+            {/* 不设 flex=1：内容有多高就占多高，避免把操作区顶到窗口底部而中间留一大片空白 */}
+            <VStack align="stretch" spacing={4} minH={0} overflowY="auto">
             {/* 信息区 */}
             <VStack align="stretch" spacing={2} bg={cardBg} borderRadius="10px" p={3}>
               <Row
@@ -343,14 +344,19 @@ export default function DlPopupPage() {
               />
               <Row label={t("downloadAccel.popupEta")} value={eta} />
               <Row
-                label={t("downloadAccel.popupSegments")}
+                label={task && ((task.maxSegments || 0) > 0 || (task.activeConns || 0) > 0) ? t("downloadAccel.threadsLabel") : t("downloadAccel.popupSegments")}
                 value={
-                  segs.length > 0 && active
-                    ? t("downloadAccel.popupSegmentsCount", { count: segs.length }) +
-                      (task?.activeConns ? " · " + t("downloadAccel.activeConnections") + " ≈" + task.activeConns : "")
-                    : segs.length > 0
-                      ? t("downloadAccel.popupSegmentsCount", { count: segs.length })
-                      : "--"
+                  task && ((task.maxSegments || 0) > 0 || (task.activeConns || 0) > 0)
+                    ? // 手选线程/有真实连接数：只报线程数（不再暴露内部分段数量，
+                      // 否则 24 线程会显示成「分段 ×114」，被误读成 114 线程）
+                      t("downloadAccel.threadsCount", { count: task.maxSegments || task.activeConns }) +
+                      (task.activeConns ? " · " + t("downloadAccel.activeConnections") + " ≈" + task.activeConns : "")
+                    : segs.length > 0 && active
+                      ? t("downloadAccel.popupSegmentsCount", { count: segs.length }) +
+                        (task?.activeConns ? " · " + t("downloadAccel.activeConnections") + " ≈" + task.activeConns : "")
+                      : segs.length > 0
+                        ? t("downloadAccel.popupSegmentsCount", { count: segs.length })
+                        : "--"
                 }
               />
             </VStack>

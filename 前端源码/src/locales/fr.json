@@ -34,6 +34,7 @@
     "threadsTitle": "Nombre de threads",
     "threadsAuto": "Threads auto",
     "threadsCount": "{{count}} threads",
+    "threadsLabel": "Threads",
     "historyTitle": "Historique des téléchargements",
     "historyClear": "Effacer",
     "historyCleared": "Historique effacé",
@@ -91,7 +92,8 @@
       "finishedAt": "Terminé",
       "saveDir": "Dossier de sauvegarde",
       "copied": "Copié",
-      "copyFailed": "Échec de la copie"
+      "details": "Détails",
+            "copyFailed": "Échec de la copie"
     },
     "clipboardFound": "Lien de téléchargement trouvé dans le presse-papiers",
     "clipboardUse": "Utiliser ce lien"
@@ -117,18 +119,14 @@
     "langAuto": "Suivre le système",
     "themeMode": "Mode sombre",
     "themeModeDesc": "Basculer entre thème clair et sombre",
+    "popupDataModeTitle": "Données de la fenêtre",
+    "popupDataModeDesc": "Affichage vitesse/temps restant en pause",
+    "popupDataModeRealtime": "Temps réel",
+    "popupDataModeLast": "Dernier affichage",
     "speedLimitTitle": "Limite de vitesse",
-    "speedLimitDesc": "S'applique à tous les téléchargements, modifiable à tout moment"
-  },
-  "speedLimit": {
-    "unlimited": "Illimité",
-    "k64": "64 Ko/s",
-    "k128": "128 Ko/s",
-    "k256": "256 Ko/s",
-    "k512": "512 Ko/s",
-    "m1": "1 Mo/s",
-    "m2": "2 Mo/s",
-    "m5": "5 Mo/s",
-    "m10": "10 Mo/s"
+    "speedLimitDesc": "S’applique à tous les téléchargements ; 0 = illimité",
+    "speedLimitUnitKb": "Ko/s",
+    "speedLimitUnitMb": "Mo/s",
+    "extensionDesc": "L’extension est disponible sur le Microsoft Edge Add-ons Store. Cliquez sur « Ouvrir la boutique d’extensions », puis utilisez l’interrupteur de prise en charge."
   }
 }

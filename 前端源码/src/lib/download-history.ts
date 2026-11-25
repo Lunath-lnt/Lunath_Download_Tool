@@ -28,6 +28,14 @@ export interface DownloadHistoryItem {
   status: DownloadHistoryStatus;
   /** 保存目录（用于「打开所在文件夹」）。 */
   saveDir: string;
+  /** 线程档位（0 = 自动）。旧记录缺省为 0。 */
+  maxSegments?: number;
+  /** 实际达到过的最大并发连接数。旧记录缺省为 0。 */
+  peakConns?: number;
+  /** 实际传输平均速度（bytes/s，不含探测/准备）。旧记录缺省为 0。 */
+  avgBps?: number;
+  /** 实际传输耗时（毫秒，不含探测/准备）。旧记录缺省为 0。 */
+  elapsedMs?: number;
 }
 
 /** 展示用历史列表条数上限（后端也会截断，这里再兜一层）。 */
@@ -62,6 +70,10 @@ export function normalizeHistory(raw: unknown): DownloadHistoryItem[] {
       finishedAt: toFiniteNumber(r.finishedAt),
       status,
       saveDir: typeof r.saveDir === "string" ? r.saveDir : "",
+      maxSegments: Math.max(0, Math.round(toFiniteNumber(r.maxSegments))),
+      peakConns: Math.max(0, Math.round(toFiniteNumber(r.peakConns))),
+      avgBps: Math.max(0, Math.round(toFiniteNumber(r.avgBps))),
+      elapsedMs: Math.max(0, Math.round(toFiniteNumber(r.elapsedMs))),
     });
   }
   return out;

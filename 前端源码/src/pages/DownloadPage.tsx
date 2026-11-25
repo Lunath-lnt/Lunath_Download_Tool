@@ -37,13 +37,21 @@ import {
   Copy,
   ChevronDown,
   ChevronUp,
+  Info,
 } from "lucide-react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { loadSetting, saveSetting } from "@/lib/settings-persist";
 import { Panel } from "@/components/ui/panel";
-import { averageSpeed, flushSpeedStats, getSpeedStats, recordSpeed } from "@/lib/speed-stats";
+import { averageSpeed, dropSpeedStats, flushSpeedStats, getSpeedStats, recordSpeed } from "@/lib/speed-stats";
 import { CustomSelect } from "@/components/special/custom-select";
-import { friendlyStartError, useSmoothedTasks } from "@/lib/accel-shared";
+import {
+  buildSegmentBuckets,
+  fileNameForDisplay,
+  formatSpeed,
+  friendlyStartError,
+  useSmoothedTasks,
+  STATUS_FINALIZING,
+} from "@/lib/accel-shared";
 import { explainErrorText } from "@/lib/error-explain";
 import { useThemeColor } from "@/contexts/theme-color-context";
 import {
@@ -81,6 +89,8 @@ interface AccelTask {
   errorMessage: string;
   segments: SegmentDto[];
   activeConns?: number;
+  maxSegments?: number;
+  createdSeq?: number;
 }
 
 const STATUS_PENDING = 0;
@@ -89,6 +99,9 @@ const STATUS_PAUSED = 2;
 const STATUS_COMPLETED = 3;
 const STATUS_ERROR = 4;
 const STATUS_PREPARING = 5;
+
+/** 显示速度的指数平滑时间常数（秒） */
+const SPEED_SMOOTH_TAU_SEC = 0.8;
 
 function formatBytes(n: number): string {
   if (!n || n <= 0) return "0 B";
@@ -100,11 +113,6 @@ function formatBytes(n: number): string {
     i++;
   }
   return `${v >= 100 || i === 0 ? Math.round(v) : v.toFixed(1)} ${units[i]}`;
-}
-
-function formatSpeed(bps: number): string {
-  if (!bps || bps <= 0) return "0 KB/s";
-  return `${formatBytes(bps)}/s`;
 }
 
 function formatEta(seconds: number): string {
@@ -119,7 +127,8 @@ function formatEta(seconds: number): string {
 }
 
 export default function DownloadPage() {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const speedLang: "zh" | "en" = i18n.language?.startsWith("zh") ? "zh" : "en";
   const toast = useToast();
   const { getActiveColor, getHoverColor, getContrastTextColor } = useThemeColor();
 
@@ -143,6 +152,13 @@ export default function DownloadPage() {
   // 失败任务：展开查看原始报错（同一时间只展开一条，null = 全部收起）
   const [expandedErrorRaw, setExpandedErrorRaw] = useState<string | null>(null);
   const prevSegmentsRef = useRef<Record<string, SegmentDto[]>>({});
+  // 已取消/被移除的任务 id：旧 runner 可能还有一帧迟到进度，收到也不能
+  // 再把卡片加回列表（用户投诉：取消后任务还在，继续按钮无效）。
+  const removedIdsRef = useRef<Set<string>>(new Set());
+  // 速度读数平滑：后端 800ms 窗口本身就在抖，26 条连接每段收尾时读数还会
+  // 掉一截，直接显示就是「数字一直跳」。按时间常数 ~0.8s 做指数平滑，
+  // 波动感下来、真实趋势还在。
+  const smoothSpeedRef = useRef<Record<string, { v: number; at: number }>>({});
 
   // 历史下载记录
   const [history, setHistory] = useState<DownloadHistoryItem[]>([]);
@@ -226,8 +242,12 @@ export default function DownloadPage() {
 
   // 终态外的空分段快照不覆盖已有布局（暂停/错误/重启扫描等场景）
   const upsertTask = useCallback((snap: AccelTask) => {
+    if (removedIdsRef.current.has(snap.id)) return;
     // 速度统计（峰值/最低/平均）：只在真正下载中采样，准备/暂停帧不算
-    if (snap.status === STATUS_DOWNLOADING) recordSpeed(snap.id, snap.speedBps);
+    if (snap.status === STATUS_DOWNLOADING) {
+      const p = snap.totalBytes > 0 ? snap.downloadedBytes / snap.totalBytes : undefined;
+      recordSpeed(snap.id, snap.speedBps, p);
+    }
     // 终态帧落一次盘：已完成 / 失败（取消的任务直接从列表移除，不在这里）
     if (snap.status === STATUS_COMPLETED || snap.status === STATUS_ERROR) flushSpeedStats();
     if (snap.status === STATUS_COMPLETED) {
@@ -240,6 +260,7 @@ export default function DownloadPage() {
           const next = { ...prev };
           delete next[snap.id];
           delete prevSegmentsRef.current[snap.id];
+          delete smoothSpeedRef.current[snap.id];
           return next;
         });
       }, 400);
@@ -254,10 +275,26 @@ export default function DownloadPage() {
           ? old.segments
           : snap.segments;
       const enriched = { ...snap, segments: segs };
+      if (snap.status === STATUS_DOWNLOADING && snap.speedBps > 0) {
+        const now = Date.now();
+        const s = smoothSpeedRef.current[snap.id];
+        if (!s || snap.speedBps <= 0) {
+          smoothSpeedRef.current[snap.id] = { v: snap.speedBps, at: now };
+        } else {
+          const dt = Math.max(0.05, (now - s.at) / 1000);
+          const alpha = 1 - Math.exp(-dt / SPEED_SMOOTH_TAU_SEC);
+          const v = s.v + (snap.speedBps - s.v) * alpha;
+          smoothSpeedRef.current[snap.id] = { v, at: now };
+          enriched.speedBps = Math.round(v);
+        }
+      }
 
       const prevSegs = prevSegmentsRef.current[snap.id];
+      // v1.3.0：优先用引擎回填的真实连接数。旧逻辑拿「本帧有字节增长的分段数」
+      // 推算，动态拆分会把 32 线程显示成 146 线程；只有后端还没给出真实值时
+      // （老快照/单流任务）才退回推算。
       let activeConns = snap.activeConns ?? 0;
-      if (prevSegs && segs.length > 0) {
+      if (activeConns <= 0 && prevSegs && segs.length > 0) {
         activeConns = segs.filter((s) => {
           const p = prevSegs.find((ps) => ps.index === s.index);
           return !p || s.downloadedBytes > p.downloadedBytes;
@@ -315,10 +352,26 @@ export default function DownloadPage() {
     const unlistenProgress = listen<AccelTask>("accel-progress", (e) =>
       upsertTask(e.payload)
     );
+    // 弹窗里点了「取消」/ 任务被彻底移除时，主列表也必须同步消失。
+    // 旧实现只监听 progress，弹窗取消后主列表仍留着那张卡（用户投诉）。
+    const unlistenRemoved = listen<string>("accel-task-removed", (e) => {
+      const id = e.payload;
+      removedIdsRef.current.add(id);
+      setTasks((prev) => {
+        if (!prev[id]) return prev;
+        const next = { ...prev };
+        delete next[id];
+        delete prevSegmentsRef.current[id];
+        return next;
+      });
+      dropSpeedStats(id);
+      void refreshHistory();
+    });
     return () => {
       unlistenProgress.then((fn: UnlistenFn) => fn());
+      unlistenRemoved.then((fn: UnlistenFn) => fn());
     };
-  }, [upsertTask]);
+  }, [refreshHistory, upsertTask]);
 
   // 用户改线程数：立刻记住（含主动选回「自动」），下次进页面恢复
   const handleThreadsChange = useCallback((next: number) => {
@@ -337,6 +390,7 @@ export default function DownloadPage() {
         saveDir: null,
         maxSegments: threads,
       });
+      removedIdsRef.current.delete(snap.id);
       upsertTask(snap);
       setUrl("");
     } catch (e) {
@@ -351,19 +405,77 @@ export default function DownloadPage() {
   };
 
   const handleResume = async (id: string) => {
-    await invoke("accel_resume", { id }).catch(() => {});
+    try {
+      await invoke("accel_resume", { id });
+    } catch (e) {
+      // 旧实现吞掉错误，点了“继续”界面毫无反应；把后端原因直接给用户。
+      toast({
+        id: "ldt-dl",
+        title: explainErrorText(e),
+        status: "error",
+        duration: 5000,
+        isClosable: true,
+      });
+    }
   };
 
-  const handleCancel = async (id: string) => {
-    await invoke("accel_cancel", { id }).catch(() => {});
+  /** 历史详情独立窗口：至少包含最高分段、峰值/最低/平均速度与 URL。 */
+  const openHistoryDetail = async (item: DownloadHistoryItem) => {
+    const stats = getSpeedStats(item.id);
+    const avgFromStats = averageSpeed(stats);
+    // 后端记录的「传输字节 / 传输耗时」是权威平均速；前端采样只作旧记录兜底。
+    const avgBps =
+      item.avgBps && item.avgBps > 0
+        ? item.avgBps
+        : avgFromStats > 0
+          ? avgFromStats
+          : item.elapsedSec > 0 && item.size > 0
+            ? item.size / item.elapsedSec
+            : 0;
+    const params = new URLSearchParams({
+      id: item.id,
+      fileName: item.fileName,
+      url: item.url,
+      size: String(item.size),
+      elapsedSec: String(item.elapsedSec),
+      finishedAt: String(item.finishedAt),
+      status: item.status,
+      saveDir: item.saveDir,
+      peak: String(Math.round(stats?.peak || 0)),
+      low: String(Math.round(stats?.low || 0)),
+      avg: String(Math.round(avgBps)),
+      maxSeg: String(item.maxSegments || 0),
+      peakConns: String(item.peakConns || 0),
+      elapsedMs: String(item.elapsedMs || item.elapsedSec * 1000 || 0),
+    });
+    try {
+      await invoke("history_open", { query: params.toString() });
+    } catch (e) {
+      toast({
+        id: "ldt-dl",
+        title: explainErrorText(e),
+        status: "error",
+        duration: 4000,
+        isClosable: true,
+      });
+    }
+  };
+
+  const handleCancel = (id: string) => {
+    removedIdsRef.current.add(id);
+    // 先让卡片消失，再让后端去取消/写历史。取消是用户直接操作，
+    // 任何 IPC/DB 延迟都不该体现在界面上（v1.3.0 实测 1s+ 才消失）。
     setTasks((prev) => {
       const next = { ...prev };
       delete next[id];
       delete prevSegmentsRef.current[id];
       return next;
     });
-    // 取消也会写一条历史，立刻刷新，不然历史区要等下次进页面才更新
-    void refreshHistory();
+    const seq = tasks[id]?.createdSeq;
+    void invoke("accel_cancel", { id, seq })
+      .catch(() => {})
+      // 取消也会写一条历史；后端返回时历史已落盘，此时再刷新。
+      .finally(() => void refreshHistory());
   };
 
   // 清空历史记录
@@ -428,7 +540,7 @@ export default function DownloadPage() {
         return (
           <Badge colorScheme="green" borderRadius="full" px={2}>
             <HStack spacing={1}>
-              <Loader2 size={11} className="spin" />
+              <Loader2 size={11} className="ldt-spin" />
               <Text>{t("downloadAccel.status.downloading")}</Text>
             </HStack>
           </Badge>
@@ -475,51 +587,36 @@ export default function DownloadPage() {
   };
 
   const segmentBar = (task: AccelTask) => {
-    const segs = task.segments.length
-      ? task.segments
-      : [
-          {
-            index: 0,
-            startByte: 0,
-            endByte: task.totalBytes - 1,
-            downloadedBytes: task.downloadedBytes,
-          },
-        ];
-    const totalSpan =
-      task.totalBytes > 0 ? task.totalBytes : segs.reduce((a, s) => a + (s.endByte - s.startByte + 1), 0);
-
+    const count = Math.max(
+      1,
+      task.maxSegments || task.activeConns || task.segments.length || 1,
+    );
+    const buckets = buildSegmentBuckets(
+      task.totalBytes,
+      count,
+      task.segments,
+      task.status === STATUS_COMPLETED,
+    );
     return (
-      <HStack spacing={0.5} w="100%" h={3}>
-        {segs.map((seg) => {
-          const span = seg.endByte - seg.startByte + 1;
-          const pct = totalSpan > 0 ? (span / totalSpan) * 100 : 0;
-          const fillPct =
-            task.status === STATUS_COMPLETED
-              ? 100
-              : span > 0
-                ? Math.min(100, (seg.downloadedBytes / span) * 100)
-                : 0;
-          const done = fillPct >= 99.5;
-          return (
+      <HStack spacing="1px" w="100%" h="3">
+        {buckets.map((fill, i) => (
+          <Box
+            key={i}
+            flex="1"
+            h="100%"
+            bg={pendingSegBg}
+            borderRadius="sm"
+            overflow="hidden"
+          >
             <Box
-              key={seg.index}
+              className="ldt-bar"
               h="100%"
-              w={`${pct}%`}
-              minW={totalSpan > segs.length * 8192 ? undefined : "6px"}
-              bg={pendingSegBg}
-              borderRadius="sm"
-              overflow="hidden"
-            >
-              <Box
-                className="ldt-bar"
-                h="100%"
-                w={`${fillPct}%`}
-                bg={themeColor}
-                opacity={done ? 1 : 0.65}
-              />
-            </Box>
-          );
-        })}
+              w={`${fill * 100}%`}
+              bg={themeColor}
+              opacity={fill >= 0.995 ? 1 : 0.65}
+            />
+          </Box>
+        ))}
       </HStack>
     );
   };
@@ -548,7 +645,7 @@ export default function DownloadPage() {
               maxW="420px"
               title={task.fileName}
             >
-              {task.fileName}
+              {fileNameForDisplay(task.fileName, 44)}
             </Text>
             {statusBadge(task.status)}
           </HStack>
@@ -674,7 +771,12 @@ export default function DownloadPage() {
             </Text>
             {active && (
               <Text fontSize="xs" fontWeight="bold" color={themeColor}>
-                {formatSpeed(task.speedBps)}
+                {formatSpeed(task.speedBps, speedLang)}
+              </Text>
+            )}
+            {task.status === STATUS_FINALIZING && (
+              <Text fontSize="xs" fontWeight="bold" color={themeColor}>
+                {t("downloadAccel.finalizing", { defaultValue: "合并中…" })}
               </Text>
             )}
             {active && task.speedBps > 0 && task.totalBytes > task.downloadedBytes && (
@@ -682,11 +784,11 @@ export default function DownloadPage() {
                 {t("downloadAccel.eta")} {formatEta((task.totalBytes - task.downloadedBytes) / task.speedBps)}
               </Text>
             )}
-            {!!task.activeConns && active && (
+            {(task.maxSegments || task.activeConns) ? (
               <Text fontSize="xs" fontWeight="semibold" color={themeColor}>
-                {t("downloadAccel.activeConnections")} ≈{task.activeConns}
+                {t("downloadAccel.threadsLabel")} {task.maxSegments || task.activeConns}
               </Text>
-            )}
+            ) : null}
             {/* 峰值 / 最低：用户要看的是"稳不稳"，所以实时把这两个数摆在速度旁边 */}
             {(() => {
               const s = getSpeedStats(task.id);
@@ -695,12 +797,12 @@ export default function DownloadPage() {
                 <>
                   {s.peak > 0 && (
                     <Text fontSize="xs" color={subTextColor}>
-                      {t("downloadAccel.historyDetail.peak")} {formatSpeed(s.peak)}
+                      {t("downloadAccel.historyDetail.peak")} {formatSpeed(s.peak, speedLang)}
                     </Text>
                   )}
                   {s.low > 0 && (
                     <Text fontSize="xs" color={subTextColor}>
-                      {t("downloadAccel.historyDetail.low")} {formatSpeed(s.low)}
+                      {t("downloadAccel.historyDetail.low")} {formatSpeed(s.low, speedLang)}
                     </Text>
                   )}
                 </>
@@ -801,15 +903,15 @@ export default function DownloadPage() {
     const detailRows: Array<{ label: string; value: string; mono?: boolean }> = [
       {
         label: t("downloadAccel.historyDetail.avg"),
-        value: avgBps > 0 ? formatSpeed(avgBps) : "—",
+        value: avgBps > 0 ? formatSpeed(avgBps, speedLang) : "—",
       },
       {
         label: t("downloadAccel.historyDetail.peak"),
-        value: stats && stats.peak > 0 ? formatSpeed(stats.peak) : "—",
+        value: stats && stats.peak > 0 ? formatSpeed(stats.peak, speedLang) : "—",
       },
       {
         label: t("downloadAccel.historyDetail.low"),
-        value: stats && stats.low > 0 ? formatSpeed(stats.low) : "—",
+        value: stats && stats.low > 0 ? formatSpeed(stats.low, speedLang) : "—",
       },
       { label: t("downloadAccel.historyDetail.size"), value: formatHistorySize(item.size) },
       { label: t("downloadAccel.historyDetail.elapsed"), value: formatHistoryElapsed(item.elapsedSec) },
@@ -847,7 +949,7 @@ export default function DownloadPage() {
               maxW="300px"
               title={item.fileName}
             >
-              {item.fileName}
+              {fileNameForDisplay(item.fileName, 40)}
             </Text>
             {badge}
           </HStack>
@@ -855,6 +957,15 @@ export default function DownloadPage() {
             <Text fontSize="xs" color={subTextColor} whiteSpace="nowrap">
               {formatHistorySize(item.size)} · {formatHistoryTime(item.finishedAt)}
             </Text>
+            <Tooltip label={t("downloadAccel.historyDetail.details")} hasArrow>
+              <IconButton
+                aria-label="history details"
+                icon={<Info size={14} />}
+                size="xs"
+                variant="ghost"
+                onClick={() => void openHistoryDetail(item)}
+              />
+            </Tooltip>
             <Tooltip label={t("downloadAccel.openFile")} hasArrow>
               <IconButton
                 aria-label="open file"
@@ -911,7 +1022,8 @@ export default function DownloadPage() {
 
   const historySection = (
     <Panel>
-      <VStack align="stretch" spacing={0} p={4}>
+      {/* pb 留出滚动到列表末尾时的缓冲，最后一行徽章不再被窗口底边切掉 */}
+      <VStack align="stretch" spacing={0} p={4} pb={6}>
         <HStack justify="space-between" mb={history.length > 0 ? 3 : 0}>
           <HStack spacing={2}>
             <History size={15} color={themeColor} />
@@ -1087,7 +1199,7 @@ export default function DownloadPage() {
               onChange={(e) => setUrl(e.target.value)}
               size="md"
               flex={1}
-              borderColor="rgba(255,255,255,0.25)"
+              borderColor={useColorModeValue("rgba(15,23,42,0.18)", "rgba(255,255,255,0.25)")}
               _placeholder={{ color: subTextColor }}
               _focus={{ borderColor: themeColor, boxShadow: `0 0 0 1px ${themeColor}` }}
               onKeyDown={(e) => e.key === "Enter" && handleStart()}
@@ -1099,7 +1211,8 @@ export default function DownloadPage() {
                 value: String(n),
                 label: n === 0 ? t("downloadAccel.threadsAuto") : t("downloadAccel.threadsCount", { count: n }),
               }))}
-              width="170px"
+              width="150px"
+              height="42px"
             />
             <Button
               className="ldt-button"
@@ -1107,6 +1220,7 @@ export default function DownloadPage() {
               bg={themeColor}
               color={contrastText}
               _hover={{ opacity: 0.85 }}
+              _disabled={{ bg: useColorModeValue("gray.300", "whiteAlpha.200"), color: subTextColor, opacity: 1, cursor: "not-allowed" }}
               isLoading={starting}
               onClick={handleStart}
               isDisabled={!url.trim()}

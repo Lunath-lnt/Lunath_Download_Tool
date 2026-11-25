@@ -216,9 +216,14 @@ New-Lnk -path '{desktop_lnk}' -target '{target}' -icon '{target},0'
         target = target.to_string_lossy(),
     );
 
-    let out = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script])
-        .output();
+    // CREATE_NO_WINDOW：生成快捷方式用的 PowerShell 不能弹出蓝色控制台窗口。
+    #[cfg(target_os = "windows")]
+    use std::os::windows::process::CommandExt;
+    let mut ps = std::process::Command::new("powershell");
+    ps.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script]);
+    #[cfg(target_os = "windows")]
+    ps.creation_flags(CREATE_NO_WINDOW);
+    let out = ps.output();
     match out {
         Ok(o) if o.status.success() => None,
         Ok(o) => Some(String::from_utf8_lossy(&o.stderr).trim().to_string()),

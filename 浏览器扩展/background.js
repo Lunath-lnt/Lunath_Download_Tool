@@ -24,11 +24,13 @@ const PORT_RANGE_END = 5232;
 async function getSettings() {
   return new Promise((resolve) => {
     chrome.storage.local.get(
-      { enabled: true, extensionEnabled: true, bridgePort: DEFAULT_PORT, maxSegments: 0 },
+      { enabled: true, bridgePort: DEFAULT_PORT, maxSegments: 0 },
       (cfg) => {
         const port = Number(cfg.bridgePort) || DEFAULT_PORT;
         resolve({
-          enabled: cfg.enabled !== false && cfg.extensionEnabled !== false,
+          // 只认单一总开关。旧版的 extensionEnabled=false 不再作为永久禁用
+          // 依据（升级用户没有迁移入口，会永远打不开）。
+          enabled: cfg.enabled !== false,
           bridgePort: port,
           maxSegments: Number(cfg.maxSegments) || 0,
         });
@@ -128,7 +130,33 @@ async function syncTakeover() {
     if (!res.ok) return null;
     const cfg = await res.json();
     if (cfg && typeof cfg.enabled === "boolean") {
-      await new Promise((resolve) => chrome.storage.local.set({ enabled: cfg.enabled }, resolve));
+      const prev = await new Promise((resolve) =>
+        chrome.storage.local.get(
+          { enabled: true, lastDesktopEnabled: null, [USER_DISABLED_KEY]: false },
+          resolve,
+        ),
+      );
+      if (cfg.enabled === false) {
+        // 桌面端关闭 = 权威关闭。
+        await setEnabled(false, false);
+        await new Promise((resolve) =>
+          chrome.storage.local.set({ lastDesktopEnabled: false }, resolve),
+        );
+      } else if (!prev[USER_DISABLED_KEY]) {
+        await setEnabled(true, false);
+        await new Promise((resolve) =>
+          chrome.storage.local.set({ lastDesktopEnabled: true }, resolve),
+        );
+      } else if (prev.lastDesktopEnabled === false) {
+        // 桌面端从「关」切到「开」视为一次明确授权，清掉本地关闭偏好。
+        await new Promise((resolve) =>
+          chrome.storage.local.set({ [USER_DISABLED_KEY]: false }, resolve),
+        );
+        await setEnabled(true, false);
+        await new Promise((resolve) =>
+          chrome.storage.local.set({ lastDesktopEnabled: true }, resolve),
+        );
+      }
       return cfg.enabled;
     }
   } catch (e) {
@@ -148,13 +176,17 @@ function ensureConfigAlarm() {
 if (chrome.runtime.onInstalled) {
   chrome.runtime.onInstalled.addListener(() => {
     ensureConfigAlarm();
+    ensureContextMenus();
     void syncTakeover();
+    chrome.storage.local.get({ enabled: true }, (c) => applyBadge(c.enabled !== false));
   });
 }
 if (chrome.runtime.onStartup) {
   chrome.runtime.onStartup.addListener(() => {
     ensureConfigAlarm();
+    ensureContextMenus();
     void syncTakeover();
+    chrome.storage.local.get({ enabled: true }, (c) => applyBadge(c.enabled !== false));
   });
 }
 if (chrome.alarms && chrome.alarms.onAlarm) {
@@ -330,7 +362,16 @@ chrome.downloads.onDeterminingFilename.addListener((downloadItem, suggest) => {
 
 /** 弹窗问连接状态时走这里 */
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-  if (!msg || msg.type !== "probe") return;
+  if (!msg) return;
+  if (msg.type === "set-enabled") {
+    // options 页/其它 UI 必须走 byUser=true，写 userDisabled 偏好，
+    // 否则桌面端下一轮 syncTakeover 会把用户的关闭又打开。
+    setEnabled(msg.enabled !== false, true)
+      .then((v) => sendResponse({ ok: true, enabled: v }))
+      .catch(() => sendResponse({ ok: false }));
+    return true;
+  }
+  if (msg.type !== "probe") return;
   getSettings()
     .then(async (s) => {
       const port = await discoverBridge(s.bridgePort);
@@ -341,11 +382,73 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 });
 
 
-// v1.2.0：单击图标直接开/关接管，不再展开菜单。
-chrome.action.onClicked.addListener(async () => {
-  const data = await chrome.storage.local.get(['enabled']);
-  const next = !data.enabled;
-  await chrome.storage.local.set({ enabled: next });
-  chrome.action.setBadgeText({ text: next ? '开' : '关' });
-  chrome.action.setBadgeBackgroundColor({ color: next ? '#2f855a' : '#e05a5a' });
-});
+// 单击图标 = 开/关接管（NDM 语义：点一下开，再点一下关）。
+/**
+ * 工具栏状态（NDM 风格）：启用时不显示徽标（干净图标）；
+ * 关闭时显示红色 OFF。title 同步写明当前状态；点击图标打开的是 popup 面板，
+ * 开关在面板里，徽标与标题仍能让用户悬停确认状态。
+ */
+let cachedEnabled = true;
+
+function applyBadge(enabled) {
+  cachedEnabled = enabled;
+  try {
+    if (enabled) {
+      chrome.action.setBadgeText({ text: '' });
+    } else {
+      chrome.action.setBadgeText({ text: 'OFF' });
+      chrome.action.setBadgeBackgroundColor({ color: '#e05a5a' });
+    }
+    chrome.action.setTitle({
+      title: enabled ? '下载接管：已开启' : '下载接管：已关闭（点击图标开启）',
+    });
+  } catch (e) {
+    console.debug('[LunathDownloadTool] 更新徽标失败:', e);
+  }
+}
+
+/** 用户主动在扩展侧关闭 → 记一个偏好位，桌面端「开」不再强行覆盖。 */
+const USER_DISABLED_KEY = 'userDisabled';
+
+async function setEnabled(enabled, byUser) {
+  applyBadge(enabled);
+  await new Promise((resolve) =>
+    chrome.storage.local.set(
+      byUser ? { enabled, [USER_DISABLED_KEY]: !enabled } : { enabled },
+      resolve,
+    ),
+  );
+  applyBadge(enabled);
+  return enabled;
+}
+
+// 注：manifest 的 action.default_popup 已指向 popup.html，点击图标直接开面板，
+// 不再走 onClicked 静默开关（旧实现点图标看不到任何界面，被判定为“点不了”）。
+
+function ensureContextMenus() {
+  if (!chrome.contextMenus) return;
+  chrome.contextMenus.removeAll(() => {
+    chrome.contextMenus.create({
+      id: 'ldt-disable',
+      title: '关闭下载接管（显示 OFF）',
+      contexts: ['action'],
+    });
+    chrome.contextMenus.create({
+      id: 'ldt-enable',
+      title: '开启下载接管',
+      contexts: ['action'],
+    });
+  });
+}
+
+if (chrome.contextMenus && chrome.contextMenus.onClicked) {
+  chrome.contextMenus.onClicked.addListener(async (info) => {
+    if (info.menuItemId === 'ldt-disable') await setEnabled(false, true);
+    if (info.menuItemId === 'ldt-enable') await setEnabled(true, true);
+  });
+}
+
+// 服务工作线程每次冷启动都从持久层恢复真实状态，避免 cachedEnabled 默认
+// true 导致“明明已关闭，点一下却又被当成开启”。
+chrome.storage.local.get({ enabled: true }, (c) => applyBadge(c.enabled !== false));
+

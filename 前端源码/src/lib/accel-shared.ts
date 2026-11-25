@@ -33,6 +33,10 @@ export interface AccelTask {
   errorMessage: string;
   segments: SegmentDto[];
   activeConns?: number;
+  /** 手选线程数（0 = 自动）。弹窗按它显示「线程」。 */
+  maxSegments?: number;
+  /** 任务创建序号：取消时回传，旧卡/旧弹窗不会误杀同名新任务。 */
+  createdSeq?: number;
 }
 
 export const STATUS_PENDING = 0;
@@ -41,6 +45,8 @@ export const STATUS_PAUSED = 2;
 export const STATUS_COMPLETED = 3;
 export const STATUS_ERROR = 4;
 export const STATUS_PREPARING = 5;
+/** 数据已收完，正在合并/落盘（sync + rename）。 */
+export const STATUS_FINALIZING = 6;
 
 /**
  * accel_start 失败的原始报错 → 用户可读明文（是什么错 + 为什么 + 怎么办）。
@@ -63,9 +69,63 @@ export function formatBytes(n: number): string {
   return `${v >= 100 || i === 0 ? Math.round(v) : v.toFixed(1)} ${units[i]}`;
 }
 
-export function formatSpeed(bps: number): string {
-  if (!bps || bps <= 0) return "0 KB/s";
-  return `${formatBytes(bps)}/s`;
+/**
+ * 文件名展示：超长时中间省略，但**保留扩展名**（用户要求窗口名必须带后缀）。
+ * 例：winsetup_official_win_901_1.34.30.2.exe → winsetup_official_…30.2.exe
+ */
+export function fileNameForDisplay(name: string, max = 44): string {
+  const raw = (name || "").trim();
+  if (raw.length <= max) return raw;
+  const m = raw.match(/(\.[A-Za-z0-9]{1,10})$/);
+  const ext = m ? m[1] : "";
+  const base = ext ? raw.slice(0, raw.length - ext.length) : raw;
+  const keep = Math.max(8, max - ext.length - 1);
+  return `${base.slice(0, keep)}…${ext}`;
+}
+
+export function formatSpeed(bps: number, lang: "zh" | "en" = "en"): string {
+  // 速度统一按 SI 十进制（1 MB = 1,000,000 B）显示；文件大小仍按 1024 进制。
+  // 中文界面写「MB/秒」而不是夹英文的 MB/s，主界面与弹窗/设置页同一口径。
+  const units = lang === "zh"
+    ? ["B/秒", "KB/秒", "MB/秒", "GB/秒", "TB/秒"]
+    : ["B/s", "KB/s", "MB/s", "GB/s", "TB/s"];
+  if (!bps || bps <= 0 || !Number.isFinite(bps)) return `0 ${units[1]}`;
+  let v = bps;
+  let i = 0;
+  while (v >= 1000 && i < units.length - 1) {
+    v /= 1000;
+    i++;
+  }
+  return `${v >= 100 || i === 0 ? Math.round(v) : v.toFixed(1)} ${units[i]}`;
+}
+
+/**
+ * 把后端真实分段聚合为「连接数」个等宽格子（NDM 的 Segments 条）。
+ * 手选 24 就画 24 格，不把内部 2N 工作段露成条形码。
+ */
+export function buildSegmentBuckets(
+  totalBytes: number,
+  count: number,
+  segs: { startByte: number; endByte: number; downloadedBytes: number }[],
+  completed: boolean,
+): number[] {
+  const n = Math.max(1, Math.min(Math.round(count) || 1, 64));
+  if (completed) return Array.from({ length: n }, () => 1);
+  if (!Number.isFinite(totalBytes) || totalBytes <= 0) {
+    return Array.from({ length: n }, () => 0);
+  }
+  const step = totalBytes / n;
+  return Array.from({ length: n }, (_, i) => {
+    const lo = i * step;
+    const hi = (i + 1) * step;
+    let done = 0;
+    for (const s of segs) {
+      const segLo = Math.max(lo, s.startByte);
+      const segHi = Math.min(hi, s.startByte + Math.max(0, s.downloadedBytes));
+      if (segHi > segLo) done += segHi - segLo;
+    }
+    return Math.max(0, Math.min(1, done / step));
+  });
 }
 
 export function formatEta(seconds: number): string {
@@ -209,7 +269,15 @@ export function useSmoothedTasks(tasks: Record<string, AccelTask>): Record<strin
 
   useEffect(() => {
     let raf = 0;
+    let lastPaint = 0;
     const step = (now: number) => {
+      // 下载满速时主窗/弹窗各有一个 rAF 平滑循环；60fps 的 setState 会
+      // 和路由切换/点击抢主线程。30fps 对进度条足够顺滑，隐藏窗口直接跳过。
+      if (document.hidden || now - lastPaint < 32) {
+        raf = requestAnimationFrame(step);
+        return;
+      }
+      lastPaint = now;
       const targets = targetsRef.current;
       const ramps = rampsRef.current;
       let dirty = ramps.size !== Object.keys(targets).length;

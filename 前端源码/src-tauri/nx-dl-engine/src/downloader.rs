@@ -155,6 +155,10 @@ pub struct ProgressUpdate {
     /// Per-segment progress info (for IDM-style visualization).
     /// `None` for single-thread downloads; `Some(vec)` for multi-segment.
     pub segment_details: Option<Vec<SegmentProgressInfo>>,
+    /// 当前真实存活 worker（TCP 连接）数。旧前端拿不到该值时会用「本帧有字节
+    /// 增长的段数」推算——分段动态拆分后总数会远大于真实连接数（用户实测
+    /// 32 线程显示成 146 线程）。协调器每帧带上真实值，界面直接以它为准。
+    pub active_conns: i32,
     /// 实时上传速率（字节/秒）。仅 BT 任务的周期性进度上报携带非零值
     /// （librqbit 统计），其余协议恒为 0。
     pub upload_speed_bps: i64,

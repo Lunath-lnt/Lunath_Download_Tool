@@ -1,0 +1,483 @@
+/* 下载任务弹窗：NDM 的紧凑信息面板（一行一字段、绿色进度、连接条），
+   控件高度与基线固定，中文单位不夹英文缩写。 */
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: #ffffff;
+  overflow: hidden;
+}
+
+.dlp {
+  --bg: #ffffff;
+  --fg: #1f2937;
+  --sub: #64748b;
+  --line: #e5eaf1;
+  --titlebar: #f7f9fc;
+  --tabbar: #f1f4f8;
+  --field: #f8fafc;
+  --track: #e8edf4;
+  --pending: #dbe3ee;
+  --accent: #2563eb;
+  --accent-soft: rgba(37, 99, 235, 0.12);
+  --green: #21a447;
+  --green-soft: rgba(33, 164, 71, 0.12);
+  --seg: #2f6bff;
+  --ok: #16a34a;
+  --warn: #d97706;
+  --danger: #dc4c4c;
+  --hover: rgba(15, 23, 42, 0.06);
+
+  width: 100%;
+  height: 100%;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  color: var(--fg);
+  font: 12px/1.45 "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+  user-select: none;
+  -webkit-font-smoothing: antialiased;
+}
+
+.dlp--dark {
+  --bg: #1b1d23;
+  --fg: #eef2f8;
+  --sub: #9aa6b6;
+  --line: #2c303a;
+  --titlebar: #202329;
+  --tabbar: #24272e;
+  --field: #23262d;
+  --track: #2d313a;
+  --pending: #3a3f4a;
+  --accent: #6ea2ff;
+  --accent-soft: rgba(110, 162, 255, 0.15);
+  --green: #49c46c;
+  --green-soft: rgba(73, 196, 108, 0.14);
+  --seg: #5f8dff;
+  --ok: #3fca68;
+  --warn: #e9a84f;
+  --danger: #f07a7a;
+  --hover: rgba(255, 255, 255, 0.08);
+}
+
+/* ── 标题栏 ───────────────────────────────────────────────── */
+.dlp-title {
+  height: 32px;
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 0 4px 0 10px;
+  background: var(--titlebar);
+  border-bottom: 1px solid var(--line);
+}
+
+.dlp-title__icon {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+}
+
+.dlp-title__pct {
+  flex: 0 0 auto;
+  min-width: 34px;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.dlp-title__pct.is-accent,
+.dlp-title__pct.is-ok {
+  color: var(--ok);
+}
+
+.dlp-title__pct.is-warn {
+  color: var(--warn);
+}
+
+.dlp-title__pct.is-danger {
+  color: var(--danger);
+}
+
+.dlp-title__name {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dlp-winbtn {
+  width: 26px;
+  height: 24px;
+  flex: 0 0 auto;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--sub);
+  cursor: pointer;
+  font: inherit;
+  font-size: 13px;
+  line-height: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.dlp-winbtn:hover {
+  background: var(--hover);
+  color: var(--fg);
+}
+
+.dlp-winbtn--close:hover {
+  background: #e5484d;
+  color: #fff;
+}
+
+/* ── 标签页 ───────────────────────────────────────────────── */
+.dlp-tabs {
+  flex: 0 0 auto;
+  height: 31px;
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  padding: 0 10px;
+  background: var(--tabbar);
+  border-bottom: 1px solid var(--line);
+}
+
+.dlp-tab {
+  position: relative;
+  min-width: 72px;
+  padding: 0 14px;
+  border: 0;
+  background: transparent;
+  color: var(--sub);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.dlp-tab:hover {
+  color: var(--fg);
+}
+
+.dlp-tab[aria-selected="true"] {
+  color: var(--accent);
+}
+
+.dlp-tab[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: -1px;
+  height: 2px;
+  border-radius: 2px 2px 0 0;
+  background: var(--accent);
+}
+
+/* ── 内容 ─────────────────────────────────────────────────── */
+.dlp-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 10px 14px 12px;
+  overflow: hidden;
+}
+
+.dlp-tabview {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  overflow: auto;
+}
+
+.dlp-link {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr);
+  align-items: baseline;
+  column-gap: 8px;
+  min-height: 18px;
+  line-height: 18px;
+}
+
+.dlp-link__value {
+  color: var(--accent);
+  font-size: 11.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dlp-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 3px 0 2px;
+}
+
+.dlp-row {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr);
+  align-items: baseline;
+  column-gap: 8px;
+  min-height: 20px;
+  font-size: 12px;
+  line-height: 20px;
+}
+
+.dlp-label {
+  color: var(--sub);
+  white-space: nowrap;
+}
+
+.dlp-val {
+  min-width: 0;
+  text-align: left;
+  color: var(--fg);
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+
+.dlp-val--accent {
+  color: var(--accent);
+}
+
+.dlp-val--speed {
+  color: var(--green);
+  font-weight: 600;
+}
+
+.dlp-val--ok {
+  color: var(--ok);
+}
+
+.dlp-val--warn {
+  color: var(--warn);
+}
+
+.dlp-val--danger {
+  color: var(--danger);
+}
+
+/* ── 进度与连接条 ─────────────────────────────────────────── */
+.dlp-progress {
+  height: 10px;
+  flex: 0 0 auto;
+  border-radius: 2px;
+  background: var(--track);
+  overflow: hidden;
+  margin-top: 2px;
+}
+
+.dlp-progress > i {
+  display: block;
+  height: 100%;
+  border-radius: 2px;
+  background: var(--green);
+}
+
+.dlp-progress--merging > i {
+  background: repeating-linear-gradient(
+    45deg,
+    var(--green) 0,
+    var(--green) 8px,
+    var(--green-soft) 8px,
+    var(--green-soft) 16px
+  );
+  background-size: 32px 32px;
+  animation: dlp-merge-stripe 0.9s linear infinite;
+}
+
+@keyframes dlp-merge-stripe {
+  from {
+    background-position: 0 0;
+  }
+  to {
+    background-position: 32px 0;
+  }
+}
+
+.dlp-segline {
+  flex: 0 0 auto;
+  text-align: center;
+  font-size: 11px;
+  line-height: 14px;
+  color: var(--accent);
+  margin-top: 1px;
+}
+
+.dlp-segline b {
+  font-weight: 700;
+  color: var(--accent);
+}
+
+.dlp-segs {
+  flex: 0 0 auto;
+  display: flex;
+  gap: 2px;
+  height: 12px;
+}
+
+.dlp-seg {
+  flex: 1 1 0;
+  min-width: 1px;
+  background: var(--pending);
+  border-radius: 1px;
+  overflow: hidden;
+}
+
+.dlp-seg > i {
+  display: block;
+  height: 100%;
+  background: var(--seg);
+}
+
+.dlp-seg.is-done {
+  background: var(--seg);
+}
+
+/* ── 按钮 ─────────────────────────────────────────────────── */
+.dlp-actions {
+  flex: 0 0 auto;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 14px;
+  margin-top: auto;
+  padding-top: 9px;
+}
+
+.dlp-btn {
+  appearance: none;
+  min-width: 96px;
+  height: 30px;
+  padding: 0 16px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: var(--accent);
+  color: #fff;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: filter 120ms ease-out, background-color 120ms ease-out;
+}
+
+/* 深色下 accent 是浅蓝，白字对比度不足；主按钮用深色字保证可读。 */
+.dlp--dark .dlp-btn:not(.dlp-btn--outline) {
+  color: #0b1220;
+}
+
+.dlp-btn:hover:not(:disabled) {
+  filter: brightness(0.95);
+}
+
+.dlp-btn:active:not(:disabled) {
+  filter: brightness(0.9);
+}
+
+.dlp-btn--outline {
+  background: var(--bg);
+  color: var(--fg);
+  border-color: var(--line);
+}
+
+.dlp-btn--outline:hover:not(:disabled) {
+  background: var(--field);
+  filter: none;
+}
+
+.dlp-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.dlp-error {
+  flex: 0 0 auto;
+  margin-top: 6px;
+  padding: 5px 9px;
+  border-radius: 6px;
+  background: rgba(220, 76, 76, 0.09);
+  color: var(--danger);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dlp-hint {
+  flex: 0 0 auto;
+  color: var(--sub);
+  font-size: 11px;
+  line-height: 1.55;
+  padding: 2px 0 0;
+}
+
+/* 预热窗（未分配任务）：纯背景，不显示任何内容。 */
+.dlp-idle {
+  width: 100%;
+  height: 100%;
+  background: #ffffff;
+}
+
+body.dark .dlp-idle {
+  background: #1b1d23;
+}
+
+.dlp--idle {
+  background: var(--bg);
+}
+
+.dlp-idle-body {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  color: var(--sub);
+  font-size: 12px;
+}
+
+.dlp-spinner {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 2px solid var(--track);
+  border-top-color: var(--accent);
+  animation: dlp-spin 0.8s linear infinite;
+}
+
+@keyframes dlp-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    transition: none !important;
+    animation: none !important;
+  }
+}

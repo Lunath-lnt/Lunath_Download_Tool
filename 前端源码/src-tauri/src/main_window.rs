@@ -131,6 +131,11 @@ pub fn enforce_min_size<R: Runtime>(app: &AppHandle<R>) {
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
+    // 退出时窗口刚被藏掉会收到一次尺寸为 0 的 Resized 事件，对着隐藏窗口
+    // 反复 set_size 没有意义，还会把下个进程的恢复尺寸搅乱。
+    if !window.is_visible().unwrap_or(true) {
+        return;
+    }
     let scale = window.scale_factor().unwrap_or(1.0);
     match window.outer_size() {
         Ok(size) => {
@@ -191,7 +196,7 @@ pub fn resolve_exit_choice(app: AppHandle, action: String) {
         crate::tray::hide_main(&app);
     } else {
         log::info!("[exit] 用户选择关闭程序");
-        app.exit(0);
+        begin_exit(&app);
     }
 }
 
@@ -235,6 +240,34 @@ pub fn apply_dpi_window_icon<R: Runtime>(app: &AppHandle<R>) {
     }
 }
 
+/// 立即隐藏所有 WebView 窗口。退出前先藏，避免清理期间窗口还挂在屏幕上。
+pub fn hide_all_windows<R: Runtime>(app: &AppHandle<R>) {
+    for (label, window) in app.webview_windows() {
+        if let Err(e) = window.hide() {
+            log::warn!("[exit] 隐藏窗口 {label} 失败: {e}");
+        }
+    }
+}
+
+/// 统一退出路径：先把窗口藏掉（用户看到的是瞬间关闭），再让 Tauri 正常退出；
+/// 实测 Windows 上 app.exit(0) 卡在 WebView2 销毁/清理会耗 4.5 秒以上、甚至
+/// 永久不返回（隐藏后进程仍在后台挂着，再启动会被单实例转发到一个没有窗口的
+/// 僵尸进程），所以 1.5 秒还没退出就直接强制结束进程兜底。
+pub fn begin_exit<R: Runtime>(app: &AppHandle<R>) {
+    hide_all_windows(app);
+    crate::dl_popup::allow_popup_close();
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let app_for_exit = app.clone();
+        // 清理放到独立线程调用，避免阻塞做兜底计时的这个线程
+        std::thread::spawn(move || app_for_exit.exit(0));
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        log::warn!("[exit] 清理超时（app.exit 未返回），强制结束进程");
+        std::process::exit(0);
+    });
+}
+
 /// 主窗口接线：关闭 → 按设置的退出行为处理（关闭程序 / 最小化到托盘 / 每次询问）；
 /// 尺寸变化 → 纠正下限；DPI 变化 → 换对应尺寸图标。
 pub fn wire_main_window<R: Runtime>(app: &AppHandle<R>) {
@@ -253,8 +286,12 @@ pub fn wire_main_window<R: Runtime>(app: &AppHandle<R>) {
                 }
                 "ask" => request_exit_choice(win.app_handle()),
                 _ => {
+                    // 实测：在窗口事件回调里直接 exit(0)，WebView2 销毁 + Tauri
+                    // 清理要 4.5 秒左右，窗口一直留在屏幕上，用户看到的就是
+                    // 「点了叉半天不关」。这里先把所有窗口藏掉（视觉上立即关闭），
+                    // 退出交给后台线程，事件循环可以立刻回去处理清理。
                     log::info!("[exit] 退出行为=关闭程序");
-                    win.app_handle().exit(0);
+                    begin_exit(win.app_handle());
                 }
             }
         }

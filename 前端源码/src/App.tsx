@@ -1,10 +1,11 @@
+import { useEffect } from "react";
 import { Routes, Route, Navigate } from "react-router-dom";
 import { AppShell } from "@/components/ui/shells/app-shell";
 
 import DownloadPage from "@/pages/DownloadPage";
+import DlPopupPage from "@/pages/DlPopupPage";
 import SettingsPage from "@/pages/SettingsPage";
 import AboutPage from "@/pages/AboutPage";
-import DlPopupPage from "@/pages/DlPopupPage";
 
 /**
  * 路由表。
@@ -14,6 +15,12 @@ import DlPopupPage from "@/pages/DlPopupPage";
  * 下载首页直接展示下载页，不再被引导页劫持。
  */
 export default function App() {
+  // 启动即把已保存的全局限速推给引擎（此前只在打开设置页时才推，
+  // 设了限速后重启直接下载会短时间不限速）。
+  useEffect(() => {
+    void import("@/lib/speed-limit").then((m) => m.applySpeedLimitOnStartup());
+  }, []);
+
   return (
     <>
       <Routes>

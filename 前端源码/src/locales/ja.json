@@ -34,6 +34,7 @@
     "threadsTitle": "ダウンロードスレッド数",
     "threadsAuto": "自動スレッド",
     "threadsCount": "{{count}} スレッド",
+    "threadsLabel": "スレッド",
     "historyTitle": "ダウンロード履歴",
     "historyClear": "履歴を消去",
     "historyCleared": "履歴を消去しました",
@@ -91,7 +92,8 @@
       "finishedAt": "完了日時",
       "saveDir": "保存先",
       "copied": "コピーしました",
-      "copyFailed": "コピーに失敗しました"
+      "details": "詳細",
+            "copyFailed": "コピーに失敗しました"
     },
     "clipboardFound": "クリップボードにダウンロードリンクがあります",
     "clipboardUse": "このリンクを使う"
@@ -117,18 +119,14 @@
     "langAuto": "システムに従う",
     "themeMode": "ダークモード",
     "themeModeDesc": "ライト / ダークの配色を切り替えます",
+    "popupDataModeTitle": "ダウンロード画面の表示",
+    "popupDataModeDesc": "一時停止時の速度と残り時間の表示方法",
+    "popupDataModeRealtime": "リアルタイム",
+    "popupDataModeLast": "最後の表示",
     "speedLimitTitle": "全体の速度制限",
-    "speedLimitDesc": "すべてのダウンロードタスクに適用、いつでも変更可能"
-  },
-  "speedLimit": {
-    "unlimited": "無制限",
-    "k64": "64 KB/s",
-    "k128": "128 KB/s",
-    "k256": "256 KB/s",
-    "k512": "512 KB/s",
-    "m1": "1 MB/s",
-    "m2": "2 MB/s",
-    "m5": "5 MB/s",
-    "m10": "10 MB/s"
+    "speedLimitDesc": "すべてのダウンロードに適用。任意の数値を入力、0 で無制限",
+    "speedLimitUnitKb": "KB/秒",
+    "speedLimitUnitMb": "MB/秒",
+    "extensionDesc": "拡張機能は Microsoft Edge アドオン ストアで公開されています。「拡張機能ストアを開く」から入手し、インストール後に「引き継ぎ」スイッチでブラウザのダウンロードを制御できます。"
   }
 }
