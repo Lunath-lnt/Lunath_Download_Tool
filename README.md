@@ -7,7 +7,7 @@
 
 Windows 10 / 11 · 免管理员权限 · 不需要账号 · 以 **GPL-3.0-only** 开源
 
-当前版本：**1.3.0**
+当前版本：**1.3.0-BETA2**
 
 ---
 
@@ -15,15 +15,20 @@ Windows 10 / 11 · 免管理员权限 · 不需要账号 · 以 **GPL-3.0-only**
 
 | 版本 | 文件 | 大小 | SHA256 |
 |---|---|---|---|
-| 安装版 | `Lunath Download Tool v1.3.0 安装程序.exe` | 8.42 MB | `a1b8833fe2b6975443407a66d3e7a177ec510276950084ba88ba52f9606f151a` |
-| 绿色版 | `Lunath Download Tool v1.3.0 绿色版.exe` | 8.03 MB | `465b95a9b8db9af1b6ced8f4923ac7b1db8b6daf201cdcc9b93575ef14eb2542` |
+| 安装版 | `Lunath Download Tool v1.3.0-BETA2 安装程序.exe` | 8.06 MB | `e25a137ac69dc838722dc553486533522b2cc327bfb42a9f6c7c4190c4106576` |
+| 绿色版 | `Lunath Download Tool v1.3.0-BETA2 绿色版.exe` | 7.68 MB | `6ba30b1cd25553d3f8a1b3350066e53fad1f16e9347f1e9b502daa2a3c580a85` |
+
+浏览器扩展：`Lunath-Extension-1.2.4-BETA2.zip`（解压后在扩展页「加载解压缩」即可，
+26,017 B，SHA256 `87280bd5beb70641ed2da72c8e74b3a6cd0598f5254680d44396d03da7b8c141`）。
+
+校验值见 `发行版/SHA256值.txt`（覆盖全部成品）。
 
 发行版页面：<https://gitcode.com/Lunath/Lunath_Download_Tool/releases>
 
 校验：
 
 ```powershell
-certutil -hashfile "Lunath Download Tool v1.3.0 绿色版.exe" SHA256
+certutil -hashfile "Lunath Download Tool v1.3.0-BETA2 绿色版.exe" SHA256
 ```
 
 | | 安装版 | 绿色版 |
@@ -31,7 +36,6 @@ certutil -hashfile "Lunath Download Tool v1.3.0 绿色版.exe" SHA256
 | 安装方式 | 自解压安装器（内嵌程序与许可文件，装前逐文件校验载荷） | 单个 exe，双击即用 |
 | 使用协议页 | 有（不同意无法继续） | 程序内「关于」页可查看 |
 | 快捷方式 | 可勾选桌面（默认勾选）/ 开始菜单（默认不勾选） | 手动创建 |
-| 卸载 | 「应用和功能」里卸载 | 删除 exe 即可 |
 | 数据位置 | `%APPDATA%` / `%LOCALAPPDATA%` | 同左 |
 
 安装版默认装到 `%LOCALAPPDATA%\Programs\Lunath Download Tool`，**全程免 UAC**。
@@ -42,12 +46,14 @@ certutil -hashfile "Lunath Download Tool v1.3.0 绿色版.exe" SHA256
 
 | 变化 | 说明 |
 |---|---|
-| 起步就满速 | 手动档第一毫秒按选定线程同时建连，实测 0.4–0.6 秒进入满速；自动档连接上限 64 → 32，连接过多反而掉速 |
-| 收尾不塌速 | 拆分阈值按「一条连接 0.5 秒的下载量」计算，去掉 512 KB 尾部微拆，刷盘窗口 250 → 80 ms |
+| 线程档位 | 自动档按文件大小与 IO 自适应，上限 64；手动档第一毫秒按选定线程同时建连，可锁定 1–64 |
+| 收尾不塌速 | 固定线程在最后 20% 对异常慢段启用 2 MiB 救援拆分；同一慢连接 A/B 总耗时 3.986 → 2.704 秒 |
+| 配置真落盘 | 线程、下载窗数据显示、退出行为、主题、语言、限速等自动保存；串行写入、迟到水合保护、失败回滚 |
+| 下载窗置顶 | 窗口出现时短暂置顶约 1 秒，随后恢复原层级且不移动位置 |
 | 线程真生效 | 手选线程是硬上限，不再被站点学习缓存或 hint 降档；活跃连接显示引擎真实 worker 数 |
 | 读数稳定 | 速度统计窗口 1.2 → 0.6 秒、显示平滑 0.8 → 0.4 秒，过滤起步与收尾的假峰值/假最低值 |
 | 限速重做 | 任意数值 + KB/秒或 MB/秒，0 表示不限速，改完即时生效并记住 |
-| 扩展可点可用 | 名称统一为 Lunath-Extension；点工具栏图标打开面板（接管开关 + 连接状态），桌面端启动后自动连接并接管下载 |
+| 扩展可点可用 | 名称统一为 Lunath-Extension；点击工具栏图标直接开/关接管，关闭显示红色 OFF；默认开启并在启动时自检桌面端 |
 | 轻量与响应 | 设置/关于页按需加载，空闲内存约 35 MB；关窗约 39 ms 隐藏到托盘，取消任务立即消失 |
 | 安装器修正 | 安装程序图标与绿色版一致，卸载注册表 InstallLocation / DisplayIcon 修正 |
 
@@ -83,7 +89,7 @@ certutil -hashfile "Lunath Download Tool v1.3.0 绿色版.exe" SHA256
 | 弹窗更快 | 下载弹窗改为独立轻量入口，不再加载整套主界面框架 |
 | 弹窗行为修正 | 「下载后不关闭窗口」真正生效；不勾选时立即关闭，不再等 1.5 秒 |
 | 记录去重 | 完成的任务只在历史区出现一条，活动区不再重复 |
-| 图标清晰 | 16/20/24/32 小尺寸单独调线宽，任务栏与托盘不再发糊 |
+| 图标清晰 | 程序/安装器/托盘/扩展/网页图标统一使用同一新母版，多尺寸 ICO + 按 DPI 单尺寸 PNG |
 | 下拉可滚动 | 线程档位展开后可用滚轮选择，不再一滚就收起 |
 
 ---
@@ -92,7 +98,7 @@ certutil -hashfile "Lunath Download Tool v1.3.0 绿色版.exe" SHA256
 
 | 功能 | 说明 |
 |---|---|
-| 动态分段 | 按文件大小与服务器实际表现自适应；自动档上限 32 条连接，手动档可锁到 128 |
+| 动态分段 | 按文件大小与服务器实际表现自适应；自动档与手动档上限均为 64，手动档可锁定并发数 |
 | 磁盘写入优化 | 分段预分配 + 后台合并刷盘，减少随机写与落盘等待 |
 | 站点学习 | 记住各域名最优并发（正面 hint + 负面 cap），24h 过期；设置页可重置 |
 | 连接复用 | 600s 连接池保活，分段之间不重复握手 |
@@ -132,9 +138,6 @@ certutil -hashfile "Lunath Download Tool v1.3.0 绿色版.exe" SHA256
 
 安装完成后用「启用接管」开关控制是否接管浏览器下载（扩展每分钟与下载前同步）。
 
-设置页另有「前往扩展商店」入口（Edge 加载项页面）；商店版本更新可能滞后，发行包内也提供
-`Lunath-Extension-1.2.4.zip` 可手动加载。点工具栏图标可打开扩展开关与连接状态面板。
-
 之后**完全退出浏览器再打开**。个人电脑上 Chromium 会把非商店扩展标为「未验证」，
 首次需要你在扩展页点一次开关；点过之后一直有效，不会再有开发者模式提示。
 
@@ -142,7 +145,7 @@ certutil -hashfile "Lunath Download Tool v1.3.0 绿色版.exe" SHA256
 > 未加入域、未 MDM 注册的设备上，企业策略强制安装会被浏览器标成 `BLOCKED`。
 > 唯一完全无提示的公开分发方式是发布到 Edge 加载项 / Chrome 应用商店。
 > 本项目不通过篡改浏览器 `Secure Preferences` 来绕过这条安全边界。
-> 详见 [文档/浏览器扩展说明.md](文档/浏览器扩展说明.md)。
+> 详见 [文档/扩展/说明.md](文档/扩展/说明.md)。
 
 桌面端离线时扩展自动回退浏览器原生下载，不会卡住下载。
 
@@ -173,8 +176,8 @@ certutil -hashfile "Lunath Download Tool v1.3.0 绿色版.exe" SHA256
 | 路由 | 方法 | 用途 |
 |---|---|---|
 | `/download` | POST | 提交下载任务 |
-| `/status` | GET | 桥接是否在线 + 实际端口 |
-| `/version` | GET | 版本号 |
+| `/status` | GET | 桥接是否在线 + 实际端口 + `product: LunathDownloadTool` |
+| `/version` | GET | 版本号 + `product: LunathDownloadTool`，扩展双重身份校验 |
 | `/extension/ping` | GET | 扩展心跳 |
 | `/ext/update.xml` | GET | 自托管扩展更新清单 |
 | `/ext/extension.crx` | GET | 自托管签名 CRX |
@@ -189,42 +192,44 @@ certutil -hashfile "Lunath Download Tool v1.3.0 绿色版.exe" SHA256
 环境：Rust 1.85+、Node 20+（或 Bun 1.4+）、Windows 10/11 + WebView2；**不再需要 NSIS**。
 
 ```bash
-cd 前端源码
+cd 发行源码
 npm install
-npm run release              # 图标 → 前端 → 主程序 → 自解压安装器 → 绿色版 → SHA256值.txt
+npm run release              # 图标 → 前端 → 主程序 → 自解压安装程序 → 绿色版单 exe
 npm run release -- --no-icon # 只改代码时跳过图标重绘
-npm run release -- --no-cargo --no-icon   # 只重打安装包/绿色版，复用上次主程序
+npm run release -- --no-cargo --no-icon   # 只改安装器/许可文本时复用主程序
 ```
 
-脚本会自动探测包管理器（有 bun 用 bun，否则 npm）。分步：
+分步：
 
 ```bash
-cd 前端源码
+cd 发行源码
 npm run icon:build
+npm run icon:check
 npm run build
 cd src-tauri
-cargo build --release --features custom-protocol -j 8
+cargo build --release --features custom-protocol -j 2
 ```
 
 #### 构建目录必须在纯 ASCII 路径
 
 `cargo` 的目标目录**不要放在含中文的路径下**。MSVC 编译 `ring` 的 C 文件时，
-输出路径含中文会失败（`cl.exe` 退出码 2）。`scripts/build-release.mjs` 默认用
-`D:/cargo-target-ldt`，可用环境变量覆盖：
+输出路径含中文会失败（`cl.exe` 退出码 2）。本机默认目标目录是 `D:\cargo-target-ldt`，
+可用环境变量覆盖：
 
 ```powershell
 $env:CARGO_TARGET_DIR = "D:\cargo-target-ldt"
-cargo build --release --features custom-protocol -j 8
+cargo build --release --features custom-protocol -j 2
 ```
+
+`scripts/build-release.mjs` 已默认使用该路径，并把它传给 `cargo` 与产物定位。
 
 > `--features custom-protocol` 不能省：少了它 release 版会去找开发服务器而白屏。
 
-版本号只在 `前端源码/package.json` 写一次，由 `scripts/sync-version.mjs` 同步到
-`tauri.conf.json`、`Cargo.toml`、`Cargo.lock`、`installer-nsis/installer.nsi` 与
-自解压安装器的 `installer/` 配置：
+版本号只在 `发行源码/package.json` 写一次，由 `scripts/sync-version.mjs` 同步到
+`tauri.conf.json`、主程序与安装器的 `Cargo.toml` / `Cargo.lock`、`installer.nsi` 和 npm 锁文件。扩展版本独立维护为 `1.2.4-BETA2`（manifest 数字版本 `1.2.4`）：
 
 ```bash
-npm run version:set 1.3.0
+npm run version:set 1.3.0-BETA2
 npm run version:check
 ```
 
@@ -233,27 +238,29 @@ npm run version:check
 ## 项目结构
 
 ```
-├── 前端源码/                         主程序源码
+├── 发行源码/                       主程序源码
 │   ├── src/                          主界面（React 19 + Chakra UI 2 + i18next）
 │   │   ├── pages/                    DownloadPage / SettingsPage / AboutPage
 │   │   ├── popup/                    下载弹窗的独立轻量入口（不含 Chakra/i18n）
-│   │   ├── history/                  下载历史独立入口
 │   │   ├── lib/                      错误明文、速度统计、历史、线程配置
 │   │   ├── components/               外壳、标题栏、壁纸、卡片、下拉
 │   │   └── locales/                  zh / en
-│   ├── popup.html / history.html     多页构建入口
+│   ├── popup.html                    弹窗入口（Vite 多页构建）
 │   ├── src-tauri/
 │   │   ├── src/                      任务宿主、弹窗、桥接、托盘、扩展安装、设置
 │   │   ├── src/extension_pack.rs     ZIP / CRX3 / RSA 签名 / 扩展 ID
 │   │   └── nx-dl-engine/             下载引擎 crate（分段调度核心）
-│   ├── installer/                    自解压安装器（独立 Tauri GUI）
-│   ├── installer-nsis/               旧 NSIS 脚本（历史保留）
+│   ├── installer/                     自解压安装器源码
+│   ├── installer-nsis/                旧安装器脚本（当前构建不使用）
 │   └── scripts/                      构建 / 图标 / 版本同步 / 密钥扫描
-├── 浏览器扩展/                        MV3 扩展（只有一个总开关）
-├── 文档/                              使用协议、更新日志、架构、扩展说明、交接
-├── LICENSES/                          GPL-3.0 / AGPL-3.0 / OFL-1.1
-└── 发布版/                            构建输出（不入库）
+├── 扩展源码/浏览器扩展/               MV3 扩展（只有一个总开关）
+├── 文档/                              使用协议、更新日志、开发与扩展说明
+└── 发行版/                            构建输出（不入库）
 ```
+
+构建必需的重复资源保留在原位：主程序与安装器各自持有 Tauri 图标/配置副本，扩展源码与
+`发行版/Lunath-Extension-1.2.4-BETA2/` 内容一致，后者用于本地加载；商店 ZIP 与本地加载目录同源。
+交付源码不包含 `node_modules`、`target`、`dist` 和自动生成的 schema，构建时按锁文件重新生成。
 
 ---
 
@@ -279,10 +286,10 @@ npm run version:check
 ## 许可与第三方
 
 - 主许可：**GNU General Public License v3.0**（SPDX：`GPL-3.0-only`）
-- 许可全文：[LICENSE](LICENSE)、[LICENSES/GPL-3.0.txt](LICENSES/GPL-3.0.txt)
-- 第三方清单：[NOTICE](NOTICE)（含下载引擎中源自 FluxDown 的 AGPL-3.0 文件与随包字体）
-- 版权与许可总说明：[版权与开源许可说明.md](版权与开源许可说明.md)
-- 最终用户使用协议：[文档/使用协议.md](文档/使用协议.md)
+- 许可全文：[LICENSE](文档/协议/LICENSE.md)
+- 第三方清单：[NOTICE](文档/协议/NOTICE.md)（含下载引擎中源自 FluxDown 的 AGPL-3.0 文件与随包字体）
+- 版权与许可总说明：[版权与开源许可说明.md](文档/协议/版权与开源许可说明_v1.1.0.md)
+- 最终用户使用协议：[文档/使用协议.md](文档/协议/使用协议_v1.1.0.md)
 
 再分发时请保留上述文件与源码中的版权、许可声明，并按 GPL-3.0 第 6 条提供完整对应源代码。
 
@@ -296,8 +303,7 @@ Issues：<https://gitcode.com/Lunath/Lunath_Download_Tool/issues>
 
 ```bash
 npm run icon:check
-powershell -File 前端源码/scripts/scan-secrets.ps1
-cd 前端源码/src-tauri
+powershell -File 发行源码/scripts/scan-secrets.ps1
 cargo test -p nx-dl-engine
-cargo test --lib --features custom-protocol
+cd 发行源码/src-tauri && cargo test --lib --features custom-protocol
 ```
