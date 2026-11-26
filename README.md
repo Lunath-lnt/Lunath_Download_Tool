@@ -21,7 +21,7 @@ Windows 10 / 11 · 免管理员权限 · 不需要账号 · 以 **GPL-3.0-only**
 浏览器扩展：`Lunath-Extension-1.2.4-BETA2.zip`（解压后在扩展页「加载解压缩」即可，
 26,017 B，SHA256 `87280bd5beb70641ed2da72c8e74b3a6cd0598f5254680d44396d03da7b8c141`）。
 
-校验值见 `发行版/SHA256值.txt`（覆盖全部成品）。
+校验值见 Releases 附件中的 SHA256 文件（覆盖全部成品）。
 
 发行版页面：<https://gitcode.com/Lunath/Lunath_Download_Tool/releases>
 
@@ -289,7 +289,7 @@ npm run version:check
 - 许可全文：[LICENSE](文档/协议/LICENSE.md)
 - 第三方清单：[NOTICE](文档/协议/NOTICE.md)（含下载引擎中源自 FluxDown 的 AGPL-3.0 文件与随包字体）
 - 版权与许可总说明：[版权与开源许可说明.md](文档/协议/版权与开源许可说明_v1.1.0.md)
-- 最终用户使用协议：[文档/使用协议.md](文档/协议/使用协议_v1.1.0.md)
+- 最终用户使用协议：[文档/协议/使用协议_v1.1.0.md](文档/协议/使用协议_v1.1.0.md)
 
 再分发时请保留上述文件与源码中的版权、许可声明，并按 GPL-3.0 第 6 条提供完整对应源代码。
 
