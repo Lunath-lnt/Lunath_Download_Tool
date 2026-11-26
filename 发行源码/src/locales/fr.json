@@ -20,6 +20,8 @@
     "resetLearned": "Réinitialiser l'apprentissage",
     "resetLearnedTip": "Efface le cache des connexions optimales apprises par domaine (après changement de serveur)",
     "resetLearnedDone": "Réinitialisé",
+    "siteLearning": "Apprentissage par site",
+    "siteLearningTip": "Mémorise par domaine le nombre de connexions et la vitesse de départ ; désactivé, plus rien n'est appris et les données existantes sont conservées.",
     "speedLimitLabel": "Limite de vitesse",
     "speedUnlimited": "Illimité",
     "openFile": "Ouvrir le fichier",

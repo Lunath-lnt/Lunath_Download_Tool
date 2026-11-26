@@ -23,6 +23,8 @@
     "resetLearned": "Reset learned caps",
     "resetLearnedTip": "Clear the learned per-domain optimal connection cache (use after server behavior changes)",
     "resetLearnedDone": "Reset done",
+    "siteLearning": "Site learning",
+    "siteLearningTip": "Remember per-site connection limits and starting speed; when off, nothing new is learned and existing records are kept.",
     "speedLimitLabel": "Speed limit",
     "speedUnlimited": "Unlimited",
     "openFile": "Open file",

@@ -3,7 +3,7 @@
 //! 与设置项共用 settings.json 的 `main-window` 键（保留其它 key）：
 //! 关闭/退出时保存位置与客户区尺寸，下次启动恢复。
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 
 /// 读取保存的主窗口位置（物理坐标）。
@@ -386,6 +386,98 @@ pub fn ensure_visible_geometry<R: Runtime>(app: &AppHandle<R>) {
                     log::info!("[main-window] 初始位置无效，已居中到 {x},{y}");
                 }
             }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// v1.3.1：主窗口「空壳」自检
+// ---------------------------------------------------------------------------
+
+/// 主窗口前端是否真的跑起来了。
+///
+/// Tauri 在 webview 创建失败时**不会**让 get_webview_window 返回 None：窗口对象
+/// 照样存在，只是里面没有内核，eval/invoke 全部石沉大海。实测（0x800736B1）里进程
+/// 就带着这样一个空壳窗口常驻托盘：托盘有图标、点不开、设置页进不去，浏览器扩展
+/// 把下载交过来却永远拿不到弹窗。这里让前端挂载完主动报到一次作为「真的能用」的证据。
+static MAIN_WINDOW_READY: AtomicBool = AtomicBool::new(false);
+
+/// 主窗口是否真的能用了（扩展桥接用它决定要不要接管下载）。
+pub fn main_window_ready() -> bool {
+    MAIN_WINDOW_READY.load(Ordering::SeqCst)
+}
+
+/// 前端挂载完成后调用一次（见 src/main.tsx）。
+#[tauri::command]
+pub fn window_ready() {
+    MAIN_WINDOW_READY.store(true, Ordering::SeqCst);
+    log::info!("[BOOT] 主窗口前端已就绪");
+}
+
+/// 主窗口就绪看门狗：15 秒内前端没报到，说明窗口是空壳，说明原因后退出。
+///
+/// 不退出的话，桥接服务会继续监听并被扩展当成可用桌面端：扩展取消浏览器原生下载、
+/// 桌面端又弹不出窗口，用户看到的就是「点了下载没反应、等很久也没有文件」。
+pub fn supervise_main_window(app: AppHandle) {
+    std::thread::spawn(move || {
+        for _ in 0..150 {
+            if MAIN_WINDOW_READY.load(Ordering::SeqCst) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            if app.get_webview_window(crate::APP_LABEL).is_none() {
+                // 窗口对象都没建出来：由 setup 开头的同步检查负责提示，这里不重复弹框。
+                return;
+            }
+        }
+        if MAIN_WINDOW_READY.load(Ordering::SeqCst) {
+            return;
+        }
+        report_missing_webview();
+        // 先摘掉托盘图标：进程已经不可能再把界面拉起来，留一个点不动的图标只会
+        // 让用户以为程序还在跑。
+        let _ = app.remove_tray_by_id(crate::tray::TRAY_ID);
+        // 实测：WebView2 创建失败后事件循环卡在 wry 内部，app.exit(1) 迟迟不生效
+        // （进程带着托盘图标又活了 60 秒以上）。这里直接结束进程，宁可跳过退出清理，
+        // 也不要把一个点不动的托盘图标留给用户。
+        app.exit(1);
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        std::process::exit(1);
+    });
+}
+
+/// WebView2 运行时损坏、主窗口创建失败时的兜底提示。
+///
+/// 这条路径上不能依赖任何前端/WebView：只用 Win32 MessageBox 把原因说清楚，
+/// 然后由调用方退出进程。静默启动（开机自启）不弹框，只写日志，避免打扰。
+pub fn report_missing_webview() {
+    log::error!(
+        "[BOOT] 主窗口创建失败：WebView2 运行时不可用。常见原因：Application\\<版本>\\<版本>.manifest 缺失（错误 0x800736B1）。本进程即将退出，浏览器下载将回退为原生下载。"
+    );
+    if crate::settings::is_silent_mode() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            MessageBoxW, MB_ICONERROR, MB_OK, MB_SETFOREGROUND,
+        };
+        let text: Vec<u16> =
+            "Lunath Download Tool 无法创建界面。\n\n原因：本机 Microsoft Edge WebView2 运行时损坏（缺少版本清单文件，错误 0x800736B1）。\n\n修复：到 https://developer.microsoft.com/microsoft-edge/webview2/ 重新安装 Evergreen Standalone Installer，装好后重新启动本程序。\n\n本程序现在退出；这期间浏览器下载会自动回退为浏览器原生下载。"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+        let title: Vec<u16> = "Lunath Download Tool"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                text.as_ptr(),
+                title.as_ptr(),
+                MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
+            );
         }
     }
 }

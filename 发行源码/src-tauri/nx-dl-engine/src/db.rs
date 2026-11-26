@@ -12,7 +12,8 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -90,6 +91,20 @@ struct DbInner {
     state: State,
 }
 
+/// 进程级 Db 注册表：同一条 accel_state.json 只允许存在一个内存状态。
+///
+/// v1.3.1 之前每次 Db::open 都会新建一份独立快照；同一进程里两个任务
+/// （或任务 + 设置读取）各自整文件读改写，后落盘者会把前者的分段进度整体
+/// 覆盖，还会因为在同一时刻用同一个 accel_state.json.tmp 做 rename 而
+/// 直接报 IO 错误 —— 表现为「同 URL 第二次下载 0 字节」。
+static DB_REGISTRY: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<DbInner>>>>> = OnceLock::new();
+/// 落盘临时文件序号：多实例/多线程同时写也不再抢同一个 tmp 文件名。
+static DB_PERSIST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn registry() -> &'static Mutex<HashMap<PathBuf, Arc<Mutex<DbInner>>>> {
+    DB_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 impl Db {
     /// 打开（或创建）位于 `dir` 下的状态库。与上游 `Db::open` 同名同形。
     pub async fn open(dir: &Path) -> Result<Self, DbError> {
@@ -102,15 +117,40 @@ impl Db {
     fn open_sync(dir: &Path) -> Result<Self, DbError> {
         std::fs::create_dir_all(dir)?;
         let path = dir.join("accel_state.json");
+        // 注册表键用规范路径，避免同一目录的不同写法各打开一份。
+        let key = dir
+            .canonicalize()
+            .unwrap_or_else(|_| dir.to_path_buf())
+            .join("accel_state.json");
+
+        // 快路径：已有实例直接克隆 Arc（与上游连接池克隆语义一致）。
+        if let Some(inner) = registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+        {
+            return Ok(Self {
+                inner: Arc::clone(inner),
+            });
+        }
+
         let state = if path.exists() {
             let raw = std::fs::read_to_string(&path)?;
             serde_json::from_str(&raw)?
         } else {
             State::default()
         };
-        Ok(Self {
-            inner: Arc::new(Mutex::new(DbInner { path, state })),
-        })
+        let inner = Arc::new(Mutex::new(DbInner { path, state }));
+
+        // 双检：读取文件期间可能有别的线程先注册，保留先注册的那份。
+        let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = reg.get(&key) {
+            return Ok(Self {
+                inner: Arc::clone(existing),
+            });
+        }
+        reg.insert(key, Arc::clone(&inner));
+        Ok(Self { inner })
     }
 
     // -----------------------------------------------------------------------
@@ -506,9 +546,15 @@ impl DbInner {
     /// 保证读改写序列化、杜绝整文件级 last-writer-wins 丢更新。
     fn persist(&self) -> Result<(), DbError> {
         let json = serde_json::to_vec_pretty(&self.state)?;
-        let tmp = self.path.with_extension("json.tmp");
+        let seq = DB_PERSIST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = self
+            .path
+            .with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
         std::fs::write(&tmp, json)?;
-        std::fs::rename(&tmp, &self.path)?;
+        if let Err(e) = std::fs::rename(&tmp, &self.path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
         Ok(())
     }
 }

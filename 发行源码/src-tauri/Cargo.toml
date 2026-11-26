@@ -1,6 +1,6 @@
 [package]
 name = "lunath-download-tool"
-version = "1.3.0-BETA2"
+version = "1.3.1"
 description = "Lunath Download Tool - 多线程动态分段下载工具"
 authors = ["Lunath"]
 license = "GPL-3.0"

@@ -20,6 +20,8 @@
     "resetLearned": "Gelernte Werte zurücksetzen",
     "resetLearnedTip": "Leert den gelernten Cache optimaler Verbindungen pro Domain (nach Serveränderungen)",
     "resetLearnedDone": "Zurückgesetzt",
+    "siteLearning": "Site-Lernen",
+    "siteLearningTip": "Merkt sich Verbindungsanzahl und Startgeschwindigkeit je Domain; ausgeschaltet wird nichts Neues gelernt, vorhandene Daten bleiben erhalten.",
     "speedLimitLabel": "Drosselung",
     "speedUnlimited": "Unbegrenzt",
     "openFile": "Datei öffnen",

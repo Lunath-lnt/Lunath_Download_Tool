@@ -1,4 +1,4 @@
-﻿//! 浏览器扩展桥接服务。
+//! 浏览器扩展桥接服务。
 //!
 //! 在 127.0.0.1 的固定端口上监听，接收浏览器扩展发来的 HTTP 下载请求，
 //! 转交给内置的多线程动态分段下载引擎处理。
@@ -104,6 +104,20 @@ async fn handle_download(
     body: Json<DownloadRequest>,
 ) -> Result<Json<DownloadResponse>, (StatusCode, String)> {
     let req = body.0;
+
+    // v1.3.1：主窗口还没真正跑起来时拒绝接管。
+    // 否则扩展会取消浏览器原生下载，桌面端却弹不出窗口、也不落盘 —— 用户看到的
+    // 就是「点了下载没反应，等很久下载目录里也没有文件」。拒绝后扩展立即回退原生下载。
+    if !crate::main_window::main_window_ready() {
+        log::warn!("[Bridge] 主窗口未就绪，拒绝接管下载: url={}", req.url);
+        return Ok(Json(DownloadResponse {
+            success: false,
+            file_name: String::new(),
+            save_dir: String::new(),
+            task_id: String::new(),
+            error: Some("主窗口未就绪，已回退浏览器原生下载".into()),
+        }));
+    }
 
     if req.url.trim().is_empty() {
         return Err((StatusCode::BAD_REQUEST, "URL 不能为空".into()));

@@ -22,7 +22,7 @@ RequestExecutionLevel user
 !include "WinMessages.nsh"
 
 !define APP_NAME      "Lunath Download Tool"
-!define APP_VERSION   "1.3.0-BETA2"
+!define APP_VERSION   "1.3.1"
 !define APP_PUBLISHER "Lunath"
 !define APP_EXE       "Lunath Download Tool.exe"
 !define APP_ID        "LunathDownloadTool"

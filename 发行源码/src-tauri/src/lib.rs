@@ -114,6 +114,18 @@ pub fn run() {
                 std::env::current_exe().ok(),
             );
 
+            // v1.3.1：主窗口建不出来时，绝不在托盘里「装死」。
+            // 实测故障：本机 WebView2 运行时目录被清理软件删掉了 <版本>.manifest，
+            // wry 建 webview 直接报 0x800736B1，主窗口与下载弹窗全部失败 ——
+            // 进程还在、托盘还在、5212 端口还占着，但点哪里都没有窗口，浏览器
+            // 扩展也永远等不到下载弹窗。这里先判一次：明确提示原因后退出，
+            // 桥接服务不启动，浏览器会回退成原生下载，不会出现「点了下载没反应」。
+            if app.get_webview_window(APP_LABEL).is_none() {
+                main_window::report_missing_webview();
+                app.handle().exit(1);
+                return Ok(());
+            }
+
             // 启动浏览器扩展桥接服务（固定回环端口，接收扩展发来的下载请求）
             let bridge_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -145,6 +157,9 @@ pub fn run() {
                 log::warn!("[tray] 创建托盘失败: {e}");
             }
 
+            // 站点学习开关：托盘/桥接都可能赶在设置读取前触发任务，这里先同步一次。
+            settings::apply_site_learning_setting(app.handle());
+
             // 下载弹窗预热：启动后预建一个隐藏的 NDM 式下载窗（已加载 popup 前端包）。
             // 第一个任务到来时直接 show，窗口出现从 ~300ms 降到毫秒级；
             // 用户关掉的窗口回池复用。这同时替代了旧的 about:blank 冷启动窗，
@@ -166,6 +181,9 @@ pub fn run() {
             // 也就永远拿不到主窗口的关闭行为配置。
             main_window::ensure_visible_geometry(app.handle());
             main_window::wire_main_window(app.handle());
+
+            // v1.3.1：主窗口空壳检测（WebView2 损坏时窗口对象在、内核不在）。
+            main_window::supervise_main_window(app.handle().clone());
 
             let silent = settings::is_silent_mode();
             if silent {
@@ -241,6 +259,8 @@ pub fn run() {
             settings::get_autostart_delay,
             settings::get_keep_open_after_download,
             settings::set_keep_open_after_download,
+            settings::get_site_learning,
+            settings::set_site_learning,
             settings::is_silent_mode,
             settings::get_ui_language,
             settings::set_ui_language,
@@ -253,6 +273,8 @@ pub fn run() {
             extension_install::extension_verify,
             extension_install::extension_set_takeover,
             extension_install::extension_prepare_manual,
+            // ── 启动自检 ──
+            main_window::window_ready,
         ])
         .build(tauri::generate_context!())
         .expect("启动 Lunath Download Tool 失败")

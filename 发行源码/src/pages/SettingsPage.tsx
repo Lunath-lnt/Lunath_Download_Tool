@@ -56,6 +56,8 @@ export default function SettingsPage() {
   const [autostart, setAutostart] = useState(false);
   const [silent, setSilent] = useState(false);
   const [keepOpen, setKeepOpen] = useState(true);
+  // 站点学习：按域名记住连接数上限/正面起步规模；关闭后不学也不用（旧数据保留）
+  const [siteLearning, setSiteLearning] = useState(true);
   const [lang, setLang] = useState<"zh" | "en">("zh");
   const [busy, setBusy] = useState(false);
   // 全局限速（NDM 式）：对所有并发任务生效。v1.3.0 起为「任意数值 + 单位」。
@@ -120,12 +122,13 @@ export default function SettingsPage() {
   const persistedPopupModeRef = useRef<"realtime" | "last">("realtime");
   const persistedExitBehaviorRef = useRef<ExitBehavior>("close");
   const persistedKeepOpenRef = useRef(true);
+  const persistedSiteLearningRef = useRef(true);
   const [settingsReady, setSettingsReady] = useState(false);
 
   useEffect(() => {
     (async () => {
       try {
-        const [a, s, k, l, eb, d] = await Promise.all([
+        const [a, s, k, l, eb, d, sl] = await Promise.all([
           invoke<boolean>("get_autostart"),
           invoke<boolean>("get_autostart_silent"),
           invoke<boolean>("get_keep_open_after_download"),
@@ -133,7 +136,12 @@ export default function SettingsPage() {
           // 单独兜底：老后端没有这条命令时也不能连带其它设置读不出来
           invoke<string>("get_exit_behavior").catch(() => "close"),
           invoke<number>("get_autostart_delay").catch(() => 0),
+          invoke<boolean>("get_site_learning").catch(() => true),
         ]);
+        if (!touchedSettingsRef.current.has("siteLearning")) {
+          persistedSiteLearningRef.current = sl;
+          setSiteLearning(sl);
+        }
         if (!touchedSettingsRef.current.has("autostart")) {
           setAutostart(a);
           setSilent(s);
@@ -215,6 +223,26 @@ export default function SettingsPage() {
       } catch (e) {
         if (request !== settingRequestsRef.current.keepOpen) return;
         setKeepOpen(persistedKeepOpenRef.current);
+        toast({ id: "ldt-settings", containerStyle: { maxW: "380px" }, title: explainErrorText(e), status: "error", duration: 3000, isClosable: true });
+      }
+    },
+    [toast]
+  );
+
+  const applySiteLearning = useCallback(
+    async (enable: boolean) => {
+      touchedSettingsRef.current.add("siteLearning");
+      const request = (settingRequestsRef.current.siteLearning ?? 0) + 1;
+      settingRequestsRef.current.siteLearning = request;
+      setSiteLearning(enable);
+      try {
+        // 走后端命令：除了写 settings.json，还要把开关同步进引擎的静态状态。
+        await invoke("set_site_learning", { enable });
+        persistedSiteLearningRef.current = enable;
+        if (request !== settingRequestsRef.current.siteLearning) return;
+      } catch (e) {
+        if (request !== settingRequestsRef.current.siteLearning) return;
+        setSiteLearning(persistedSiteLearningRef.current);
         toast({ id: "ldt-settings", containerStyle: { maxW: "380px" }, title: explainErrorText(e), status: "error", duration: 3000, isClosable: true });
       }
     },
@@ -762,6 +790,14 @@ export default function SettingsPage() {
                 })}
               </HStack>
             </Flex>
+          </Box>
+          <Box borderTop="1px solid" borderColor={divider}>
+            <Row
+              title={t("downloadAccel.siteLearning")}
+              desc={t("downloadAccel.siteLearningTip")}
+              checked={siteLearning}
+              onChange={(v) => void applySiteLearning(v)}
+            />
           </Box>
           <Box borderTop="1px solid" borderColor={divider} py={4}>
             <Flex align="center" justify="space-between" gap={6}>

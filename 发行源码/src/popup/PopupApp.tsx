@@ -187,20 +187,31 @@ export function PopupApp() {
   useEffect(() => {
     let cancelled = false;
     let timer = 0;
+    // 窗口已向宿主报过 ready 后不再重复上报，避免 show/pin 被周期性重放。
+    let announced = false;
 
-    // 每 80ms 按【自己的窗口 label】查询一次任务。不用全局事件：
-    // 多窗并发时事件会串到所有窗口（两个窗显示同一个任务名），
+    // 未拿到任务时每 80ms、拿到后每 700ms 按【自己的窗口 label】查询一次任务。
+    // 不用全局事件：多窗并发时事件会串到所有窗口（两个窗显示同一个任务名），
     // 按 label 查询是物理隔离的。
+    // v1.3.1：拿到任务后不能停——探测结束时后端会把窗口从占位任务重绑到真实
+    // 任务 id（rebind_task），只有持续轮询才能看到新 taskId 并刷新标题/数据。
     const tick = async () => {
       if (cancelled) return;
-      await invoke("accel_popup_ready", { label }).catch(() => {});
+      if (!announced) {
+        await invoke("accel_popup_ready", { label }).catch(() => {});
+        if (cancelled) return;
+      }
       const a = await invoke<Assignment | null>("accel_popup_assignment", { label }).catch(
         () => null,
       );
       if (cancelled) return;
       if (a) {
+        announced = true;
         applyTheme(a.dark);
-        setAssignment(a);
+        setAssignment((prev) =>
+          prev && prev.taskId === a.taskId && prev.t0 === a.t0 ? prev : a,
+        );
+        timer = window.setTimeout(() => void tick(), 700);
         return;
       }
       timer = window.setTimeout(() => void tick(), 80);

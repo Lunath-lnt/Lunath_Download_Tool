@@ -7,7 +7,7 @@
 
 Windows 10 / 11 · 免管理员权限 · 不需要账号 · 以 **GPL-3.0-only** 开源
 
-当前版本：**1.3.0-BETA2**
+当前版本：**1.3.1**
 
 ---
 
@@ -15,20 +15,20 @@ Windows 10 / 11 · 免管理员权限 · 不需要账号 · 以 **GPL-3.0-only**
 
 | 版本 | 文件 | 大小 | SHA256 |
 |---|---|---|---|
-| 安装版 | `Lunath Download Tool v1.3.0-BETA2 安装程序.exe` | 8.06 MB | `e25a137ac69dc838722dc553486533522b2cc327bfb42a9f6c7c4190c4106576` |
-| 绿色版 | `Lunath Download Tool v1.3.0-BETA2 绿色版.exe` | 7.68 MB | `6ba30b1cd25553d3f8a1b3350066e53fad1f16e9347f1e9b502daa2a3c580a85` |
+| 安装版 | `Lunath Download Tool v1.3.1 安装程序.exe` | 8.07 MB | `88104548ec348fdfc4fef7d6f573477c7202c7ce181298401390df4cc2a3acc4` |
+| 绿色版 | `Lunath Download Tool v1.3.1 绿色版.exe` | 7.70 MB | `0356b5b5d2b7502ee9b4fa59d63759ba4c06ceae13a27b5c1eb27d8ff6799b7e` |
 
 浏览器扩展：`Lunath-Extension-1.2.4-BETA2.zip`（解压后在扩展页「加载解压缩」即可，
 26,017 B，SHA256 `87280bd5beb70641ed2da72c8e74b3a6cd0598f5254680d44396d03da7b8c141`）。
 
-校验值见 Releases 附件中的 SHA256 文件（覆盖全部成品）。
+校验值见 Releases 附件中的 SHA256 文件；本地交付目录另附 `发行版/SHA256值.txt`（覆盖全部成品）。
 
 发行版页面：<https://gitcode.com/Lunath/Lunath_Download_Tool/releases>
 
 校验：
 
 ```powershell
-certutil -hashfile "Lunath Download Tool v1.3.0-BETA2 绿色版.exe" SHA256
+certutil -hashfile "Lunath Download Tool v1.3.1 绿色版.exe" SHA256
 ```
 
 | | 安装版 | 绿色版 |
@@ -39,6 +39,22 @@ certutil -hashfile "Lunath Download Tool v1.3.0-BETA2 绿色版.exe" SHA256
 | 数据位置 | `%APPDATA%` / `%LOCALAPPDATA%` | 同左 |
 
 安装版默认装到 `%LOCALAPPDATA%\Programs\Lunath Download Tool`，**全程免 UAC**。
+
+---
+
+## v1.3.1 重点变化（紧急修复）
+
+| 变化 | 说明 |
+|---|---|
+| 启动自检 | 主窗口前端 15 秒内没有就绪（WebView2 运行时损坏时正是这种表现），程序会写明原因后退出：非静默启动弹一次提示，开机静默启动只写日志，不再留下一个点不动的托盘图标 |
+| 拒绝假接管 | 主窗口没就绪时桌面端拒绝接收浏览器下载并返回失败，扩展立即回退浏览器原生下载；不会出现「点了下载没反应、等很久下载目录里也没有文件」 |
+| 安装程序同理 | 安装程序建窗失败时改为弹窗说明 WebView2 运行时损坏及修复办法，不再以 0xC0000409 直接消失 |
+| 同源并发额度 | 同一域名下的多个任务共用一份连接额度（默认 26 条，等于引擎实测的稳定阈值）。两个同源任务同时下载时各分 13 条，任务结束后额度自动恢复；单任务下载行为不变。此前两个同源任务各开 26 条、合计 52 条会触发站点中途限速，表现就是「后半段突然变慢」 |
+| 同链接复用 | 同一链接已有活跃任务时直接复用并唤起该任务窗口，不再新建第二个任务；同时修掉多任务并发写同一进度文件互相覆盖的问题（曾导致「0 字节假成功」） |
+| 弹窗即时出现 | 弹窗改为任务登记时立即创建并显示，文件名探测与建窗并行；探测完成后只更新窗口标题，不再等探测、磁盘预检、状态库写完才建窗 |
+| 站点学习开关 | 设置 → 下载新增开关，关闭后不再按域名学习/应用连接策略，已有记录保留；默认开启 |
+
+本版修复启动链路、下载引擎与下载弹窗；扩展行为未变，扩展版本仍为 1.2.4-BETA2。
 
 ---
 
@@ -229,7 +245,7 @@ cargo build --release --features custom-protocol -j 2
 `tauri.conf.json`、主程序与安装器的 `Cargo.toml` / `Cargo.lock`、`installer.nsi` 和 npm 锁文件。扩展版本独立维护为 `1.2.4-BETA2`（manifest 数字版本 `1.2.4`）：
 
 ```bash
-npm run version:set 1.3.0-BETA2
+npm run version:set 1.3.1
 npm run version:check
 ```
 
@@ -289,7 +305,7 @@ npm run version:check
 - 许可全文：[LICENSE](文档/协议/LICENSE.md)
 - 第三方清单：[NOTICE](文档/协议/NOTICE.md)（含下载引擎中源自 FluxDown 的 AGPL-3.0 文件与随包字体）
 - 版权与许可总说明：[版权与开源许可说明.md](文档/协议/版权与开源许可说明_v1.1.0.md)
-- 最终用户使用协议：[文档/协议/使用协议_v1.1.0.md](文档/协议/使用协议_v1.1.0.md)
+- 最终用户使用协议：[文档/使用协议.md](文档/协议/使用协议_v1.1.0.md)
 
 再分发时请保留上述文件与源码中的版权、许可声明，并按 GPL-3.0 第 6 条提供完整对应源代码。
 

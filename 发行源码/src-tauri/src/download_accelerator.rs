@@ -479,6 +479,31 @@ pub async fn accel_start_impl(
     if url.is_empty() {
         return Err("URL 不能为空".into());
     }
+    // 每次任务开始把「站点学习」开关同步给引擎：设置可能被外部改写，
+    // 引擎里的静态开关不能只依赖启动时那一次赋值。
+    crate::settings::apply_site_learning_setting(&app);
+
+    // v1.3.1：同一个链接再点一次不再新建第二个任务。
+    // 旧行为：扩展重复投递或用户连点会生成两条同源任务，各占 26 条连接，
+    // 合计越过 CDN 的稳定阈值，两条一起掉到很慢——用户实测“同源第二次下载极慢”。
+    // 调用方显式指定保存目录的（另存为）仍允许并开，不阻拦。
+    let explicit_dir = save_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some();
+    if !explicit_dir {
+        if let Some(existing) = find_active_by_url(&url) {
+            log::info!(
+                "[accel] 同链接已有活跃任务 {}（status={}），复用并前置窗口",
+                existing.id,
+                existing.status
+            );
+            crate::dl_popup::show_task_popup(&app, &existing.id, &existing.file_name, &url, source);
+            return Ok(existing);
+        }
+    }
+
     // 线程档位归一：<=0 视为自动；手选档硬上限 64（引擎 MAX_SEGMENTS）。
     // 快照里显示的 max_segments 必须就是引擎真实使用的上限，不能出现
     // “设置 128 / 显示 128 / 实际 64”这种对不上账的情况。
@@ -557,10 +582,9 @@ pub async fn accel_start_impl(
     tasks().lock().unwrap().insert(entry.id.clone(), entry.clone());
     drop(name_guard);
 
-    // v1.3.1：占位任务阶段不弹窗。探测拿到真实文件名后由 prepare_and_launch
-    // 统一弹一次——旧实现“占位先弹、改名再弹”在并发任务下会开出同名的多个
-    // 窗口/旧内容回灌（用户看到的叠窗与白屏）。晚 0.2~0.4 秒，但窗口出现即
-    // 带真实文件名，且每个任务只有一个窗口。
+    // v1.3.1：弹窗前移到 prepare_and_launch 开头（占位任务一登记就弹），与文件名
+    // 探测并行；探测出真实名后由 dl_popup::rebind_task 改标题，不再关掉重开。
+    // 这里保持不开窗，命令本身要快速返回，建窗留给异步段。
     let _ = source;
 
     // 异步段：探测 + 规划 + 重注册 + 启动下载。占位任务取消后这里要能感知并退出。
@@ -602,6 +626,12 @@ async fn prepare_and_launch(
     if !alive {
         return Err("任务已取消".into());
     }
+
+    // v1.3.1：占位阶段就弹窗，探测（最长 ~20s，通常 0.2~0.4s）与 WebView 建窗并行。
+    // 旧实现等探测拿到真实文件名才 show_task_popup，用户感知 = 建窗耗时 + 探测耗时，
+    // 大文件/慢站点上会出现“下载都到一半了窗口才弹出来”。窗口先出现、先显示占位名，
+    // 探测结束后只改标题（rebind_task），不再开第二个窗。
+    crate::dl_popup::show_task_popup(&app, &placeholder.id, &placeholder.file_name, &url, &source);
 
     let client = shared_client()?;
     let spec = RequestSpec::empty_get();
@@ -745,8 +775,10 @@ async fn prepare_and_launch(
             fresh.token().cancel();
         }
         tasks().lock().unwrap().insert(fresh.id.clone(), fresh.clone());
-        // 占位弹窗的 id 已失效：发移除事件让旧弹窗自关，新 id 会再弹一个
-        crate::dl_popup::emit_task_removed(&app, &placeholder.id);
+        // 占位弹窗不关不重开：把窗口从旧 id 重绑到新 id，只改标题。
+        // 旧实现发 accel-task-removed 让旧窗关闭、再为新 id 弹一个，用户会看到
+        // 窗口闪一下/两个窗叠在一起，而且“先出现”的优势也被抵消。
+        crate::dl_popup::rebind_task(&app, &placeholder.id, &fresh.id, &fresh.file_name);
         fresh
     };
     drop(name_guard);
@@ -757,8 +789,8 @@ async fn prepare_and_launch(
         entry.preparing.store(false, Ordering::SeqCst);
     }
 
-    // 正式任务就绪：弹窗（新 id）+ 启动下载
-    crate::dl_popup::show_task_popup(&app, &entry.id, &entry.file_name, &entry.url, &source);
+    // 弹窗已在占位阶段打开（见函数开头）；这里不能再 show：
+    // 用户在探测期间关掉窗口后，任务仍继续下载，重启窗口会让“关闭”看起来没生效。
 
     // 探测期间用户点过暂停：占位任务还停在「已暂停」，此时不能启动下载，
     // 否则暂停被吞（历史 BUG）。分段/元数据都已落库，继续时直接从断点续传。

@@ -424,6 +424,30 @@ pub fn set_keep_open_after_download(app: tauri::AppHandle, enable: bool) -> Resu
     save_settings_value(&app, "accel_keep_window_open", Value::Bool(enable))
 }
 
+/// 读取「站点学习」开关（默认开启）。
+#[tauri::command]
+pub fn get_site_learning(app: tauri::AppHandle) -> bool {
+    read_settings_value(&app, "accel_site_learning")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
+}
+
+/// 设置「站点学习」：关闭后不再记录/应用按域名的连接策略，已有缓存保留不删。
+#[tauri::command]
+pub fn set_site_learning(app: tauri::AppHandle, enable: bool) -> Result<(), String> {
+    save_settings_value(&app, "accel_site_learning", Value::Bool(enable))?;
+    nx_dl_engine::segment_coordinator::set_site_learning(enable);
+    Ok(())
+}
+
+/// 启动/任务开始前把持久化的开关同步进引擎（命令之外的外部改动兜底）。
+pub fn apply_site_learning_setting<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    let enabled = read_settings_value(app, "accel_site_learning")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    nx_dl_engine::segment_coordinator::set_site_learning(enabled);
+}
+
 // ---------------------------------------------------------------------------
 // 语言与启动模式
 // ---------------------------------------------------------------------------

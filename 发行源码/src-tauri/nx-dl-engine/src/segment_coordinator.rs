@@ -36,7 +36,7 @@
 //! written yet results in a gap — the integrity check at the end of download
 //! catches this and the task retries from scratch.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
@@ -111,6 +111,26 @@ struct ConnPolicyEntry {
 /// 进程级的域名 → 连接策略（负面上限 + 正面起步提示）缓存。
 static DOMAIN_CONN_CAPS: OnceLock<StdMutex<HashMap<String, ConnPolicyEntry>>> = OnceLock::new();
 
+/// 站点学习总开关（v1.3.1）。关闭时既不学习新策略，也不使用已学策略——
+/// 已持久化的数据保留，重新打开后继续生效。
+static SITE_LEARNING: AtomicBool = AtomicBool::new(true);
+
+/// 设置站点学习开关；返回设置后的值。
+pub fn set_site_learning(enabled: bool) -> bool {
+    SITE_LEARNING.store(enabled, Ordering::Relaxed);
+    log_info!(
+        "[conn-policy] 站点学习已{}，已有学习数据{}生效",
+        if enabled { "开启" } else { "关闭" },
+        if enabled { "恢复" } else { "不再" }
+    );
+    enabled
+}
+
+/// 站点学习是否开启。
+pub fn site_learning_enabled() -> bool {
+    SITE_LEARNING.load(Ordering::Relaxed)
+}
+
 fn conn_cap_cache() -> &'static StdMutex<HashMap<String, ConnPolicyEntry>> {
     DOMAIN_CONN_CAPS.get_or_init(|| StdMutex::new(HashMap::new()))
 }
@@ -159,6 +179,9 @@ pub(crate) fn extract_host(url: &str) -> Option<String> {
 /// 新鲜观察直接覆盖，两侧语义一致）。仅更新内存；持久化用
 /// [`record_domain_conn_cap_persist`]。
 pub(crate) fn record_domain_conn_cap(url: &str, cap: i32) {
+    if !site_learning_enabled() {
+        return;
+    }
     let cap = cap.max(1);
     if let Some(host) = extract_host(url)
         && let Ok(mut cache) = conn_cap_cache().lock()
@@ -182,6 +205,9 @@ pub(crate) fn record_domain_conn_cap(url: &str, cap: i32) {
 
 /// 记录连接上限并异步落盘（记录点常规入口——拒绝事件本就低频，逐次落盘）。
 pub(crate) fn record_domain_conn_cap_persist(url: &str, cap: i32, db: &Db) {
+    if !site_learning_enabled() {
+        return;
+    }
     record_domain_conn_cap(url, cap);
     persist_domain_conn_caps(db);
 }
@@ -196,6 +222,9 @@ pub(crate) fn record_single_conn_domain_persist(url: &str, db: &Db) {
 /// TTL；已过期的旧值以本次新鲜观察直接覆盖。仅更新内存；持久化用
 /// [`record_domain_conn_hint_persist`]。
 pub(crate) fn record_domain_conn_hint(url: &str, scale: i32) {
+    if !site_learning_enabled() {
+        return;
+    }
     let scale = scale.max(1);
     if let Some(host) = extract_host(url)
         && let Ok(mut cache) = conn_cap_cache().lock()
@@ -219,18 +248,27 @@ pub(crate) fn record_domain_conn_hint(url: &str, scale: i32) {
 
 /// 记录正面起步提示并异步落盘（每任务成功完成至多一次，低频）。
 pub(crate) fn record_domain_conn_hint_persist(url: &str, scale: i32, db: &Db) {
+    if !site_learning_enabled() {
+        return;
+    }
     record_domain_conn_hint(url, scale);
     persist_domain_conn_caps(db);
 }
 
 /// 查询某域名学习到的连接上限（未记录或已过期 → None）。
 pub(crate) fn domain_conn_cap(url: &str) -> Option<i32> {
+    if !site_learning_enabled() {
+        return None;
+    }
     read_conn_policy(url).and_then(|e| (e.cap > 0).then_some(e.cap))
 }
 
 /// 查询某域名的 ramp 起步提示（正面学习）。未记录/已过期 → None；存在
 /// 未过期负面 cap 时钳制到 cap（负面观察恒压制正面提示）。
 pub(crate) fn domain_conn_hint(url: &str) -> Option<i32> {
+    if !site_learning_enabled() {
+        return None;
+    }
     read_conn_policy(url)
         .and_then(|e| (e.hint > 0).then_some(if e.cap > 0 { e.hint.min(e.cap) } else { e.hint }))
 }
@@ -326,6 +364,9 @@ fn parse_conn_caps(raw: &str) -> HashMap<String, ConnPolicyEntry> {
 /// 与内存中已有条目按面合并：cap 取更低、hint 取更高，语义分别与
 /// [`record_domain_conn_cap`] / [`record_domain_conn_hint`] 一致）。
 pub async fn load_domain_conn_caps(db: &Db) {
+    if !site_learning_enabled() {
+        return;
+    }
     let raw = match db.get_config(CONN_CAP_CONFIG_KEY).await {
         Ok(Some(v)) => v,
         Ok(None) => return,
@@ -1632,6 +1673,69 @@ impl ReportScope {
     }
 }
 
+/// 进程级「按 host 统计活动下载任务」表，用于同源并发公平预算。
+///
+/// 同一站点 / 同一 CDN 出口对超过约 26 条并发连接会在中途降速（见
+/// [`FIXED_STABLE_CONNS`]）。两个同源任务各开 26 条就会踩线，因此把
+/// 稳定上限按该 host 当前的活动任务数平分：只有本任务时保持原额度，
+/// 多任务时每任务 floor(26 / N) 条。额度只影响新 worker 的补充，进行中的
+/// 连接绝不打断——多余 worker 在完成当前段后自然退休。
+static HOST_ACTIVE_TASKS: OnceLock<StdMutex<HashMap<String, HashSet<String>>>> = OnceLock::new();
+
+fn host_active_tasks() -> &'static StdMutex<HashMap<String, HashSet<String>>> {
+    HOST_ACTIVE_TASKS.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+/// 活动任务登记守卫：构造即注册，Drop 即注销（覆盖所有提前 return / 取消路径）。
+struct HostShareGuard {
+    host: Option<String>,
+    task_id: String,
+}
+
+impl HostShareGuard {
+    fn register(url: &str, task_id: &str) -> Self {
+        let host = extract_host(url);
+        if let Some(h) = &host
+            && let Ok(mut map) = host_active_tasks().lock()
+        {
+            map.entry(h.clone())
+                .or_default()
+                .insert(task_id.to_string());
+        }
+        Self {
+            host,
+            task_id: task_id.to_string(),
+        }
+    }
+}
+
+impl Drop for HostShareGuard {
+    fn drop(&mut self) {
+        let Some(host) = &self.host else {
+            return;
+        };
+        if let Ok(mut map) = host_active_tasks().lock()
+            && let Some(tasks) = map.get_mut(host)
+        {
+            tasks.remove(&self.task_id);
+            if tasks.is_empty() {
+                map.remove(host);
+            }
+        }
+    }
+}
+
+/// 同 host 活动任务数 >1 时返回每任务额度；只有本任务时返回 None（保持原行为）。
+fn host_share_limit(host: Option<&str>) -> Option<usize> {
+    let host = host?;
+    let map = host_active_tasks().lock().ok()?;
+    let n = map.get(host).map_or(0, |s| s.len());
+    if n <= 1 {
+        return None;
+    }
+    Some((fixed_stable_conns() as usize / n).max(1))
+}
+
 /// 本次 coordinator generation 中仍在读取 body 的已验证响应数。
 ///
 /// `total_downloaded` 与 Completed 段都包含恢复前的历史进度，不能证明“当前这批
@@ -1808,6 +1912,8 @@ pub async fn run_coordinated_download(
             "coordinator: invalid initial_segment_count={initial_segment_count} for task {task_id}"
         )));
     }
+    // 同源并发公平预算：任务在协调器内的整个生命周期都计入该 host 的活动任务数。
+    let host_guard = HostShareGuard::register(url, task_id);
     // 段数钳制：保证每个新建分段至少覆盖 1 字节。build_fresh_segments 用
     // chunk = total_bytes / count；当 count > total_bytes 时 chunk=0，会生成大量
     // start>end 的空段，worker 据此发出非法 Range（如 bytes=0--1），分段永远无法
@@ -2142,7 +2248,7 @@ pub async fn run_coordinated_download(
     // 本任务的连接数硬上限：规划段数 ∧ MAX_SEGMENTS ∧ 域名学习缓存；
     // 无负面 cap 且允许 hint 解封时，可再抬到 hint×2（见 hint_uncap_ceiling）。
     let start_hint: Option<usize> = domain_conn_hint(url).map(|h| h as usize);
-    let worker_cap = {
+    let base_worker_cap = {
         if fixed_concurrency {
             // 用户手选档位决定工作段数；实际并发由稳定上限控制，
             // 但硬上限是“设定 + 5”（24 档最多 29，默认跑 26）。
@@ -2181,6 +2287,17 @@ pub async fn run_coordinated_download(
             cap
         }
     };
+    // 同 host 存在其它活动任务时按稳定上限平分；只有本任务时额度不变。
+    let mut worker_cap = base_worker_cap;
+    if let Some(share) = host_share_limit(host_guard.host.as_deref()) {
+        worker_cap = worker_cap.min(share);
+        log_info!(
+            "[host-budget] task {} 同源任务共享并发：本任务额度 {}（共享上限 {}）",
+            task_id,
+            worker_cap,
+            share
+        );
+    }
     // 当前允许的活跃连接额度（ramp 控制变量，1..=worker_cap 内调整）。
     // 命中同域名正面起步提示时直接以已证明规模起步（消除重复爬坡）。
     // 固定并发模式：额度一开始就等于用户设定值，首个 tick 即可把全部连接拉起。
@@ -3277,6 +3394,40 @@ pub async fn run_coordinated_download(
                     }
                 }
                 let mut alive = worker_assign_txs.iter().filter(|t| t.is_some()).count();
+
+                // 同源并发公平预算：任务数变化（另一同源任务开始/结束）时，按
+                // floor(26 / N) 重算本任务额度。缩额度不打断在途连接——多余
+                // worker 在完成当前段后由 Done 派工的额度检查自然退休；固定并发
+                // 档在其它任务退出后把额度提回用户设定。
+                let share_target = host_share_limit(host_guard.host.as_deref())
+                    .map_or(base_worker_cap, |share| base_worker_cap.min(share));
+                if share_target != worker_cap {
+                    let old_worker_cap = worker_cap;
+                    worker_cap = share_target;
+                    if fixed_concurrency {
+                        let old_allowed = allowed_workers;
+                        allowed_workers = worker_cap;
+                        if allowed_workers != old_allowed {
+                            log_info!(
+                                "[host-budget] task {} 同源额度调整 {} -> {}，允许并发 {} -> {}",
+                                task_id,
+                                old_worker_cap,
+                                worker_cap,
+                                old_allowed,
+                                allowed_workers
+                            );
+                        }
+                    } else if allowed_workers > worker_cap {
+                        allowed_workers = worker_cap;
+                        log_info!(
+                            "[host-budget] task {} 同源额度调整 {} -> {}，允许并发收紧到 {}",
+                            task_id,
+                            old_worker_cap,
+                            worker_cap,
+                            allowed_workers
+                        );
+                    }
+                }
 
                 // 短窗口守卫（open-ended 即时放队后常见）：只做对账 + 按当前
                 // 额度补队，跳过吞吐采样/评估/shrink/扩容，且不推进 ramp_last_*

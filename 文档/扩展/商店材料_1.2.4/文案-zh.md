@@ -16,7 +16,7 @@ Lunath-Extension 是 Lunath Download Tool 桌面端的浏览器伴侣扩展。�
 · 状态清晰：扩展启动时自动自检桌面端，连接状态自动刷新；桌面端设置页每 5 秒更新安装与连接状态
 
 使用前提
-· 需要安装 Lunath Download Tool 桌面端（1.3.0-BETA2 或更高版本）
+· 需要安装 Lunath Download Tool 桌面端（1.3.1 或更高版本）
 · 扩展与桌面端仅通过本机 127.0.0.1 通信，不经过任何外部服务器
 
 隐私

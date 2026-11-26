@@ -20,6 +20,8 @@
     "resetLearned": "学習データをリセット",
     "resetLearnedTip": "ドメインごとに学習した最適接続数のキャッシュをクリアします（サーバー挙動が変わった後に使用）",
     "resetLearnedDone": "リセット完了",
+    "siteLearning": "サイト学習",
+    "siteLearningTip": "ドメインごとに接続数と開始速度を記録します。オフにすると新たな学習は行わず、既存の記録は保持されます。",
     "speedLimitLabel": "速度制限",
     "speedUnlimited": "無制限",
     "openFile": "ファイルを開く",

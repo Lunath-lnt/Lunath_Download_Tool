@@ -1,3 +1,4 @@
+import { invoke } from "@tauri-apps/api/core";
 import React from "react";
 import ReactDOM from "react-dom/client";
 import { ChakraProvider, ColorModeScript, Spinner, Center } from "@chakra-ui/react";
@@ -50,3 +51,7 @@ function Root() {
 }
 
 ReactDOM.createRoot(document.getElementById("root")!).render(<Root />);
+
+// v1.3.1：告诉内核「前端真的跑起来了」。WebView2 运行时损坏时这条 invoke 到不了，
+// Rust 侧的主窗口看门狗会在 15 秒后说明原因退出，不再留一个点不动的托盘图标。
+invoke("window_ready").catch(() => {});

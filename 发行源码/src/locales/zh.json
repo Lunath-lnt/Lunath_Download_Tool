@@ -23,6 +23,8 @@
     "resetLearned": "重置站点学习",
     "resetLearnedTip": "清除已学习的各域名最优连接数缓存（服务器行为变化后使用）",
     "resetLearnedDone": "已重置",
+    "siteLearning": "站点学习",
+    "siteLearningTip": "按域名记住可用的连接数与起步速度；关闭后不再学习，已有记录保留。",
     "speedLimitLabel": "限速",
     "speedUnlimited": "不限速",
     "openFile": "打开文件",

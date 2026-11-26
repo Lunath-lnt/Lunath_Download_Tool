@@ -20,6 +20,8 @@
     "resetLearned": "重置站點學習",
     "resetLearnedTip": "清除已學習的各網域最優連線數快取（伺服器行為變化後使用）",
     "resetLearnedDone": "已重置",
+    "siteLearning": "站點學習",
+    "siteLearningTip": "依網域記住可用的連線數與起步速度；關閉後不再學習，已有紀錄保留。",
     "speedLimitLabel": "限速",
     "speedUnlimited": "不限速",
     "openFile": "開啟檔案",

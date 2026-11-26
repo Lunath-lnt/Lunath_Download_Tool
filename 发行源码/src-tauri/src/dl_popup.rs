@@ -366,6 +366,47 @@ pub fn close_task_popup(app: &tauri::AppHandle, task_id: &str) {
     }
 }
 
+/// v1.3.1：探测结束拿到真实文件名后，把已开的弹窗从占位任务 id 重绑到新 id。
+///
+/// 只改登记（TASK_LABEL / PopupAssignment）与窗口标题，不 show、不新建窗口：
+/// 用户关掉窗口后任务仍在后台跑，改名不能把窗口重新拉起来。
+pub fn rebind_task(app: &tauri::AppHandle, old_task_id: &str, new_task_id: &str, new_task_name: &str) {
+    if old_task_id == new_task_id {
+        return;
+    }
+    let label = {
+        let mut map = TASK_LABEL.lock().unwrap();
+        match map.remove(old_task_id) {
+            Some(label) => {
+                map.insert(new_task_id.to_string(), label.clone());
+                label
+            }
+            None => String::new(),
+        }
+    };
+    if label.is_empty() {
+        log::info!("[dl-popup] rebind {old_task_id} -> {new_task_id}: 无已开窗口，跳过");
+        return;
+    }
+    {
+        let mut assign = ASSIGN.lock().unwrap();
+        if let Some(a) = assign.get_mut(&label) {
+            a.task_id = new_task_id.to_string();
+            a.name = new_task_name.to_string();
+        }
+    }
+    if let Some(win) = app.get_webview_window(&label) {
+        let _ = win.set_title(new_task_name);
+    }
+    log::info!(
+        "[dl-popup] rebind label={} task {} -> {} name={}",
+        label,
+        old_task_id,
+        new_task_id,
+        new_task_name
+    );
+}
+
 /// 兼容旧调用（v1.3.0 的退出放行逻辑）；现在不拦截 CloseRequested。
 pub fn allow_popup_close() {}
 

@@ -16,7 +16,7 @@ Key features
 · Clear status: the extension self-checks the desktop app on startup and refreshes connection state automatically; the desktop settings page updates installation and connection status every 5 seconds
 
 Requirements
-· Lunath Download Tool desktop app (version 1.3.0-BETA2 or later) must be installed
+· Lunath Download Tool desktop app (version 1.3.1 or later) must be installed
 · The extension talks to the desktop app only over local loopback (127.0.0.1), never through any external server
 
 Privacy

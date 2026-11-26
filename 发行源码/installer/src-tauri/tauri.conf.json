@@ -1,7 +1,10 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "Lunath Download Tool 安装程序",
-  "version": "1.3.0-BETA2",
+  "version": "1.3.1",
+
+
+
 
 
   "identifier": "com.lunathdownloadtool.installer",
