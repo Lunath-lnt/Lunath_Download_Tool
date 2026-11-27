@@ -62,10 +62,10 @@ pub const EXT_FILES: &[(&str, &[u8])] = &[
     ),
 ];
 
-/// 用户可见的扩展版本。
-pub const EXT_VERSION: &str = "1.2.4-BETA2";
+/// 用户可见的扩展版本（与桌面端版本号同步，v1.3.2 起不再带 BETA 后缀）。
+pub const EXT_VERSION: &str = "1.3.2";
 /// Chromium manifest、CRX 更新清单和外部注册表只接受点分数字版本。
-pub const EXT_VERSION_NUMERIC: &str = "1.2.4";
+pub const EXT_VERSION_NUMERIC: &str = "1.3.2";
 
 /// 扩展在应用数据目录下的固定位置。
 pub fn extension_dir(app_data: &Path) -> PathBuf {

@@ -463,6 +463,18 @@ pub fn clear_domain_conn_caps(db: &Db) {
 /// 高速链路约 3–8 MB，慢速链路自动降到 512 KB，兼顾两类网络。
 const MIN_SPLIT_BYTES: i64 = 4 * 1024 * 1024; // 4 MB（高速链路单连接 ~0.5 s）
 
+/// 尾部再平衡的最小工作块。
+///
+/// 收尾阶段正常拆分阈值（0.5 s 单连接量 / 手选档 8 MB）只回答“这一段还值不值得
+/// 单开一条连接”，回答不了“剩下的字节够不够喂满所有连接”。当剩余工作段数少于
+/// 存活连接数时，先下完的 worker 会直接退休，并发从 26/32 一路跌到个位数——
+/// 用户看到的就是“最后 10%～20% 速度暴跌”。
+///
+/// 再平衡只在**已有空闲 worker** 时按需拆分，不做定时预拆；每份最小 512 KB，
+/// 在 1 MB/s 的连接上约 0.5 s，握手开销仍能摊销。低于此值不再拆——收尾最后
+/// 几个 MB 即使少几条连接，墙钟时间也可以忽略。
+const TAIL_BALANCE_MIN_SPLIT_BYTES: i64 = 512 * 1024;
+
 /// 尾部相对阈值分母：`remaining < total / 该值` 视为“接近末尾”。50 = 末尾 2%。
 /// 与绝对阈值 `worker_cap × MIN_SPLIT_BYTES` 以 AND 组合构成 [`is_tail`] 判据。
 /// 初值待真实大文件下载校验：偏早（过度冻结）调大，偏晚（仍见骤降）调小。
@@ -854,28 +866,6 @@ fn sustained_shrink_next_state(current: FreezeState, task_probes_used: u32) -> F
 fn beneficial_hint_scale(proven_scale: usize, beneficial_scale: usize) -> usize {
     proven_scale.min(beneficial_scale)
 }
-
-/// 尾部微拆分阈值：当正常拆分（`dynamic_min_split_bytes` 计算的阈值）失败时，
-/// 用此极低阈值重试，避免下载尾部空闲 worker 干等最后一个慢段。
-///
-/// 64 KB 的段在 1 MB/s 连接上只需 64ms，TLS 1.3 握手开销（1 RTT ≈ 30ms）
-/// 占比约 32%，仍有净收益。低于此值则 HTTP 请求开销反超下载本身。
-///
-/// 此设计是 fast-down 投机执行（Speculative Execution）的实用替代方案。
-/// fast-down 用 AtomicU128 CAS 让多个 worker 竞争同一段的字节范围（零额外
-/// HTTP 请求），但需要重构整个写入路径为 CAS-guarded（放弃 BufWriter、修改
-/// 进度报告/DB 持久化）。尾部微拆分在 FluxDown 架构下以极小改动覆盖了 90%+
-/// 的尾延迟场景：段 remaining ≥ 128KB 时拆成两半各 ≥64KB，两个 worker 各发
-/// 独立 Range 请求并行完成。
-///
-/// **瀑布防护**：尾部微拆分仅在最大剩余分段 ≥ 2 × TAIL_MIN_SPLIT_BYTES 时才
-/// 激活，确保只救援真正的"落后分段"而非均等小分段。
-///
-/// v1.3.0：64 KB → 512 KB。高速链路上 64 KB 只值约 10 ms，为它新开一条连接
-/// （TCP+TLS+首字节 50–120 ms）是净亏；实测收尾阶段正是靠 64 KB 一路裂到
-/// 60+ 段，反而把最后 23 MB 拖成 1.6 s。512 KB 在 6.7 MB/s 的单连接上约值
-/// 76 ms，救援仍有正收益，又不会无限裂解。
-const TAIL_MIN_SPLIT_BYTES: i64 = 512 * 1024; // 512 KB
 
 /// 固定线程尾段慢段救援阈值：只拆明显掉队的大段，不拆均等小段。
 const TAIL_RESCUE_MIN_SPLIT_BYTES: i64 = 2 * 1024 * 1024;
@@ -2704,13 +2694,18 @@ pub async fn run_coordinated_download(
                             // 的连接，已下载进度零丢弃。
                             None
                         } else {
-                            find_next_work(
+                            let alive_workers = worker_assign_txs
+                                .iter()
+                                .filter(|tx| tx.is_some())
+                                .count();
+                            find_next_work_or_balance(
                                 &mut segments,
                                 &mut next_index,
                                 effective_total_bytes,
                                 assignment_min_split,
                                 split_cap,
                                 split_budget > 0,
+                                alive_workers,
                             )
                         };
 
@@ -2925,13 +2920,14 @@ pub async fn run_coordinated_download(
                                     find_next_pending_only(&mut segments)
                                 }
                             } else {
-                                find_next_work(
+                                find_next_work_or_balance(
                                     &mut segments,
                                     &mut next_index,
                                     effective_total_bytes,
                                     assignment_min_split,
                                     split_cap,
                                     split_budget > 0,
+                                    worker_assign_txs.iter().filter(|tx| tx.is_some()).count(),
                                 )
                             };
                             if let Some(next) = next_work {
@@ -3027,13 +3023,14 @@ pub async fn run_coordinated_download(
                                     find_next_pending_only(&mut segments)
                                 }
                             } else {
-                                find_next_work(
+                                find_next_work_or_balance(
                                     &mut segments,
                                     &mut next_index,
                                     effective_total_bytes,
                                     assignment_min_split,
                                     split_cap,
                                     split_budget > 0,
+                                    worker_assign_txs.iter().filter(|tx| tx.is_some()).count(),
                                 )
                             };
                             if let Some(next) = next_work {
@@ -3317,43 +3314,16 @@ pub async fn run_coordinated_download(
                     && !all_done(&segments)
                 {
                     sync_downloaded_from_shared(&mut segments, &seg_states);
-                    // Try proactive split at the normal threshold first; if that fails
-                    // (last segment has < current_min_split but >= TAIL_MIN_SPLIT_BYTES
-                    // remaining), also try the tail micro threshold so the proactive
-                    // timer covers the full range from current_min_split down to 64 KB.
+                    // 只按正常阈值预拆一个 Pending 工作段。尾部再平衡交给
+                    // Done/ramp 补队路径按需触发（见 tail_balance_split）：
+                    // 定时预拆 512 KB 碎段会在慢速链路上制造几十次无谓建连，
+                    // 正是 v1.2.0 收尾塌速的正反馈来源。
                     let work = try_proactive_split(
                         &mut segments,
                         &mut next_index,
                         current_min_split,
-                            split_cap,
-                        )
-                    .or_else(|| {
-                        if current_min_split > TAIL_MIN_SPLIT_BYTES {
-                            // Mirror the straggler guard from find_next_work Strategy 3:
-                            // only pre-create a pending micro-segment when there is a
-                            // genuine outlier (largest active segment ≥ 2 × TAIL_MIN_SPLIT_BYTES).
-                            // Pre-splitting equally-small segments would prime idle workers
-                            // to cascade-split the tail and retire en-masse at 99%.
-                            let max_remaining = segments
-                                .values()
-                                .filter(|s| s.state == SegState::Active)
-                                .map(|s| s.remaining())
-                                .max()
-                                .unwrap_or(0);
-                            if max_remaining >= 2 * TAIL_MIN_SPLIT_BYTES {
-                                try_proactive_split(
-                                    &mut segments,
-                                    &mut next_index,
-                                    TAIL_MIN_SPLIT_BYTES,
-                            split_cap,
-                        )
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    });
+                        split_cap,
+                    );
                     if let Some(next) = work {
                         let new_seg_idx = next.assignment.seg_index;
                             if next.split_parent.is_some() {
@@ -3451,13 +3421,14 @@ pub async fn run_coordinated_download(
                             } else {
                                 current_min_split
                             };
-                            let Some(next) = find_next_work(
+                            let Some(next) = find_next_work_or_balance(
                                 &mut segments,
                                 &mut next_index,
                                 effective_total_bytes,
                                 assignment_min_split,
                                 split_cap,
                                 split_budget > 0,
+                                alive,
                             ) else {
                                 break;
                             };
@@ -3894,13 +3865,14 @@ pub async fn run_coordinated_download(
                             } else {
                                 current_min_split
                             };
-                            let Some(next) = find_next_work(
+                            let Some(next) = find_next_work_or_balance(
                                 &mut segments,
                                 &mut next_index,
                                 effective_total_bytes,
                                 assignment_min_split,
                                 split_cap,
                                 split_budget > 0,
+                                alive,
                             ) else {
                                 break;
                             };
@@ -4560,6 +4532,78 @@ fn try_split_largest(
         assignment,
         split_parent: Some(best_idx),
     })
+}
+
+/// 尾部再平衡：空闲 worker 出现、正常拆分又够不着阈值时，把剩余字节按存活
+/// 连接数重新均分，让每条连接都有活干。
+///
+/// 与 v1.3.0 删掉的“尾部微拆分”区别：
+/// - 只由 Done 派工 / ramp 补队按需调用，**没有定时预拆**，不会在吞吐下降时
+///   形成“阈值压低 → 无限裂段”的正反馈；
+/// - 目标块按 `剩余 / 存活连接 / 2` 计算，连接越少块越大，不会一路裂到 512 KB；
+/// - 有下限 [`TAIL_BALANCE_MIN_SPLIT_BYTES`]，低于它宁肯让最后几条连接跑完。
+fn tail_balance_split(
+    segments: &mut BTreeMap<i32, LiveSegment>,
+    next_index: &mut i32,
+    alive_workers: usize,
+    normal_min_split: i64,
+    task_cap: usize,
+) -> Option<NextWork> {
+    if alive_workers == 0 {
+        return None;
+    }
+    // 正常拆分已保证没有 Pending 段；这里统计全部未完成段（均为 Active）。
+    let remaining: i64 = segments
+        .values()
+        .filter(|s| s.state != SegState::Completed)
+        .map(|s| s.remaining().max(0))
+        .sum();
+    if remaining <= 0 {
+        return None;
+    }
+    // 每个存活连接应分到的字节数；拆一半给刚空闲的 worker，避免一次拆出
+    // 远小于一条连接份额的碎段。
+    let per_worker = remaining / alive_workers as i64;
+    let target = (per_worker / 2).clamp(
+        TAIL_BALANCE_MIN_SPLIT_BYTES,
+        normal_min_split.max(TAIL_BALANCE_MIN_SPLIT_BYTES),
+    );
+    if target >= normal_min_split {
+        // 正常阈值还能用（或已经低于再平衡下限），不必再降。
+        return None;
+    }
+    let work = try_split_largest(segments, next_index, target, task_cap);
+    if work.is_some() {
+        log_info!(
+            "[tail-balance] 空闲 worker 触发再平衡：剩余={} 存活连接={} 目标块={}（正常阈值={}）",
+            remaining,
+            alive_workers,
+            target,
+            normal_min_split
+        );
+    }
+    work
+}
+
+/// 正常派工 + 尾部再平衡。串行模式与降级退休路径不经过此函数。
+fn find_next_work_or_balance(
+    segments: &mut BTreeMap<i32, LiveSegment>,
+    next_index: &mut i32,
+    total_bytes: i64,
+    min_split: i64,
+    task_cap: usize,
+    allow_split: bool,
+    alive_workers: usize,
+) -> Option<NextWork> {
+    find_next_work(
+        segments,
+        next_index,
+        total_bytes,
+        min_split,
+        task_cap,
+        allow_split,
+    )
+    .or_else(|| tail_balance_split(segments, next_index, alive_workers, min_split, task_cap))
 }
 
 /// Proactively split the largest active segment while other workers are still
@@ -6189,14 +6233,15 @@ mod tests {
     use super::{
         FileSyncGate, FreezeState, HINT_UNCAP_MAX, LiveSegment, MAX_SEGMENTS, MIN_SPLIT_BYTES,
         MIN_SYNC_GAP, RAMP_SOFT_PROBE_COOLDOWN_TICKS, RAMP_SOFT_PROBE_MAX_ATTEMPTS,
-        RAMP_SOFT_PROBE_TASK_BUDGET, RampVerdict, SegState, TAIL_MIN_SPLIT_BYTES, all_done,
+        RAMP_SOFT_PROBE_TASK_BUDGET, RampVerdict, SegState, all_done,
         beneficial_hint_scale, build_seg_state_vec, check_cross_segment_validators, conn_cap_cache,
         domain_conn_hint, dynamic_min_split_bytes, extract_host, find_next_pending_only,
         find_next_work, fixed_tail_rescue_min_split, freeze_verdict_next_state,
         has_other_in_flight, hint_uncap_ceiling, initial_allowed_workers, is_single_conn_domain,
         is_tail, ramp_verdict, rebuild_seg_states, record_domain_conn_cap, record_domain_conn_hint,
         should_expand, should_shrink, soft_probe_eval_transition, soft_probe_ready,
-        sustained_shrink_next_state, try_proactive_split, try_split_largest, validate_coverage,
+        sustained_shrink_next_state, tail_balance_split, try_proactive_split, try_split_largest,
+        validate_coverage,
     };
     use crate::downloader::{DownloadError, SegmentProgressInfo, is_server_rejection};
     use std::collections::BTreeMap;
@@ -6299,6 +6344,54 @@ mod tests {
         .expect("the lagging large segment should be split");
         assert_eq!(work.split_parent, Some(0));
         assert_eq!(validate_coverage(&segs, 14 * 1024 * 1024), Ok(()));
+    }
+
+    #[test]
+    fn tail_balance_keeps_idle_workers_busy() {
+        // 4 个活跃段各 8 MB，却还有 16 条存活连接：正常阈值 4 MB 拆不动
+        // （每段剩余 8 MB / 16 = 0.5 MB 的目标块），再平衡应把最大段劈开，
+        // 给刚空闲的 worker 一份活，而不是让它退休。
+        let mib = 1024 * 1024;
+        let mut segs = BTreeMap::new();
+        segs.insert(0, make_seg(0, 0, 16 * mib - 1, 0, SegState::Active));
+        for i in 1..4 {
+            let start = 16 * mib + (i as i64 - 1) * 4 * mib;
+            segs.insert(
+                i,
+                make_seg(i, start, start + 4 * mib - 1, 0, SegState::Active),
+            );
+        }
+        let mut next_index = 4;
+        let work = tail_balance_split(&mut segs, &mut next_index, 16, 4 * mib, MAX_SEGMENTS as usize)
+            .expect("tail balance should split the largest segment");
+        assert_eq!(work.split_parent, Some(0));
+        assert_eq!(next_index, 5);
+        assert_eq!(validate_coverage(&segs, 28 * mib), Ok(()));
+    }
+
+    #[test]
+    fn tail_balance_skips_when_single_connection_has_all_work() {
+        // 只有 1 条连接时，剩余字节本来就是它一个人的份额，拆了反而多一次
+        // 请求；再平衡必须返回 None。
+        let mib = 1024 * 1024;
+        let mut segs = BTreeMap::new();
+        segs.insert(0, make_seg(0, 0, 32 * mib - 1, 0, SegState::Active));
+        let mut next_index = 1;
+        assert!(tail_balance_split(&mut segs, &mut next_index, 1, 4 * mib, MAX_SEGMENTS as usize)
+            .is_none());
+        assert_eq!(validate_coverage(&segs, 32 * mib), Ok(()));
+    }
+
+    #[test]
+    fn tail_balance_respects_piece_floor() {
+        // 剩余已不足 512 KB × 存活连接 × 2 时，宁可让最后几条连接跑完，
+        // 也不再制造小于 512 KB 的碎段。
+        let kib = 1024;
+        let mut segs = BTreeMap::new();
+        segs.insert(0, make_seg(0, 0, 300 * kib - 1, 0, SegState::Active));
+        let mut next_index = 1;
+        assert!(tail_balance_split(&mut segs, &mut next_index, 8, 4 * 1024 * kib, MAX_SEGMENTS as usize)
+            .is_none());
     }
 
     // -----------------------------------------------------------------------
@@ -7048,24 +7141,24 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Tail micro-split (Strategy 3 in find_next_work)
+    // Tail split behavior (Strategy 3 removed in v1.3.0; tail balance lives
+    // in tail_balance_split and only runs when an idle worker needs work)
     // -----------------------------------------------------------------------
 
-    /// When a segment's remaining bytes are between TAIL_MIN_SPLIT_BYTES*2 and
-    /// MIN_SPLIT_BYTES, normal split fails but tail micro-split succeeds.
+    /// Below the normal threshold `find_next_work` no longer splits on its
+    /// own; the demand-driven tail balance path is responsible for that.
     #[test]
     fn tail_microsplit_splits_below_normal_threshold() {
         let mut segs = BTreeMap::new();
-        // 3 MB remaining — too small for MIN_SPLIT_BYTES (4 MB) but
-        // large enough for TAIL_MIN_SPLIT_BYTES (512 KB).
+        // 3 MB remaining — too small for MIN_SPLIT_BYTES (4 MB).
         let remaining = 3 * 1024 * 1024; // 3 MB
         assert!(
             remaining < MIN_SPLIT_BYTES,
             "precondition: below normal threshold"
         );
         assert!(
-            remaining >= TAIL_MIN_SPLIT_BYTES * 2,
-            "precondition: above tail threshold"
+            remaining >= 512 * 1024 * 2,
+            "precondition: above the 512 KB piece floor"
         );
         segs.insert(0, make_seg(0, 0, remaining - 1, 0, SegState::Active));
 
@@ -7123,32 +7216,27 @@ mod tests {
         );
     }
 
-    /// Tail micro-split does not trigger when min_split is already at
-    /// TAIL_MIN_SPLIT_BYTES (guard: min_split > TAIL_MIN_SPLIT_BYTES).
+    /// Normal split at a 512 KB threshold still works; the old tail micro-split
+    /// retry path is gone, so this only exercises Strategy 2.
     #[test]
     fn tail_microsplit_no_infinite_retry() {
         let mut segs = BTreeMap::new();
-        // 800 KB remaining, min_split already at TAIL_MIN_SPLIT_BYTES (512 KB)。
+        // 800 KB remaining, min_split 512 KB.
         let remaining = 800 * 1024;
         segs.insert(0, make_seg(0, 0, remaining - 1, 0, SegState::Active));
 
         let mut next_idx = 1;
-        // When min_split == TAIL_MIN_SPLIT_BYTES, Strategy 3 should not retry.
         let result = find_next_work(
             &mut segs,
             &mut next_idx,
             remaining,
-            TAIL_MIN_SPLIT_BYTES,
+            512 * 1024,
             MAX_SEGMENTS as usize,
             true,
         );
-        // 100KB >= 64KB so try_split_largest(TAIL, MAX_SEGMENTS as usize) succeeds, but we're testing
-        // that when called with TAIL_MIN_SPLIT_BYTES directly, Strategy 2
-        // handles it (not Strategy 3 infinite loop).
-        // Strategy 2: try_split_largest(segs, next, 64KB, MAX_SEGMENTS as usize) with 100KB remaining → succeeds.
         assert!(
             result.is_some(),
-            "Strategy 2 itself should handle TAIL_MIN_SPLIT_BYTES"
+            "Strategy 2 itself should handle a 512 KB min_split"
         );
     }
 

@@ -45,6 +45,33 @@ fn labels<R: Runtime>(app: &AppHandle<R>) -> (&'static str, &'static str, &'stat
 /// 创建托盘图标。启动时无条件创建：用户把「退出时」设成「最小化到托盘」后，
 /// 没有托盘就再也叫不回来了。
 pub fn init<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
+    build_tray(app)?;
+    log::info!("[tray] 托盘图标已创建");
+    Ok(())
+}
+
+/// 确认托盘图标存在，不在就补建，返回现在是否可用。
+///
+/// 「最小化到托盘」之前先过这一关：窗口藏下去之后，托盘是唯一的入口。
+/// 图标在（启动时建过、且没被摘掉）直接放行；不在就补建一次。
+pub fn ensure_tray<R: Runtime>(app: &AppHandle<R>) -> bool {
+    if app.tray_by_id(TRAY_ID).is_some() {
+        return true;
+    }
+    log::warn!("[tray] 托盘图标不存在，尝试补建");
+    match build_tray(app) {
+        Ok(()) => {
+            log::info!("[tray] 托盘图标已补建");
+            true
+        }
+        Err(e) => {
+            log::error!("[tray] 托盘图标补建失败: {e}");
+            false
+        }
+    }
+}
+
+fn build_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     let (show_label, settings_label, quit_label) = labels(app);
 
     let show_item = MenuItem::with_id(app, "show", show_label, true, None::<&str>)?;
@@ -95,6 +122,5 @@ pub fn init<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         builder = builder.icon(icon);
     }
     builder.build(app)?;
-    log::info!("[tray] 托盘图标已创建");
     Ok(())
 }

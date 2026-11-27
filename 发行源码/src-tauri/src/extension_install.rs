@@ -155,9 +155,9 @@ mod policy {
                     let _ = key.set_value(&name, &entry);
                 }
                 let allow = format!(r"{base}\ExtensionInstallAllowlist");
-                set(root, &allow, &free_name_of(root, &allow), ext_id);
+                set_list(root, &allow, ext_id);
                 let sources = format!(r"{base}\ExtensionInstallSources");
-                set(root, &sources, &free_name_of(root, &sources), &source);
+                set_list(root, &sources, &source);
                 let settings_path = format!(r"{base}\ExtensionSettings");
                 set(root, &settings_path, ext_id, &settings);
             }
@@ -165,11 +165,29 @@ mod policy {
         Ok(true)
     }
 
-    fn free_name_of(root: isize, path: &str) -> String {
-        match RegKey::predef(root).open_subkey_with_flags(path, KEY_READ) {
-            Ok(key) => free_name(&key),
-            Err(_) => "1".to_string(),
-        }
+    /// 往列表型策略里写一条：已经有内容相同的值就沿用它的名字，不再追加；
+    /// 旧版本积下来的重复值顺手清掉，只留一条。
+    /// （原来每装一次就新起一个序号，同一台机器上会越积越多条一模一样的值。）
+    fn set_list(root: isize, path: &str, value: &str) {
+        let Ok((key, _)) = RegKey::predef(root).create_subkey(path) else {
+            return;
+        };
+        let mut same: Vec<String> = key
+            .enum_values()
+            .flatten()
+            .filter(|(_, v)| v.to_string() == value)
+            .map(|(n, _)| n)
+            .collect();
+        let name = if same.is_empty() {
+            free_name(&key)
+        } else {
+            // 第一条留下（重写一遍），其余相同的删掉
+            for extra in same.drain(1..) {
+                let _ = key.delete_value(&extra);
+            }
+            same.remove(0)
+        };
+        let _ = key.set_value(&name, &value);
     }
 
     /// 删除本程序写入的全部策略（保留给「卸载扩展」类操作使用）。
@@ -201,7 +219,8 @@ mod policy {
                 {
                     let _ = key.delete_value(ext_id);
                 }
-                // 本地更新源
+                // 本地更新源：只认本程序写的那一种（回环地址 + /ext/*），
+                // 别的软件登记的回环安装源不碰
                 let sources = format!(r"{base}\ExtensionInstallSources");
                 if let Ok(key) =
                     RegKey::predef(root).open_subkey_with_flags(&sources, KEY_READ | KEY_WRITE)
@@ -209,7 +228,10 @@ mod policy {
                     let victims: Vec<String> = key
                         .enum_values()
                         .flatten()
-                        .filter(|(_, v)| v.to_string().contains("127.0.0.1:"))
+                        .filter(|(_, v)| {
+                            let s = v.to_string();
+                            s.contains("127.0.0.1:") && s.ends_with("/ext/*")
+                        })
                         .map(|(n, _)| n)
                         .collect();
                     for name in victims {
@@ -267,6 +289,67 @@ mod policy {
             }
         }
     }
+
+    /// 卸载用：按 CRX 路径清外部扩展登记，不依赖扩展 ID——旧版本可能用过别的
+    /// 密钥、登记在另一个 ID 下，只认「path 指向本程序数据目录」这一条。
+    /// 返回删掉的项数。
+    pub fn unregister_external_by_crx_dir(crx_dir: &Path, known_id: &str) -> usize {
+        let prefix = crx_dir.to_string_lossy().to_lowercase();
+        if prefix.is_empty() {
+            return 0;
+        }
+        let mut removed = 0;
+        for base in EXTERNAL_BASES {
+            for root in hives() {
+                let Ok(key) = RegKey::predef(root).open_subkey_with_flags(base, KEY_READ) else {
+                    continue;
+                };
+                let ids: Vec<String> = key.enum_keys().flatten().collect();
+                for id in ids {
+                    let path = format!(r"{base}\{id}");
+                    let Ok(sub) = RegKey::predef(root).open_subkey_with_flags(&path, KEY_READ)
+                    else {
+                        continue;
+                    };
+                    let crx: String = sub.get_value("path").unwrap_or_default();
+                    let ours = crx.to_lowercase().starts_with(&prefix)
+                        || (!known_id.is_empty() && id.eq_ignore_ascii_case(known_id));
+                    if ours && RegKey::predef(root).delete_subkey_all(&path).is_ok() {
+                        removed += 1;
+                    }
+                }
+            }
+        }
+        removed
+    }
+
+    /// 清理后还剩多少登记项（卸载程序用来判断是否删干净）。
+    pub fn leftovers(ext_id: &str) -> usize {
+        let mut left = 0;
+        for base in POLICY_BASES {
+            for root in hives() {
+                for kind in [
+                    "ExtensionInstallForcelist",
+                    "ExtensionInstallAllowlist",
+                ] {
+                    let path = format!(r"{base}\{kind}");
+                    if read_any(root, &path, ext_id) {
+                        left += 1;
+                    }
+                }
+                let settings = format!(r"{base}\ExtensionSettings");
+                if let Ok(key) = RegKey::predef(root).open_subkey_with_flags(&settings, KEY_READ) {
+                    if key.get_value::<String, _>(ext_id).is_ok() {
+                        left += 1;
+                    }
+                }
+            }
+        }
+        if external_registered(ext_id) {
+            left += 1;
+        }
+        left
+    }
 }
 
 #[cfg(not(windows))]
@@ -291,6 +374,12 @@ mod policy {
         false
     }
     pub fn unregister_external(_id: &str) {}
+    pub fn unregister_external_by_crx_dir(_crx_dir: &Path, _known_id: &str) -> usize {
+        0
+    }
+    pub fn leftovers(_id: &str) -> usize {
+        0
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -364,11 +453,17 @@ pub struct ExtensionStatus {
     pub version: String,
     pub browser: String,
     pub dir: String,
+    /// 最近一次心跳自报的扩展版本（空串 = 没有心跳，或心跳来自不带版本号的旧版扩展）
+    pub ping_version: String,
+    /// 浏览器里出现过旧版扩展副本（心跳不带版本号 / 投递不带下载项 id）
+    pub legacy_ext: bool,
 }
 
 impl ExtensionStatus {
     pub fn unknown() -> Self {
         Self {
+            ping_version: String::new(),
+            legacy_ext: crate::bridge_server::legacy_extension_seen(),
             bridge_running: crate::bridge_server::is_running(),
             port: crate::bridge_server::current_port(),
             last_ping_ms: 0,
@@ -450,9 +545,49 @@ pub fn extension_set_takeover(app: tauri::AppHandle, enabled: bool) -> Result<()
 }
 
 fn current_ext_id(app: &tauri::AppHandle) -> Option<String> {
-    let blob = std::fs::read(key_path(app).ok()?).ok()?;
+    ext_id_from_key(&key_path(app).ok()?)
+}
+
+/// 从本机私钥文件算出扩展 ID（ID 由公钥派生，装机后不变）。
+fn ext_id_from_key(key_file: &std::path::Path) -> Option<String> {
+    let blob = std::fs::read(key_file).ok()?;
     let spki = extension_pack::spki_from_private_blob(&blob).ok()?;
     Some(extension_pack::extension_id(&spki))
+}
+
+/// 卸载程序调用（`Lunath Download Tool.exe --cleanup-extension`）：清掉本程序写进
+/// 注册表的浏览器扩展登记——外部扩展项和强制安装策略。
+///
+/// 程序卸载后桥接服务就没了，这些登记不删的话，浏览器里会留下一个
+/// 「由组织管理」、用户自己关不掉也卸不掉的扩展。
+/// 返回没删干净的项数（0 = 干净；非 0 多半是 HKLM 没权限，属正常）。
+pub fn cleanup_for_uninstall() -> usize {
+    #[cfg(windows)]
+    {
+        // 与 Tauri 的 app_data_dir 同口径：%APPDATA%\<identifier>
+        let Some(data) = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .map(|d| d.join("LunathDownloadTool"))
+        else {
+            return 0;
+        };
+        let ext_id = ext_id_from_key(&data.join("extension-key.bin"));
+        if let Some(id) = ext_id.as_deref() {
+            let _ = policy::uninstall(id);
+        }
+        policy::unregister_external_by_crx_dir(
+            &data.join("extension"),
+            ext_id.as_deref().unwrap_or(""),
+        );
+        match ext_id {
+            Some(id) => policy::leftovers(&id),
+            None => 0,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
 }
 
 /// 带重试的小工具（杀软/索引器偶尔会短暂占用文件）。
@@ -579,6 +714,8 @@ fn extension_status_blocking(app: &tauri::AppHandle) -> ExtensionStatus {
         external_registered,
         ext_id,
         version: extension_pack::EXT_VERSION.to_string(),
+        ping_version: crate::bridge_server::last_extension_ping_version().unwrap_or_default(),
+        legacy_ext: crate::bridge_server::legacy_extension_seen(),
         browser: installed_browsers()
             .first()
             .map(|(n, _)| n.clone())

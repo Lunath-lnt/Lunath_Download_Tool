@@ -6,6 +6,8 @@
 // 3. 把任务 POST 给本地桥接 http://127.0.0.1:5212/download。
 // 4. 桌面端不在线或桥接失败时，回退浏览器原生下载。
 //
+// v1.3.2：只接管 http(s)；投递带浏览器下载项 id（桌面端据此去重，用户再点
+// 一次照常新建任务）；扩展侧开关同步回桌面端；下载前复用已探明的端口。
 // 端口固定 5212（可以从 storage.local.bridgePort 读到别的值，但不做自动探测、
 // 不做多端口扫描、不做端口同步 UI）。
 //
@@ -98,7 +100,13 @@ async function discoverBridge(preferred) {
     }
 
     // 双重身份验证通过后才发心跳，绝不向 Box 或其它 alive 服务报告扩展。
-    fetch(`http://127.0.0.1:${port}/extension/ping?port=${port}`).catch(() => {});
+    // v1.3.2：心跳带上自己的版本号。桌面端据此分辨「在线的是不是当前版本」——
+    // 浏览器里若还留着一份旧版副本（如早期「加载已解压」的目录），旧版心跳不带 v。
+    const extVersion =
+      typeof chrome !== "undefined" && chrome.runtime && typeof chrome.runtime.getManifest === "function"
+        ? String((chrome.runtime.getManifest() || {}).version || "")
+        : "";
+    fetch(`http://127.0.0.1:${port}/extension/ping?port=${port}&v=${encodeURIComponent(extVersion)}`).catch(() => {});
     if (port !== Number(preferred)) {
       chrome.storage.local.set({ bridgePort: port });
       console.debug("[LunathDownloadTool] 使用下载器桥接端口", port);
@@ -113,6 +121,10 @@ async function discoverBridge(preferred) {
  *
  * 桌面端设置页的开关是权威；扩展每次下载前、以及每分钟的 alarm 会拉一次
  * /extension/config，把 storage.enabled 对齐。桌面端离线时保持本地值。
+ *
+ * v1.3.2：返回 { enabled, port }（桌面端在线且读到了开关时），调用方直接复用
+ * 这里已经探明的端口，不必再探测一遍。旧实现每次下载要探测两轮端口、
+ * 拉三次接口，弹窗出现前的这段等待纯属浪费。
  */
 async function syncTakeover() {
   const s = await getSettings();
@@ -150,12 +162,37 @@ async function syncTakeover() {
           chrome.storage.local.set({ lastDesktopEnabled: true }, resolve),
         );
       }
-      return cfg.enabled;
+      return { enabled: cfg.enabled, port };
     }
   } catch (e) {
     console.debug("[LunathDownloadTool] 读取桌面端配置失败:", e);
   }
   return null;
+}
+
+/**
+ * 把用户在扩展上点的开关同步回桌面端（v1.3.2）。
+ *
+ * 只在用户主动操作（byUser）时调用。浏览器里同时装着两份扩展时，只改自己
+ * storage 等于没关：另一份会继续把下载投给桌面端。桌面端开关随之关闭后，
+ * 桥接层会拒绝所有扩展的投递（见 bridge_server），关就是真的关了。
+ * 失败不影响扩展自身的状态：桌面端不在线时本来就投不出去。
+ */
+async function pushTakeoverToDesktop(enabled) {
+  try {
+    const s = await getSettings();
+    const port = await discoverBridge(s.bridgePort);
+    if (!port) return;
+    const res = await fetch(`http://127.0.0.1:${port}/extension/config`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled: !!enabled }),
+      cache: "no-store",
+    });
+    if (res.ok) console.debug("[LunathDownloadTool] 已把接管开关同步给桌面端:", enabled);
+  } catch (e) {
+    console.debug("[LunathDownloadTool] 同步接管开关到桌面端失败:", e);
+  }
 }
 
 function ensureConfigAlarm() {
@@ -206,13 +243,18 @@ if (chrome.alarms && chrome.alarms.onAlarm) {
   });
 }
 
-/** 把任务交给桌面端。接口协议与字段名保持不变 */
-async function sendToBridge(url, fileName, port, maxSegments) {
+/** 把任务交给桌面端。接口协议与字段名保持不变，v1.3.2 多带一个 download_id */
+async function sendToBridge(url, fileName, port, maxSegments, downloadId, headers) {
   const body = {
     url,
     file_name: fileName || null,
     save_dir: null,
     max_segments: maxSegments || null,
+    // 浏览器下载项 id：同一个下载项被两份扩展各投一次时，桌面端据此去重。
+    // 用户再点一次下载会生成新的下载项 id，桌面端照常新建任务。
+    download_id: downloadId === undefined || downloadId === null ? null : String(downloadId),
+    // 浏览器原始请求头：网盘/防盗链 CDN 只认 Cookie、Referer、UA。
+    headers,
   };
   const res = await fetch(`http://127.0.0.1:${port}/download`, {
     method: "POST",
@@ -221,6 +263,21 @@ async function sendToBridge(url, fileName, port, maxSegments) {
   });
   if (!res.ok) throw new Error("HTTP " + res.status);
   return res.json();
+}
+
+/**
+ * 只接管真正能交给桌面端的链接。
+ * blob: / data: 只存在于浏览器自己的内存里，桌面端拿不到，交过去只会
+ * 「探测失败」而浏览器下载又已经被取消——用户白白丢一次下载。
+ * file: / filesystem: 同理，且涉及本机文件，一律留给浏览器。
+ */
+function isTakeoverableUrl(url) {
+  try {
+    const u = new URL(url);
+    return u.protocol === "http:" || u.protocol === "https:";
+  } catch {
+    return false;
+  }
 }
 
 /** 从下载项里推导一个真实文件名（字符串），推不出来返回 null */
@@ -248,28 +305,33 @@ function acceptDefault(suggest) {
 }
 
 /**
- * 刚交给桌面端的 URL 短时记录，用于 onCreated 兜底取消。
+ * 刚交给桌面端的下载项 id，用于 onCreated 兜底取消。
  * 个别场景（无痕窗口、扩展事件被浏览器合并）onDeterminingFilename 的取消可能不彻底，
  * 补一刀避免同一文件被下载两次。
+ *
+ * v1.3.2：按下载项 id 记，不再按 URL 记。按 URL 记的时候，用户 8 秒内再点一次
+ * 同一链接，新下载项一创建就被这里当成「已接管」取消掉——这正是用户实测的
+ * 「短时间内连续同源请求不接收」。
  */
 const RECENT_TAKEOVER_MS = 8000;
-const recentTakeovers = new Map(); // url -> 时间戳
+const recentTakeovers = new Map(); // downloadItem.id -> 时间戳
 
-function markTakenOver(url) {
-  if (!url) return;
+function markTakenOver(downloadId) {
+  if (downloadId === undefined || downloadId === null) return;
   const now = Date.now();
-  recentTakeovers.set(url, now);
-  for (const [u, t] of recentTakeovers) {
-    if (now - t > RECENT_TAKEOVER_MS) recentTakeovers.delete(u);
+  recentTakeovers.set(String(downloadId), now);
+  for (const [id, t] of recentTakeovers) {
+    if (now - t > RECENT_TAKEOVER_MS) recentTakeovers.delete(id);
   }
 }
 
-function wasTakenOver(url) {
-  if (!url) return false;
-  const t = recentTakeovers.get(url);
+function wasTakenOver(downloadId) {
+  if (downloadId === undefined || downloadId === null) return false;
+  const key = String(downloadId);
+  const t = recentTakeovers.get(key);
   if (!t) return false;
   if (Date.now() - t > RECENT_TAKEOVER_MS) {
-    recentTakeovers.delete(url);
+    recentTakeovers.delete(key);
     return false;
   }
   return true;
@@ -277,8 +339,7 @@ function wasTakenOver(url) {
 
 chrome.downloads.onCreated.addListener((downloadItem) => {
   if (!downloadItem) return;
-  const url = downloadItem.finalUrl || downloadItem.url || "";
-  if (!wasTakenOver(url)) return;
+  if (!wasTakenOver(downloadItem.id)) return;
   try {
     chrome.downloads.cancel(downloadItem.id, () => {
       void chrome.runtime.lastError;
@@ -286,15 +347,44 @@ chrome.downloads.onCreated.addListener((downloadItem) => {
     chrome.downloads.erase({ id: downloadItem.id }, () => {
       void chrome.runtime.lastError;
     });
-    console.debug("[LunathDownloadTool] onCreated 兜底取消浏览器下载:", url);
+    console.debug("[LunathDownloadTool] onCreated 兜底取消浏览器下载:", downloadItem.id);
   } catch (e) {
     console.debug("[LunathDownloadTool] onCreated 兜底取消失败:", e);
   }
 });
 
+/**
+ * 抓浏览器会随下载一起发出去的那一套请求头。桌面端只拿 URL 时，网盘
+ * （UC 等）和防盗链 CDN 会直接 403；NDM 能下就是因为它复制了这些头。
+ */
+async function collectHeaders(item, url) {
+  const headers = {};
+  try {
+    headers["User-Agent"] = navigator.userAgent;
+    headers["Accept"] = "*/*";
+    headers["Accept-Language"] = navigator.language || "zh-CN";
+    const referrer = String((item && item.referrer) || "");
+    if (/^https?:\/\//i.test(referrer)) headers["Referer"] = referrer;
+    const origin = new URL(url).origin;
+    if (origin && origin !== "null") headers["Origin"] = origin;
+  } catch (e) {
+    console.debug("[LunathDownloadTool] 构造请求头失败:", e);
+  }
+  try {
+    const cookies = await chrome.cookies.getAll({ url });
+    if (cookies && cookies.length) {
+      headers["Cookie"] = cookies.map((c) => `${c.name}=${c.value}`).join("; ");
+    }
+  } catch (e) {
+    console.debug("[LunathDownloadTool] 读取 Cookie 失败:", e);
+  }
+  return headers;
+}
+
 async function handleDownload(downloadItem, suggest) {
   // 下载前先对齐桌面端开关：用户在桌面端点了「停用接管」，这里立即生效。
-  await syncTakeover();
+  // syncTakeover 顺手把端口探明白，下面直接复用。
+  const sync = await syncTakeover();
   const settings = await getSettings();
   if (!settings.enabled) {
     acceptDefault(suggest);
@@ -302,7 +392,8 @@ async function handleDownload(downloadItem, suggest) {
   }
 
   const url = downloadItem.finalUrl || downloadItem.url;
-  if (!url) {
+  // blob:/data:/file: 这类链接桌面端拿不到，直接留给浏览器。
+  if (!url || !isTakeoverableUrl(url)) {
     acceptDefault(suggest);
     return;
   }
@@ -310,10 +401,13 @@ async function handleDownload(downloadItem, suggest) {
   // 端口自动发现 + 一次短等待重试：桌面端刚启动/刚重启时，第一帧探测
   // 可能正好落在桥接还没 bind 完的窗口里；旧实现直接回退浏览器下载，
   // 表现就是"点了下载没反应"。
-  let port = await discoverBridge(settings.bridgePort);
+  let port = sync ? sync.port : null;
   if (!port) {
-    await new Promise((r) => setTimeout(r, 700));
     port = await discoverBridge(settings.bridgePort);
+    if (!port) {
+      await new Promise((r) => setTimeout(r, 700));
+      port = await discoverBridge(settings.bridgePort);
+    }
   }
   if (!port) {
     // 桌面端没开就老实让浏览器自己下，绝不卡住用户的下载
@@ -321,45 +415,63 @@ async function handleDownload(downloadItem, suggest) {
     return;
   }
 
+  const fileName = pickFileName(downloadItem);
+  const downloadId = downloadItem.id;
+  const capturedHeaders = await collectHeaders(downloadItem, url);
+
+  /** 桌面端明确说「已关闭接管」：把自己也同步成关闭，避免每次下载都白问一轮 */
+  const handleDisabledByDesktop = (result) => {
+    if (result && result.code === "takeover_disabled") {
+      console.log("[LunathDownloadTool] 桌面端已关闭接管，扩展同步关闭");
+      void setEnabled(false, false);
+      return true;
+    }
+    return false;
+  };
+
   try {
-    const result = await sendToBridge(url, pickFileName(downloadItem), port, settings.maxSegments);
+    const result = await sendToBridge(url, fileName, port, settings.maxSegments, downloadId, capturedHeaders);
     if (result && result.success) {
       // 桌面端已接管：先让 Chrome 完成命名回调，再取消浏览器自身的下载
       acceptDefault(suggest);
-      markTakenOver(url);
-      try {
-        await chrome.downloads.cancel(downloadItem.id);
-        await chrome.downloads.erase({ id: downloadItem.id });
-      } catch (e) {
-        console.error("[LunathDownloadTool] 取消浏览器下载失败:", e);
-      }
+      markTakenOver(downloadId);
+      await cancelBrowserDownload(downloadId);
       return;
     }
     if (result && result.error) {
       console.error("[LunathDownloadTool] 桥接返回错误:", result.error);
     }
+    handleDisabledByDesktop(result);
   } catch (e) {
     // 桥接中途掉线：重新发现端口再交一次，仍失败才回退
     console.error("[LunathDownloadTool] 桥接失败，重试一次:", e);
     try {
       const retryPort = await discoverBridge(port);
       if (retryPort) {
-        const retry = await sendToBridge(url, pickFileName(downloadItem), retryPort, settings.maxSegments);
+        const retry = await sendToBridge(url, fileName, retryPort, settings.maxSegments, downloadId, capturedHeaders);
         if (retry && retry.success) {
           acceptDefault(suggest);
-          markTakenOver(url);
-          try {
-            await chrome.downloads.cancel(downloadItem.id);
-            await chrome.downloads.erase({ id: downloadItem.id });
-          } catch {}
+          markTakenOver(downloadId);
+          await cancelBrowserDownload(downloadId);
           return;
         }
+        handleDisabledByDesktop(retry);
       }
     } catch (e2) {
       console.error("[LunathDownloadTool] 重试仍失败，回退浏览器下载:", e2);
     }
   }
   acceptDefault(suggest);
+}
+
+/** 取消并从下载列表里抹掉浏览器自己的那一份（桌面端已经接管）。 */
+async function cancelBrowserDownload(downloadId) {
+  try {
+    await chrome.downloads.cancel(downloadId);
+    await chrome.downloads.erase({ id: downloadId });
+  } catch (e) {
+    console.error("[LunathDownloadTool] 取消浏览器下载失败:", e);
+  }
 }
 
 chrome.downloads.onDeterminingFilename.addListener((downloadItem, suggest) => {
@@ -430,6 +542,9 @@ async function setEnabled(enabled, byUser) {
     ),
   );
   applyBadge(enabled);
+  // v1.3.2：用户亲手点的开关同步回桌面端，两份扩展、桌面端设置页只有一种状态。
+  // 等它落定再返回，调用方（图标点击）紧接着发起的下载就能看到一致的桌面端开关。
+  if (byUser) await pushTakeoverToDesktop(enabled);
   return enabled;
 }
 

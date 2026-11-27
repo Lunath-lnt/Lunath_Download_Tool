@@ -1,6 +1,7 @@
 import {
   Box,
   Button,
+  Checkbox,
   Flex,
   HStack,
   IconButton,
@@ -16,7 +17,9 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { useCallback, useEffect, useState } from "react";
 import { LuFolder, LuX, LuCheck, LuDownload, LuTrash } from "react-icons/lu";
 
-type Stage = "install" | "uninstall" | "done";
+// boot：刚启动、还没问清是安装还是卸载。这段时间内容区留空，
+// 否则以卸载器身份启动时会先闪一下「安装」页再切过去。
+type Stage = "boot" | "install" | "uninstall" | "done";
 
 interface InstallResult {
   success: boolean;
@@ -26,11 +29,12 @@ interface InstallResult {
 
 export default function App() {
   const toast = useToast();
-  const [stage, setStage] = useState<Stage>("install");
+  const [stage, setStage] = useState<Stage>("boot");
   const [dir, setDir] = useState("");
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState(0);
   const [message, setMessage] = useState("");
+  const [purge, setPurge] = useState(false);
 
   // 启动时问后端：默认安装目录 + 当前是不是卸载模式
   useEffect(() => {
@@ -39,9 +43,11 @@ export default function App() {
         const isUninstall = await invoke<boolean>("is_uninstall_mode");
         const current = await invoke<string>("current_install_dir");
         setDir(current);
-        if (isUninstall) setStage("uninstall");
+        setStage(isUninstall ? "uninstall" : "install");
       } catch (e) {
         console.error("读取安装信息失败:", e);
+        // 问不到后端也不能让窗口一直空着：按安装模式显示
+        setStage((s) => (s === "boot" ? "install" : s));
       }
     })();
   }, []);
@@ -69,11 +75,13 @@ export default function App() {
         toast({ title: "安装完成", status: "success", duration: 2200, isClosable: true });
       } else {
         setProgress(0);
-        toast({ title: res.message, status: "error", duration: 4000, isClosable: true });
+        // 原因写在进度条下面常驻（例如「程序正在运行，请先退出」这种需要照着做的提示）。
+        // 这里不再弹吐司：吐司会盖住下面的按钮几秒钟，用户照提示退完程序回来正要点它。
+        setMessage(res.message);
       }
     } catch (e) {
       setProgress(0);
-      toast({ title: String(e), status: "error", duration: 4000, isClosable: true });
+      setMessage(String(e));
     } finally {
       setBusy(false);
     }
@@ -82,23 +90,24 @@ export default function App() {
   const handleUninstall = useCallback(async () => {
     if (busy) return;
     setBusy(true);
+    setMessage("");
     setProgress(20);
     try {
-      await invoke("do_uninstall", { installDir: dir });
+      await invoke("do_uninstall", { installDir: dir, purgeUserData: purge });
       setProgress(100);
       toast({ title: "已卸载", status: "success", duration: 1500, isClosable: true });
-      // 必须关闭卸载器窗口：后端已经起了脱离进程的辅助命令去删卸载器自身，
-      // 但 Windows 不允许删正在运行的 exe，所以要先退出本进程。
+      // 关闭卸载器窗口：Windows 不允许删正在运行的 exe，后端已安排好收尾任务，等本进程一退出就清。
       setTimeout(() => {
         void getCurrentWindow().close();
       }, 600);
     } catch (e) {
       setProgress(0);
-      toast({ title: String(e), status: "error", duration: 4000, isClosable: true });
+      // 原因同样常驻在按钮上方，不弹吐司（会盖住「卸载」按钮）
+      setMessage(String(e));
     } finally {
       setBusy(false);
     }
-  }, [dir, busy, toast]);
+  }, [dir, busy, purge, toast]);
 
   const closeWindow = () => {
     void getCurrentWindow().close();
@@ -108,10 +117,23 @@ export default function App() {
     try {
       await invoke("open_installed", { installDir: dir });
     } catch {
-      // 兜底：直接用系统方式打开
-      const { Command } = await import("@tauri-apps/plugin-shell");
-      await Command.create(dir.replace(/[\\/]+$/, "") + "\\Lunath Download Tool.exe").spawn();
+      // 兜底：后端没起来就直接用系统方式打开；再不行就留在完成页，让用户从桌面启动
+      try {
+        const { Command } = await import("@tauri-apps/plugin-shell");
+        await Command.create(dir.replace(/[\\/]+$/, "") + "\\Lunath Download Tool.exe").spawn();
+      } catch {
+        toast({
+          title: "程序已安装，但没能自动启动",
+          description: "请从桌面或开始菜单打开 Lunath Download Tool。",
+          status: "warning",
+          duration: 6000,
+          isClosable: true,
+        });
+        return;
+      }
     }
+    // 程序已经起来，安装窗口顺手关掉，不用再点一次「关闭」
+    void getCurrentWindow().close();
   };
 
   const accent = "#3B6FF5";
@@ -204,7 +226,7 @@ export default function App() {
             <Box>
               <Progress value={progress} size="sm" borderRadius="full" colorScheme="blue" bg="#E8EAF0" />
               {message && (
-                <Text fontSize="12px" color="#4A5568" mt={2}>
+                <Text fontSize="12px" color="#C53030" mt={2} lineHeight="1.7" whiteSpace="pre-line">
                   {message}
                 </Text>
               )}
@@ -228,21 +250,45 @@ export default function App() {
         )}
 
         {stage === "uninstall" && (
-          <VStack align="stretch" spacing={6} className="fade-up">
+          <VStack align="stretch" spacing={4} className="fade-up">
             <Box>
               <Text fontSize="22px" fontWeight="bold" color="#1A202C" mb={1}>
                 卸载 Lunath Download Tool
               </Text>
-              <Text fontSize="13px" color="#718096">
-                将删除程序文件、桌面与开始菜单快捷方式，以及卸载注册表项。
+              <Text fontSize="13px" color="#718096" lineHeight="1.7">
+                将删除程序文件、快捷方式、开机自启项、浏览器扩展登记、运行日志与缓存。
+                <br />
+                设置与下载历史默认保留，重装后仍可用。
               </Text>
             </Box>
-            <Box bg="white" border="1px solid #E8EAF0" borderRadius="lg" p={4}>
+            <Box bg="white" border="1px solid #E8EAF0" borderRadius="lg" p={3}>
               <Text fontSize="12px" color="#4A5568" fontFamily="monospace" wordBreak="break-all">
                 {dir}
               </Text>
             </Box>
+            <Checkbox
+              size="md"
+              colorScheme="red"
+              borderColor="#A0AEC0"
+              isChecked={purge}
+              isDisabled={busy}
+              onChange={(e) => setPurge(e.target.checked)}
+            >
+              <Box>
+                <Text fontSize="13px" color="#4A5568">
+                  同时删除设置、下载历史与加速数据
+                </Text>
+                <Text fontSize="11px" color="#A0AEC0">
+                  不勾选则保留；绿色版与安装版共用这份数据，勾选后两边都会清空
+                </Text>
+              </Box>
+            </Checkbox>
             <Progress value={progress} size="sm" borderRadius="full" colorScheme="blue" bg="#E8EAF0" />
+            {message && (
+              <Text fontSize="12px" color="#C53030" lineHeight="1.7" whiteSpace="pre-line">
+                {message}
+              </Text>
+            )}
             <Button
               size="lg"
               bg="#E5484D"

@@ -946,8 +946,31 @@ input.lyrics-vol-slider::-webkit-slider-thumb {
 .chakra-tooltip__popper {
   animation: lunathbox-pop-in 0.16s cubic-bezier(0.22, 0.61, 0.36, 1) both;
 }
-.chakra-switch__track {
-  transition: background-color 0.2s ease-out;
+/* ── 胶囊开关 ───────────────────────────────────────────────
+   轨道：底色渐变 + 选中时外圈一层淡淡的同色光晕，不再是硬切。
+   滑块：滑动末段带一点回弹（像有重量的小珠子），按住时轻微压扁。
+   scale 是独立变换属性，不会覆盖 Chakra 用 transform 做的位移。 */
+.chakra-switch .chakra-switch__track {
+  transition:
+    background-color 0.28s cubic-bezier(0.4, 0, 0.2, 1),
+    box-shadow 0.28s cubic-bezier(0.4, 0, 0.2, 1);
+}
+.chakra-switch .chakra-switch__track[data-checked] {
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--switch-bg) 18%, transparent);
+}
+.chakra-switch .chakra-switch__track[data-focus-visible] {
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--switch-bg) 45%, transparent);
+}
+.chakra-switch .chakra-switch__thumb {
+  transition:
+    transform 0.34s cubic-bezier(0.3, 1.36, 0.5, 1),
+    scale 0.12s ease-out,
+    box-shadow 0.2s ease-out;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.28);
+  will-change: transform;
+}
+.chakra-switch:active:not([data-disabled]) .chakra-switch__thumb {
+  scale: 0.86;
 }
 .chakra-slider__thumb,
 .chakra-slider__track {
@@ -1297,8 +1320,13 @@ textarea:focus-visible,
   .ldt-nav-item,
   .ldt-input,
   .ldt-row,
-  .ldt-bar {
+  .ldt-bar,
+  .chakra-switch__track,
+  .chakra-switch__thumb {
     transition-duration: 1ms !important;
+  }
+  .chakra-switch:active:not([data-disabled]) .chakra-switch__thumb {
+    scale: none !important;
   }
   .ldt-card:hover,
   .ldt-card:active,
@@ -1321,8 +1349,13 @@ textarea:focus-visible,
 :root[data-motion="off"] .ldt-nav-item,
 :root[data-motion="off"] .ldt-input,
 :root[data-motion="off"] .ldt-row,
-:root[data-motion="off"] .ldt-bar {
+:root[data-motion="off"] .ldt-bar,
+:root[data-motion="off"] .chakra-switch__track,
+:root[data-motion="off"] .chakra-switch__thumb {
   transition-duration: 1ms !important;
+}
+:root[data-motion="off"] .chakra-switch:active:not([data-disabled]) .chakra-switch__thumb {
+  scale: none !important;
 }
 :root[data-motion="off"] .ldt-card:hover,
 :root[data-motion="off"] .ldt-card:active,
@@ -1330,4 +1363,35 @@ textarea:focus-visible,
 :root[data-motion="off"] .ldt-button:active,
 :root[data-motion="off"] .ldt-nav-item:hover {
   transform: none !important;
+}
+
+/* ── 胶囊开关：动效档位为「关」也保留滑动/回弹 ────────────────
+   设置页所有 Row 的 Switch 都走这条；用户明确要求开关本身有动画，
+   不再被 data-motion="off" 的全局 1ms 规则吃掉。 */
+:root[data-motion="off"] .chakra-switch .chakra-switch__track,
+.chakra-switch .chakra-switch__track {
+  transition-property: background-color, box-shadow !important;
+  transition-duration: 280ms !important;
+  transition-timing-function: cubic-bezier(0.4, 0, 0.2, 1) !important;
+}
+:root[data-motion="off"] .chakra-switch .chakra-switch__thumb,
+.chakra-switch .chakra-switch__thumb {
+  transition-property: transform, scale, box-shadow !important;
+  transition-duration: 340ms, 120ms, 200ms !important;
+  transition-timing-function: cubic-bezier(0.3, 1.36, 0.5, 1), ease-out, ease-out !important;
+}
+:root[data-motion="off"] .chakra-switch__track[data-checked] .chakra-switch__thumb,
+.chakra-switch__track[data-checked] .chakra-switch__thumb {
+  animation: ldt-switch-pop 0.32s cubic-bezier(0.3, 1.36, 0.5, 1) !important;
+}
+@keyframes ldt-switch-pop {
+  0% {
+    scale: 0.82;
+  }
+  65% {
+    scale: 1.06;
+  }
+  100% {
+    scale: 1;
+  }
 }

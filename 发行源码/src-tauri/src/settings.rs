@@ -531,6 +531,33 @@ pub fn merge_settings_values<R: tauri::Runtime>(
     merge_settings_values_locked(&path, patch)
 }
 
+/// 删除一个设置 key（保留其它 key）。功能自检写入探针后用它清理。
+pub fn remove_settings_key<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    key: &str,
+) -> Result<(), String> {
+    let _guard = SETTINGS_WRITE_LOCK
+        .lock()
+        .map_err(|_| "设置写入锁已中毒".to_string())?;
+    let path = settings_path(app)?;
+    let mut json = read_settings_for_update(&path)?;
+    let removed = json
+        .as_object_mut()
+        .map(|obj| obj.remove(key))
+        .unwrap_or(None);
+    if removed.is_some() {
+        write_settings_atomic(&path, &json)?;
+    }
+    Ok(())
+}
+
+/// settings.json 的完整路径（自检结果与诊断信息展示用）。
+pub fn settings_path_display<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> String {
+    settings_path(app)
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|e| e)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

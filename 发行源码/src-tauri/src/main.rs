@@ -10,6 +10,13 @@ fn main() {
         }
     }
 
+    // 卸载程序专用入口：清掉写进注册表的浏览器扩展登记后直接退出，不起界面、
+    // 不碰单实例。程序卸载后这些登记不删，浏览器里会留下一个关不掉的扩展。
+    if std::env::args().any(|a| a == "--cleanup-extension") {
+        let left = lunath_download_tool_lib::extension_install::cleanup_for_uninstall();
+        std::process::exit(if left == 0 { 0 } else { 2 });
+    }
+
     log::info!(
         "[BOOT] lunath-download-tool 启动 | pid={} args={:?}",
         std::process::id(),

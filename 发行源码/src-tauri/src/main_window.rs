@@ -138,6 +138,12 @@ pub fn enforce_min_size<R: Runtime>(app: &AppHandle<R>) {
     if !window.is_visible().unwrap_or(true) {
         return;
     }
+    // v1.3.2：最小化状态下 Windows 报的是 197x33 这类标题栏尺寸，不是真实客户区。
+    // 旧实现把它当「尺寸异常」去 set_size(1280x860)，用户把自己调好的窗口最小化
+    // 再恢复，尺寸就被改掉了（日志里成对出现「主窗口尺寸异常 197x33」）。
+    if window.is_minimized().unwrap_or(false) {
+        return;
+    }
     let scale = window.scale_factor().unwrap_or(1.0);
     match window.outer_size() {
         Ok(size) => {
@@ -168,25 +174,43 @@ static EXIT_ASK_GEN: AtomicU64 = AtomicU64::new(0);
 
 /// 询问一次「关闭程序还是最小化到托盘」。
 ///
-/// 前端监听 `ldt:ask-exit` 弹询问框，用户点完调用 `resolve_exit_choice`。
-/// 8 秒没人应答（例如前端崩了）就按最小化到托盘处理：窗口一定关得掉，
-/// 进程也一定不会变成叫不回来的后台幽灵。
+/// 只有「每次询问」模式会走这里；设置为「最小化到托盘」时直接藏窗口，
+/// 不再弹首次说明框（旧实现把说明做成询问框，用户每次关闭都看到它，
+/// 表现成「设置了托盘仍每次询问」）。
+///
+/// 前端监听 `ldt:ask-exit` 弹询问框，用户点完调用 `resolve_exit_choice`（带回本次
+/// 询问的序号）。
+/// 8 秒没人应答（例如前端崩了、用户没理）就按最小化到托盘处理：窗口一定关得掉，
+/// 进程也一定不会变成叫不回来的后台幽灵。超时后会发 `ldt:exit-ask-closed` 让
+/// 前端把对话框收起，并作废这次序号——之后再点到的旧对话框不会被当成有效回答。
 pub fn request_exit_choice<R: Runtime>(app: &AppHandle<R>) {
     let generation = EXIT_ASK_GEN.fetch_add(1, Ordering::SeqCst) + 1;
-    if app.emit("ldt:ask-exit", ()).is_err() {
+    if app
+        .emit(
+            "ldt:ask-exit",
+            serde_json::json!({ "mode": "ask", "gen": generation }),
+        )
+        .is_err()
+    {
         log::warn!("[exit] 询问事件发不出去，按最小化到托盘处理");
         crate::tray::hide_main(app);
         return;
     }
     let app2 = app.clone();
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+        tokio::time::sleep(std::time::Duration::from_secs(EXIT_ASK_TIMEOUT_SECS)).await;
         if EXIT_ASK_GEN.load(Ordering::SeqCst) == generation {
             log::info!("[exit] 询问超时无人应答，按最小化到托盘处理");
+            // 作废这次序号：迟到的回答一律按过期处理
+            EXIT_ASK_GEN.fetch_add(1, Ordering::SeqCst);
             crate::tray::hide_main(&app2);
+            let _ = app2.emit("ldt:exit-ask-closed", ());
         }
     });
 }
+
+/// 「每次询问」等多久没人答就按最小化到托盘收尾（前端同值）。
+pub const EXIT_ASK_TIMEOUT_SECS: u64 = 8;
 
 #[derive(Debug, PartialEq, Eq)]
 enum ExitChoice {
@@ -205,12 +229,21 @@ fn parse_exit_choice(action: &str) -> Option<ExitChoice> {
 }
 
 /// 前端回答「每次询问」的结果；取消只撤销超时兜底，不改变窗口状态。
+///
+/// `gen` 是询问时发下去的序号：与当前序号不一致说明这次询问已经被超时收尾
+/// 或被更新的一次询问取代，回答直接忽略。
 #[tauri::command]
-pub fn resolve_exit_choice(app: AppHandle, action: String) {
+pub fn resolve_exit_choice(app: AppHandle, action: String, gen: Option<u64>) {
     let Some(choice) = parse_exit_choice(&action) else {
         log::error!("[exit] 未知关闭动作: {action}");
         return;
     };
+    if let Some(gen) = gen {
+        if gen != EXIT_ASK_GEN.load(Ordering::SeqCst) {
+            log::info!("[exit] 忽略过期询问的回答: action={action} gen={gen}");
+            return;
+        }
+    }
     // 让可能存在的超时兜底失效
     EXIT_ASK_GEN.fetch_add(1, Ordering::SeqCst);
     match choice {
@@ -220,6 +253,11 @@ pub fn resolve_exit_choice(app: AppHandle, action: String) {
         }
         ExitChoice::Tray => {
             log::info!("[exit] 用户选择最小化到托盘");
+            if !crate::tray::ensure_tray(&app) {
+                log::error!("[exit] 托盘图标不可用，窗口保持打开（未最小化到托盘）");
+                let _ = app.emit("ldt:tray-unavailable", ());
+                return;
+            }
             crate::tray::hide_main(&app);
         }
         ExitChoice::Cancel => log::info!("[exit] 用户取消关闭"),
@@ -280,7 +318,11 @@ pub fn hide_all_windows<R: Runtime>(app: &AppHandle<R>) {
 /// 永久不返回（隐藏后进程仍在后台挂着，再启动会被单实例转发到一个没有窗口的
 /// 僵尸进程），所以 1.5 秒还没退出就直接强制结束进程兜底。
 pub fn begin_exit<R: Runtime>(app: &AppHandle<R>) {
+    log::info!("[exit] 开始退出：隐藏窗口 → app.exit(0)，1.5 秒未返回则强制结束");
     hide_all_windows(app);
+    // 托盘图标先摘掉：清理最长可能拖 1.5 秒，留着一个点不动的图标会让用户
+    // 以为「点了退出没反应」又去点第二次。
+    let _ = app.remove_tray_by_id(crate::tray::TRAY_ID);
     crate::dl_popup::allow_popup_close();
     let app = app.clone();
     std::thread::spawn(move || {
@@ -292,6 +334,14 @@ pub fn begin_exit<R: Runtime>(app: &AppHandle<R>) {
         log::warn!("[exit] 清理超时（app.exit 未返回），强制结束进程");
         std::process::exit(0);
     });
+}
+
+/// 关闭事件处理器是否已经挂上（功能自检用：没挂上 = 关闭行为设置全部失效）。
+static EXIT_HANDLER_WIRED: AtomicBool = AtomicBool::new(false);
+
+/// 关闭事件处理器是否已挂上。
+pub fn exit_handler_wired() -> bool {
+    EXIT_HANDLER_WIRED.load(Ordering::SeqCst)
 }
 
 /// 主窗口接线：关闭 → 按设置的退出行为处理（关闭程序 / 最小化到托盘 / 每次询问）；
@@ -308,7 +358,20 @@ pub fn wire_main_window<R: Runtime>(app: &AppHandle<R>) {
             match crate::settings::read_exit_behavior(win.app_handle()).as_str() {
                 "tray" => {
                     log::info!("[exit] 退出行为=最小化到托盘");
+                    // v1.3.2：藏窗口前确认托盘图标真的在。没有托盘还把窗口藏掉，
+                    // 进程就成了叫不回来的后台幽灵——用户只能去任务管理器结束它，
+                    // 看起来就是「设置了托盘，关掉还是等于退出」。托盘建不出来时
+                    // 窗口保持可见，并把原因写进日志和自检结果。
+                    if !crate::tray::ensure_tray(win.app_handle()) {
+                        log::error!("[exit] 托盘图标不可用，窗口保持打开（未最小化到托盘）");
+                        let _ = win.app_handle().emit("ldt:tray-unavailable", ());
+                        return;
+                    }
+                    // v1.3.2 修订：托盘模式直接藏窗口，不再弹「首次说明」框。
+                    // 旧说明框长得像询问框，用户每次关闭都以为设置没生效；
+                    // 托盘图标的位置写在设置页和使用说明里。
                     crate::tray::hide_main(win.app_handle());
+                    log::info!("[exit] 窗口已隐藏到托盘，进程继续运行（托盘图标在任务栏右下角）");
                 }
                 "ask" => request_exit_choice(win.app_handle()),
                 _ => {
@@ -329,6 +392,7 @@ pub fn wire_main_window<R: Runtime>(app: &AppHandle<R>) {
         }
         _ => {}
     });
+    EXIT_HANDLER_WIRED.store(true, Ordering::SeqCst);
     enforce_min_size(app);
     restore_size(app);
     // 位置恢复必须在尺寸之后：窗口尺寸还是 0 时 set_position 会被 Windows 忽略

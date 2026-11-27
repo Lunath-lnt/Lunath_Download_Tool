@@ -177,10 +177,10 @@ function validService(extra = {}) {
   };
 }
 
-test("manifest uses a numeric Chromium version and BETA2 display version without a popup", () => {
+test("manifest version matches the desktop release and has no popup", () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(extensionDir, "manifest.json"), "utf8"));
-  assert.equal(manifest.version, "1.2.4");
-  assert.equal(manifest.version_name, "1.2.4-BETA2");
+  assert.equal(manifest.version, "1.3.2");
+  assert.equal(manifest.version_name, "1.3.2");
   assert.equal(manifest.manifest_version, 3);
   assert.ok(manifest.action);
   assert.equal(Object.hasOwn(manifest.action, "default_popup"), false);
@@ -358,7 +358,120 @@ test("strict discovery still accepts the real product and sends downloads only a
   assert.equal(new URL(posts[0].url).port, "5212");
   assert.equal(posts[0].method, "POST");
   assert.equal(JSON.parse(posts[0].body).url, "https://example.test/file.bin");
+  assert.equal(JSON.parse(posts[0].body).download_id, "42", "POST carries the browser download item id");
   assert.ok(fetchCalls(background, "/extension/ping").length > 0);
+});
+
+test("heartbeat carries the extension version so the desktop can tell an outdated copy apart", async () => {
+  const background = createBackground({
+    initial: { bridgePort: 5212 },
+    services: { 5212: validService({ config: { enabled: true } }) },
+  });
+  vm.runInContext("chrome.runtime.getManifest = () => ({ version: '9.9.9' })", background.context);
+  await initialize(background);
+  assert.equal(await vm.runInContext("discoverBridge(5212)", background.context), 5212);
+  const pings = fetchCalls(background, "/extension/ping");
+  assert.ok(pings.length >= 1);
+  assert.equal(
+    new URL(pings[pings.length - 1].url).searchParams.get("v"),
+    "9.9.9",
+    "v1.3.2 起心跳自报版本号（不带 v 的是旧版副本）",
+  );
+});
+
+test("a bridge rejection meant for an outdated copy only falls back and never switches this copy off", async () => {
+  const background = createBackground({
+    initial: { enabled: true },
+    services: {
+      5212: validService({
+        config: { enabled: true },
+        download: { success: false, error: "浏览器里还有一份旧版扩展副本，本次已由当前版本扩展接管", code: "legacy_ext_shadowed" },
+      }),
+    },
+  });
+  await initialize(background);
+  let suggestions = 0;
+  background.context.suggest = () => { suggestions++; };
+  await vm.runInContext("handleDownload({ id: 56, url: 'https://example.test/y.bin' }, suggest)", background.context);
+  assert.equal(suggestions, 1, "falls back to the browser's own filename");
+  assert.deepEqual(background.downloads.cancelled, []);
+  assert.equal(background.storage.data.enabled, true, "only takeover_disabled may switch this copy off");
+  assert.notEqual(background.action.badgeText, "OFF");
+});
+
+test("download POST reuses the port discovered by syncTakeover instead of probing twice", async () => {
+  const background = createBackground({
+    services: { 5212: validService({ config: { enabled: true }, download: { success: true } }) },
+  });
+  await initialize(background);
+  background.context.suggest = () => {};
+  const before = background.calls.length;
+  await vm.runInContext("handleDownload({ id: 7, url: 'https://example.test/a.bin' }, suggest)", background.context);
+  const statusProbes = background.calls.slice(before).filter((call) => call.type === "fetch" && new URL(call.url).pathname === "/status");
+  assert.equal(statusProbes.length, 1, "only syncTakeover probes /status; handleDownload reuses its port");
+});
+
+test("a second click on the same URL within seconds is a new download item and must not be cancelled", async () => {
+  const background = createBackground({
+    services: { 5212: validService({ config: { enabled: true }, download: { success: true } }) },
+  });
+  await initialize(background);
+  background.context.suggest = () => {};
+  await vm.runInContext("handleDownload({ id: 100, url: 'https://example.test/same.bin' }, suggest)", background.context);
+  // onCreated 兜底只认下载项 id：第二个下载项（id=101）不能因为 URL 相同被取消。
+  await background.downloads.onCreated.emit({ id: 101, url: "https://example.test/same.bin" });
+  assert.deepEqual(background.downloads.cancelled, [100]);
+  // 同一个下载项若再次出现（取消不彻底的兜底场景）仍然要被取消。
+  await background.downloads.onCreated.emit({ id: 100, url: "https://example.test/same.bin" });
+  assert.deepEqual(background.downloads.cancelled, [100, 100]);
+});
+
+test("blob and data URLs are left to the browser and never posted to the desktop", async () => {
+  const background = createBackground({
+    services: { 5212: validService({ config: { enabled: true }, download: { success: true } }) },
+  });
+  await initialize(background);
+  let suggestions = 0;
+  background.context.suggest = () => { suggestions++; };
+  await vm.runInContext("handleDownload({ id: 1, url: 'blob:https://example.test/9f3a' }, suggest)", background.context);
+  await vm.runInContext("handleDownload({ id: 2, url: 'data:application/octet-stream;base64,AAEC' }, suggest)", background.context);
+  await vm.runInContext("handleDownload({ id: 3, url: 'file:///C:/Windows/notepad.exe' }, suggest)", background.context);
+  assert.equal(suggestions, 3);
+  assert.equal(fetchCalls(background, "/download").length, 0);
+  assert.deepEqual(background.downloads.cancelled, []);
+});
+
+test("desktop takeover OFF is authoritative: bridge rejection disables the extension and falls back", async () => {
+  const background = createBackground({
+    initial: { enabled: true },
+    services: {
+      5212: validService({
+        config: { enabled: true },
+        download: { success: false, error: "桌面端已关闭接管，已回退浏览器原生下载", code: "takeover_disabled" },
+      }),
+    },
+  });
+  await initialize(background);
+  let suggestions = 0;
+  background.context.suggest = () => { suggestions++; };
+  await vm.runInContext("handleDownload({ id: 55, url: 'https://example.test/x.bin' }, suggest)", background.context);
+  assert.equal(suggestions, 1);
+  assert.deepEqual(background.downloads.cancelled, []);
+  assert.equal(background.storage.data.enabled, false, "extension syncs itself to OFF after the bridge says takeover is disabled");
+  assert.equal(background.action.badgeText, "OFF");
+});
+
+test("user toggling the extension icon pushes the switch to the desktop config endpoint", async () => {
+  const background = createBackground({
+    initial: { enabled: true },
+    services: { 5212: validService({ config: { enabled: true } }) },
+  });
+  await initialize(background);
+  const before = fetchCalls(background, "/extension/config").filter((call) => call.method === "POST").length;
+  await background.action.onClicked.emit({ id: 1 });
+  const posts = fetchCalls(background, "/extension/config").filter((call) => call.method === "POST");
+  assert.equal(posts.length, before + 1);
+  assert.deepEqual(JSON.parse(posts[posts.length - 1].body), { enabled: false });
 });
 
 test("failed strict discovery safely falls back to the browser suggestion", async () => {

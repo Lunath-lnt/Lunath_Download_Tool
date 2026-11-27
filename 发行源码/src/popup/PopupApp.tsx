@@ -10,6 +10,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { loadSetting } from "@/lib/settings-persist";
 import {
@@ -29,6 +30,8 @@ import {
 import "./popup.css";
 
 interface Assignment {
+  /** 这份任务数据属于哪个窗口；宿主每次推送都带，页面只认自己 label 的那份 */
+  label?: string;
   taskId: string;
   name: string;
   url: string;
@@ -38,6 +41,12 @@ interface Assignment {
 }
 
 type Tab = "download" | "options" | "connections";
+
+/**
+ * 「任务表里查不到这个 id」到「关窗」之间的宽限（毫秒）。
+ * 占位 id 换成真实文件名通常在 1 秒内完成；宽限期内窗口若已换绑就不关。
+ */
+const VANISH_GRACE_MS = 1500;
 
 const T = {
   zh: {
@@ -187,14 +196,31 @@ export function PopupApp() {
   useEffect(() => {
     let cancelled = false;
     let timer = 0;
-    // 窗口已向宿主报过 ready 后不再重复上报，避免 show/pin 被周期性重放。
+    // 已成功向宿主报过 ready 后不再重复上报，避免 show/pin 被周期性重放。
     let announced = false;
+    let unlisten: (() => void) | null = null;
 
-    // 未拿到任务时每 80ms、拿到后每 700ms 按【自己的窗口 label】查询一次任务。
-    // 不用全局事件：多窗并发时事件会串到所有窗口（两个窗显示同一个任务名），
-    // 按 label 查询是物理隔离的。
+    const accept = (a: Assignment | null | undefined) => {
+      if (cancelled || !a) return;
+      announced = true;
+      applyTheme(a.dark);
+      setAssignment((prev) =>
+        prev &&
+        prev.taskId === a.taskId &&
+        prev.t0 === a.t0 &&
+        prev.name === a.name
+          ? prev
+          : a,
+      );
+    };
+
+    // 主路径是宿主定向推送（accel-popup-assign）：窗口是隐藏的，定时器再怎么
+    // 不被节流也要等一个轮询周期，推送是任务一到就到。
+    // 轮询只做兜底（页面没挂载完时推送会丢）：没任务时 200ms 一次，拿到后 2s 一次。
+    // 按【自己的窗口 label】查询，不用全局事件：多窗并发时全局事件会串到所有窗口
+    // （两个窗显示同一个任务名），按 label 查询是物理隔离的。
     // v1.3.1：拿到任务后不能停——探测结束时后端会把窗口从占位任务重绑到真实
-    // 任务 id（rebind_task），只有持续轮询才能看到新 taskId 并刷新标题/数据。
+    // 任务 id（rebind_task），只有持续关注才能看到新 taskId 并刷新标题/数据。
     const tick = async () => {
       if (cancelled) return;
       if (!announced) {
@@ -206,21 +232,36 @@ export function PopupApp() {
       );
       if (cancelled) return;
       if (a) {
-        announced = true;
-        applyTheme(a.dark);
-        setAssignment((prev) =>
-          prev && prev.taskId === a.taskId && prev.t0 === a.t0 ? prev : a,
-        );
-        timer = window.setTimeout(() => void tick(), 700);
+        accept(a);
+        timer = window.setTimeout(() => void tick(), 2000);
         return;
       }
-      timer = window.setTimeout(() => void tick(), 80);
+      timer = window.setTimeout(() => void tick(), 200);
     };
+
+    listen<Assignment | null>("accel-popup-assign", (event) => {
+      const a = event.payload;
+      // 页面用 listen() 登记的监听在 Tauri 2 里属于「任意目标」：宿主即使按 label 定向
+      // 推送，事件仍会送进所有弹窗页面。真机复现过两个窗口轮流显示对方的任务
+      // （标题和进度串台），所以这里按窗口 label 再过一道，只认自己的那份。
+      if (!a || (a.label && a.label !== label)) return;
+      accept(a);
+    })
+      .then((fn) => {
+        // 监听注册期间组件已卸载：立刻补卸载，避免事件泄漏
+        if (cancelled) {
+          fn();
+          return;
+        }
+        unlisten = fn;
+      })
+      .catch(() => {});
     void tick();
 
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
+      unlisten?.();
     };
   }, [label]);
 
@@ -249,6 +290,7 @@ function TaskScreen({ a }: { a: Assignment }) {
   const L = T[a.lang] ?? T.zh;
   const taskId = a.taskId;
   const win = useMemo(() => getCurrentWindow(), []);
+  const label = win.label;
   const [tab, setTab] = useState<Tab>("download");
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState("");
@@ -362,29 +404,67 @@ function TaskScreen({ a }: { a: Assignment }) {
       ? lastSegsRef.current
       : segs;
 
-  const closeSelf = useCallback(() => {
-    if (closedRef.current) return;
-    closedRef.current = true;
-    // 埋点：区分「用户点关闭」「任务结束自动关」「任务被移除」三条路径，
-    // 排查弹窗提前消失时不用靠猜。
-    void invoke("accel_popup_timing", {
-      id: taskId,
-      phase: "close-request",
-      ms: Math.max(0, Date.now() - a.t0),
-    }).catch(() => {});
-    // 先隐藏，关窗命令只负责后台回收 WebView2。用户点取消/关闭时窗口必须
-    // 在同一帧内消失，不能等 Rust 侧的 destroy 走完（Windows 上可达数百毫秒）。
-    void getCurrentWindow().hide().catch(() => {});
-    void invoke("accel_popup_close", { id: taskId }).catch(() => {});
-  }, [a.t0, taskId]);
+  const closeSelf = useCallback(
+    (why: "user" | "done" | "removed" | "vanished" = "user") => {
+      if (closedRef.current) return;
+      closedRef.current = true;
+      // 埋点：区分「用户点关闭」「任务结束自动关」「任务被移除」「任务表里查不到」
+      // 四条路径，排查弹窗提前消失时不用靠猜。
+      void invoke("accel_popup_timing", {
+        id: taskId,
+        phase: why === "user" ? "close-request" : `close-request-${why}`,
+        ms: Math.max(0, Date.now() - a.t0),
+      }).catch(() => {});
+      // 先隐藏，关窗命令只负责后台回收 WebView2。用户点取消/关闭时窗口必须
+      // 在同一帧内消失，不能等 Rust 侧的 destroy 走完（Windows 上可达数百毫秒）。
+      void win.hide().catch(() => {});
+      // 同时带上窗口 label：任务已从占位 id 换绑成真实文件名时，只按 id 关不掉。
+      void invoke("accel_popup_close", { id: taskId, label }).catch(() => {});
+    },
+    [a.t0, label, taskId, win],
+  );
+
+  // 这个 id 在任务表里出现过没有：出现过又没了 = 任务被移除，立刻关；
+  // 从没出现过 = 可能正撞上「占位 id 换成真实文件名」的那一瞬，不能当场判死。
+  const seenRef = useRef(false);
+  useEffect(() => {
+    if (task) seenRef.current = true;
+  }, [task]);
 
   useEffect(() => {
-    if (ready && !task) closeSelf();
-  }, [ready, task, closeSelf]);
+    if (!ready || task) return;
+    if (seenRef.current) {
+      closeSelf("removed");
+      return;
+    }
+    // v1.3.2 真机复现过：页面按占位 id 挂上任务屏，此时后端刚好完成换绑，
+    // 任务表里只剩新 id，旧实现在这一帧就 closeSelf()，窗口被藏掉再也出不来
+    // （同时投递两个任务，第二个的弹窗不见）。先等一小会儿再复核一次：
+    // 窗口已换绑 → 什么都不做，外层会用新 id 重新挂载；仍查不到才关。
+    let gone = false;
+    const timer = window.setTimeout(async () => {
+      const bound = await invoke<Assignment | null>("accel_popup_assignment", { label }).catch(
+        () => null,
+      );
+      if (gone) return;
+      if (bound && bound.taskId !== taskId) return;
+      const list = await invoke<AccelTask[] | null>("accel_list").catch(() => null);
+      // 读不到任务表不等于任务没了：这种时候宁可留着窗口，也不误关
+      if (gone || !Array.isArray(list)) return;
+      if (!list.some((item) => item.id === taskId)) closeSelf("vanished");
+    }, VANISH_GRACE_MS);
+    return () => {
+      gone = true;
+      window.clearTimeout(timer);
+    };
+  }, [ready, task, closeSelf, label, taskId]);
 
   useEffect(() => {
-    if (status !== STATUS_COMPLETED || keepOpen) return;
-    const timer = window.setTimeout(closeSelf, 500);
+    // 数据收完（合并中 6）就开始收窗，不再等 sync/rename 完成后的 3。
+    // 旧实现等到 COMPLETED 再等 500ms，大文件落盘慢时窗口会多留 1~2 秒。
+    const finished = status === STATUS_COMPLETED || status === STATUS_FINALIZING;
+    if (!finished || keepOpen) return;
+    const timer = window.setTimeout(() => closeSelf("done"), 120);
     return () => window.clearTimeout(timer);
   }, [status, keepOpen, closeSelf]);
 
@@ -536,7 +616,7 @@ function TaskScreen({ a }: { a: Assignment }) {
           type="button"
           className="dlp-winbtn dlp-winbtn--close"
           aria-label="close"
-          onClick={closeSelf}
+          onClick={() => closeSelf()}
         >
           ✕
         </button>
@@ -657,7 +737,7 @@ function TaskScreen({ a }: { a: Assignment }) {
               >
                 {L.openFolder}
               </button>
-              <button type="button" className="dlp-btn dlp-btn--outline" onClick={closeSelf}>
+              <button type="button" className="dlp-btn dlp-btn--outline" onClick={() => closeSelf()}>
                 {L.close}
               </button>
             </>

@@ -11,7 +11,8 @@ use std::sync::{Arc, LazyLock, Mutex, Once};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter};
+use tauri::window::{ProgressBarState, ProgressBarStatus};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio_util::sync::CancellationToken;
 
 use nx_dl_engine::cdn::NodePool;
@@ -49,6 +50,32 @@ fn engine_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
         .join("LunathDownloadTool")
         .join("accel-engine")
+}
+
+/// 下载目录的解析规则：应用内「下载位置」设置 > 系统下载目录。
+/// 任务启动与功能自检共用同一套规则，自检通过的目录就是任务真正落盘的目录。
+pub fn resolve_download_dir(app: &AppHandle) -> PathBuf {
+    let configured = crate::settings::read_settings_value(app, "accel_save_dir")
+        .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
+        .filter(|s| !s.is_empty());
+    configured
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dirs::download_dir().unwrap_or_else(std::env::temp_dir))
+}
+
+/// 功能自检：引擎数据库能否打开并读出未完成任务列表。
+pub async fn engine_db_check() -> Result<String, String> {
+    let dir = engine_dir();
+    let db = Db::open(&dir).await.map_err(|e| e.to_string())?;
+    let rows = db
+        .list_unfinished_tasks()
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(format!(
+        "下载数据库可读写，未完成任务 {} 条（{}）",
+        rows.len(),
+        dir.display()
+    ))
 }
 
 /// 状态码（对齐上游）：0=等待 1=下载中 2=暂停 3=完成 4=错误 5=准备中。
@@ -462,7 +489,7 @@ pub async fn accel_start(
     save_dir: Option<String>,
     max_segments: Option<i32>,
 ) -> Result<AccelTaskSnapshot, String> {
-    accel_start_impl(app, url, file_name, save_dir, max_segments, "app").await
+    accel_start_impl(app, url, file_name, save_dir, max_segments, "app", None).await
 }
 
 /// 实际启动逻辑；source 标记任务来源："app"（界面手动）或 "bridge"（浏览器扩展）。
@@ -474,8 +501,13 @@ pub async fn accel_start_impl(
     save_dir: Option<String>,
     max_segments: Option<i32>,
     source: &str,
+    headers: Option<std::collections::HashMap<String, String>>,
 ) -> Result<AccelTaskSnapshot, String> {
-    let url = crate::url_norm::normalize_url(&url);
+    // Keep the URL exactly as the browser handed it over. Signed CDN URLs
+    // (OSS/S3/UC) include the query string in the signature; normalising or
+    // re-encoding it produces SignatureDoesNotMatch. Normalisation is only for
+    // the bridge dedup key, never for the actual request URL.
+    let url = url.trim().to_string();
     if url.is_empty() {
         return Err("URL 不能为空".into());
     }
@@ -483,26 +515,11 @@ pub async fn accel_start_impl(
     // 引擎里的静态开关不能只依赖启动时那一次赋值。
     crate::settings::apply_site_learning_setting(&app);
 
-    // v1.3.1：同一个链接再点一次不再新建第二个任务。
-    // 旧行为：扩展重复投递或用户连点会生成两条同源任务，各占 26 条连接，
-    // 合计越过 CDN 的稳定阈值，两条一起掉到很慢——用户实测“同源第二次下载极慢”。
-    // 调用方显式指定保存目录的（另存为）仍允许并开，不阻拦。
-    let explicit_dir = save_dir
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .is_some();
-    if !explicit_dir {
-        if let Some(existing) = find_active_by_url(&url) {
-            log::info!(
-                "[accel] 同链接已有活跃任务 {}（status={}），复用并前置窗口",
-                existing.id,
-                existing.status
-            );
-            crate::dl_popup::show_task_popup(&app, &existing.id, &existing.file_name, &url, source);
-            return Ok(existing);
-        }
-    }
+    // v1.3.2：同一个链接再点一次就再建一个任务（文件名自动加 (1)/(2) 后缀）。
+    // v1.3.1 这里按「同 URL 有活跃/刚结束的任务就复用」处理，本意是挡住两份
+    // 扩展的重复投递，但用户隔几秒再点一次下载时拿到的也是旧任务，只把旧窗口
+    // 提到前面——用户实测「连续同源请求不接收」「同源不能同时下载」。
+    // 重复投递改由桥接层按浏览器下载项 id 去重（见 bridge_server）。
 
     // 线程档位归一：<=0 视为自动；手选档硬上限 64（引擎 MAX_SEGMENTS）。
     // 快照里显示的 max_segments 必须就是引擎真实使用的上限，不能出现
@@ -514,14 +531,7 @@ pub async fn accel_start_impl(
     // （同步段就定下来，占位任务立刻有落点；探测挪进异步段不再阻塞弹窗）
     let dir: PathBuf = match save_dir.filter(|s| !s.trim().is_empty()) {
         Some(s) => PathBuf::from(s),
-        None => {
-            let configured = crate::settings::read_settings_value(&app, "accel_save_dir")
-                .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
-                .filter(|s| !s.is_empty());
-            configured
-                .map(PathBuf::from)
-                .unwrap_or_else(|| dirs::download_dir().unwrap_or_else(std::env::temp_dir))
-        }
+        None => resolve_download_dir(&app),
     };
     tokio::fs::create_dir_all(&dir)
         .await
@@ -595,7 +605,13 @@ pub async fn accel_start_impl(
     let spawn_segments = max_segments.unwrap_or(0);
     tokio::spawn(async move {
         if let Err(e) = prepare_and_launch(
-            spawn_app, spawn_entry, spawn_url, spawn_source, spawn_segments, file_name,
+            spawn_app,
+            spawn_entry,
+            spawn_url,
+            spawn_source,
+            spawn_segments,
+            file_name,
+            headers,
         )
         .await
         {
@@ -620,6 +636,7 @@ async fn prepare_and_launch(
     source: String,
     max_segments: i32,
     file_name_hint: Option<String>,
+    headers: Option<std::collections::HashMap<String, String>>,
 ) -> Result<(), String> {
     // 探测前先看占位任务是否还活着（用户可能瞬间取消了）
     let alive = tasks().lock().unwrap().contains_key(&placeholder.id);
@@ -634,7 +651,10 @@ async fn prepare_and_launch(
     crate::dl_popup::show_task_popup(&app, &placeholder.id, &placeholder.file_name, &url, &source);
 
     let client = shared_client()?;
-    let spec = RequestSpec::empty_get();
+    let mut spec = RequestSpec::empty_get();
+    if let Some(headers) = headers {
+        spec.extra_headers = headers;
+    }
     let info = match resolve_file_info(&client, &url, &spec).await {
         Ok(i) => i,
         Err(e) => {
@@ -779,6 +799,8 @@ async fn prepare_and_launch(
         // 旧实现发 accel-task-removed 让旧窗关闭、再为新 id 弹一个，用户会看到
         // 窗口闪一下/两个窗叠在一起，而且“先出现”的优势也被抵消。
         crate::dl_popup::rebind_task(&app, &placeholder.id, &fresh.id, &fresh.file_name);
+        // 桥接去重表里记的还是占位 id：同一下载项再次投递时要能找到这个新任务
+        crate::bridge_server::retarget_request(&placeholder.id, &fresh.id);
         fresh
     };
     drop(name_guard);
@@ -1042,20 +1064,9 @@ pub async fn accel_cancel(
     }
 }
 
-/// 查找同一 URL 的活跃任务（准备中/下载中/已暂停）。
-///
-/// 浏览器里同时存在旧版与新版扩展时，同一个下载会被两个扩展各 POST 一次；
-/// 桥接层用这个函数复用已有任务，避免生成两个同名文件和两条进度。
-pub fn find_active_by_url(url: &str) -> Option<AccelTaskSnapshot> {
-    let target = crate::url_norm::normalize_url(url);
-    let map = tasks().lock().unwrap();
-    map.values()
-        .find(|e| {
-            e.url == target
-                && !e.explicit_cancel.load(Ordering::Relaxed)
-                && matches!(e.status.load(Ordering::Relaxed), 0 | 1 | 2 | 5)
-        })
-        .map(|e| snapshot(e, 0, Vec::new()))
+/// 按 id 取任务快照（桥接层去重命中后把已有任务回传给扩展）。
+pub fn snapshot_by_id(id: &str) -> Option<AccelTaskSnapshot> {
+    tasks().lock().unwrap().get(id).map(|e| snapshot(e, 0, Vec::new()))
 }
 
 #[tauri::command]
@@ -2122,3 +2133,123 @@ mod tests {
 
 
 
+
+// ---------------------------------------------------------------------------
+// 任务栏进度（Windows ITaskbarList3，经 Tauri 的 set_progress_bar）
+// ---------------------------------------------------------------------------
+
+static TASKBAR_LAST: LazyLock<Mutex<HashMap<String, (u8, Option<u64>)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn taskbar_percent(downloaded: i64, total: i64) -> Option<u64> {
+    if total <= 0 {
+        return None;
+    }
+    let p = (downloaded.max(0) as f64 / total as f64 * 100.0).clamp(0.0, 100.0);
+    Some(p.round() as u64)
+}
+
+fn taskbar_status_and_progress(
+    status: i32,
+    percent: Option<u64>,
+) -> (Option<ProgressBarStatus>, Option<u64>) {
+    match status {
+        1 => (Some(ProgressBarStatus::Normal), percent),
+        2 => (Some(ProgressBarStatus::Paused), percent),
+        4 => (Some(ProgressBarStatus::Error), percent),
+        0 | 5 | 6 => (Some(ProgressBarStatus::Indeterminate), None),
+        _ => (None, None),
+    }
+}
+
+fn taskbar_status_code(status: &Option<ProgressBarStatus>) -> u8 {
+    match status {
+        Some(ProgressBarStatus::Normal) => 1,
+        Some(ProgressBarStatus::Paused) => 2,
+        Some(ProgressBarStatus::Error) => 3,
+        Some(ProgressBarStatus::Indeterminate) => 4,
+        Some(ProgressBarStatus::None) => 0,
+        None => 0,
+    }
+}
+
+fn apply_taskbar_bar(
+    app: &AppHandle,
+    label: &str,
+    status: Option<ProgressBarStatus>,
+    progress: Option<u64>,
+) {
+    let code = taskbar_status_code(&status);
+    {
+        let mut last = TASKBAR_LAST.lock().unwrap();
+        if last
+            .get(label)
+            .is_some_and(|(c, p)| *c == code && *p == progress)
+        {
+            return;
+        }
+        last.insert(label.to_string(), (code, progress));
+    }
+    if let Some(win) = app.get_webview_window(label) {
+        let _ = win.set_progress_bar(ProgressBarState { status, progress });
+    }
+}
+
+/// 主窗口按全部未完成任务汇总；每个下载弹窗显示自己的任务进度。
+/// 状态码：0 等待 / 1 下载 / 2 暂停 / 3 完成 / 4 错误 / 5 准备 / 6 合并。
+pub fn sync_taskbar_progress(app: &AppHandle) {
+    for (task_id, label) in crate::dl_popup::assigned_task_windows() {
+        let entry = tasks().lock().unwrap().get(&task_id).cloned();
+        if let Some(entry) = entry {
+            let percent = taskbar_percent(
+                entry.downloaded_bytes.load(Ordering::Relaxed),
+                entry.total_bytes.load(Ordering::Relaxed),
+            );
+            let status = entry.status.load(Ordering::Relaxed);
+            let (bar_status, bar_progress) = taskbar_status_and_progress(status, percent);
+            apply_taskbar_bar(app, &label, bar_status, bar_progress);
+        }
+    }
+
+    let map = tasks().lock().unwrap();
+    let mut downloaded = 0i64;
+    let mut total = 0i64;
+    let mut any_normal = false;
+    let mut any_paused = false;
+    let mut any_error = false;
+    let mut any_active = false;
+    let mut any_indeterminate = false;
+    for entry in map.values() {
+        let status = entry.status.load(Ordering::Relaxed);
+        if status == STATUS_COMPLETED {
+            continue;
+        }
+        any_active = true;
+        match status {
+            1 => any_normal = true,
+            2 => any_paused = true,
+            4 => any_error = true,
+            _ => any_indeterminate = true,
+        }
+        let d = entry.downloaded_bytes.load(Ordering::Relaxed).max(0);
+        let t = entry.total_bytes.load(Ordering::Relaxed).max(0);
+        if t > 0 {
+            downloaded += d;
+            total += t;
+        }
+    }
+    let (status, progress) = if !any_active {
+        (None, None)
+    } else if any_normal {
+        (Some(ProgressBarStatus::Normal), taskbar_percent(downloaded, total))
+    } else if any_paused {
+        (Some(ProgressBarStatus::Paused), taskbar_percent(downloaded, total))
+    } else if any_error {
+        (Some(ProgressBarStatus::Error), None)
+    } else if any_indeterminate {
+        (Some(ProgressBarStatus::Indeterminate), None)
+    } else {
+        (None, None)
+    };
+    apply_taskbar_bar(app, "main", status, progress);
+}

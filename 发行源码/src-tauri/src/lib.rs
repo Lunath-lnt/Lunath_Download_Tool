@@ -18,6 +18,7 @@ pub mod extension_pack;
 pub mod history_window;
 pub mod locale;
 pub mod main_window;
+pub mod self_check;
 pub mod settings;
 pub mod tray;
 pub mod url_norm;
@@ -166,7 +167,9 @@ pub fn run() {
             // 不再额外多占一个 WebView2 窗口。静默启动也预热（下载随时可能来）。
             let warm_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+                // v1.3.2：预热提前到 300ms（原 800ms）。主窗口前端 ~1s 才报到，
+                // 这段时间足够把空闲窗建好；开机自启后立刻点下载也不再等建窗。
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
                 dl_popup::prewarm_pool(&warm_app);
             });
 
@@ -184,6 +187,10 @@ pub fn run() {
 
             // v1.3.1：主窗口空壳检测（WebView2 损坏时窗口对象在、内核不在）。
             main_window::supervise_main_window(app.handle().clone());
+
+            // v1.3.2：启动 6 秒后自动跑一遍功能自检（设置落盘、关闭行为、桥接、
+            // 托盘、下载目录、数据库），结果进日志，设置页可随时手动重跑。
+            self_check::schedule_startup_check(app.handle().clone());
 
             let silent = settings::is_silent_mode();
             if silent {
@@ -275,6 +282,9 @@ pub fn run() {
             extension_install::extension_prepare_manual,
             // ── 启动自检 ──
             main_window::window_ready,
+            // ── 功能自检 ──
+            self_check::run_self_check,
+            self_check::verify_exit_behavior,
         ])
         .build(tauri::generate_context!())
         .expect("启动 Lunath Download Tool 失败")
