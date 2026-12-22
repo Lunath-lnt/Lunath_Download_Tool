@@ -357,17 +357,18 @@ pub fn now_ms() -> u64 {
 }
 
 /// 记录一次【段派工】事件（worker 领到一段）。
-pub fn record_assign(seg_index: i32, start: i64, end: i64, alive: usize) {
+pub fn record_assign(seg_index: i32, start: i64, end: i64, alive: usize, node: &str) {
     if !enabled() {
         return;
     }
     let line = format!(
-        "[dl-perf] t={}ms assign seg={} range=[{},{}] alive={}",
+        "[dl-perf] t={}ms assign seg={} range=[{},{}] worker={} node={}",
         now_ms(),
         seg_index,
         start,
         end,
-        alive
+        alive,
+        node
     );
     log_info!("{line}");
     record_event(line);

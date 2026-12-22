@@ -3,6 +3,16 @@
 # 用法: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-selfextracting-installer.ps1
 param([string]$Root = (Split-Path $PSScriptRoot), [switch]$SkipPayload)
 $ErrorActionPreference = 'Stop'
+function Get-Sha256Hex([string]$FilePath) {
+  $sha = [Security.Cryptography.SHA256]::Create()
+  $stream = [IO.File]::OpenRead($FilePath)
+  try {
+    return (-join ($sha.ComputeHash($stream) | ForEach-Object { $_.ToString('x2') }))
+  } finally {
+    $stream.Dispose()
+    $sha.Dispose()
+  }
+}
 $Src = (Resolve-Path $Root).Path
 $ProjectDir = Join-Path $Src 'installer'
 $Installer = Join-Path $ProjectDir 'src-tauri'
@@ -13,7 +23,9 @@ if (-not $SkipPayload) { & (Join-Path $Src 'scripts\pack-installer-payload.ps1')
 if (-not (Test-Path -LiteralPath (Join-Path $Installer 'payload.zip'))) { throw '缺少 payload.zip' }
 # 编译并发显式限定，防内存吃满（AGENTS 并发要求）
 $env:CARGO_BUILD_JOBS = '2'
-Push-Location $Installer
+# npm/tauri CLI 从 installer/ 读取 package.json 与 src-tauri/tauri.conf.json；
+# 之前误切到 installer/src-tauri（那里没有 package.json），npm run 必然失败。
+Push-Location $ProjectDir
 try {
   $prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
   & npm run tauri:build -- --no-bundle 2>&1 | ForEach-Object { Write-Host $_ }
@@ -28,12 +40,12 @@ $actual = (Get-Item -LiteralPath $built).VersionInfo.FileVersion
 if ($actual -ne $Version) { throw "安装器版本资源 $actual != $Version" }
 $out = Join-Path $OutDir ("Lunath Download Tool v$Version 安装程序.exe")
 Copy-Item -LiteralPath $built -Destination $out -Force
-$hash = (Get-FileHash -LiteralPath $out -Algorithm SHA256).Hash
+$hash = Get-Sha256Hex $out
 $size = (Get-Item -LiteralPath $out).Length
 # SHA256值.txt 覆盖「发行版」全部成品（格式照抄交付件：文件/SHA256/大小，块间空行；单独重跑本脚本也不会只剩安装器一条）
 $sha = Join-Path $OutDir 'SHA256值.txt'
 $blocks = Get-ChildItem -LiteralPath $OutDir -File | Where-Object { $_.Name -ne 'SHA256值.txt' } | Sort-Object Name | ForEach-Object {
-  $h = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash
+  $h = Get-Sha256Hex $_.FullName
   "文件: $($_.Name)`nSHA256: $h`n大小: $($_.Length) bytes"
 }
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)

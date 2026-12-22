@@ -17,6 +17,104 @@ use thiserror::Error;
 
 use crate::logger::log_info;
 
+/// 日志只保留协议、主机与端口；用户信息、路径、查询串和片段一律不落日志。
+pub fn redact_url_for_log(raw: &str) -> String {
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return "[invalid-url]".to_string();
+    };
+    let host = parsed.host_str().unwrap_or("[unknown-host]");
+    let port = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
+    format!("{}://{host}{port}/…", parsed.scheme())
+}
+
+/// Whether an IP address is a routable public unicast address.
+///
+/// Shared by the MCP endpoint (initial URL validation) and the redirect guard
+/// (every redirect hop), so loopback, RFC1918, CGNAT, link-local, benchmark,
+/// documentation, multicast and IPv4-mapped IPv6 forms are treated the same.
+pub fn is_public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            let cgnat = o[0] == 100 && (o[1] & 0xc0) == 64; // 100.64.0.0/10
+            let benchmark = o[0] == 198 && (o[1] & 0xfe) == 18; // 198.18.0.0/15
+            let this_network_or_reserved = o[0] == 0 || o[0] >= 240;
+            !v4.is_private()
+                && !v4.is_loopback()
+                && !v4.is_link_local()
+                && !v4.is_broadcast()
+                && !v4.is_documentation()
+                && !v4.is_unspecified()
+                && !v4.is_multicast()
+                && !cgnat
+                && !benchmark
+                && !this_network_or_reserved
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4() {
+                return is_public_ip(std::net::IpAddr::V4(v4));
+            }
+            let seg = v6.segments();
+            let first = seg[0];
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_multicast()
+                && (first & 0xfe00) != 0xfc00 // fc00::/7 unique local
+                && (first & 0xffc0) != 0xfe80 // fe80::/10 link local
+                && !(first == 0x2001 && seg[1] == 0x0db8) // 2001:db8::/32 documentation
+        }
+    }
+}
+
+fn redirect_target_is_public(host: &str, port: u16) -> bool {
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if lower.is_empty()
+        || lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+    {
+        return false;
+    }
+    if let Ok(ip) = lower.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+        return is_public_ip(ip);
+    }
+    use std::net::ToSocketAddrs;
+    let Ok(addrs) = (lower.as_str(), port).to_socket_addrs() else {
+        return false;
+    };
+    let mut any = false;
+    for addr in addrs {
+        any = true;
+        if !is_public_ip(addr.ip()) {
+            return false;
+        }
+    }
+    any
+}
+
+/// MCP-originated downloads must stay on public http(s) hosts on every redirect hop.
+fn public_only_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many redirects");
+        }
+        let url = attempt.url();
+        if !matches!(url.scheme(), "http" | "https") {
+            return attempt.error("blocked redirect scheme");
+        }
+        let Some(host) = url.host_str() else {
+            return attempt.error("redirect without host");
+        };
+        let port = url.port_or_known_default().unwrap_or(80);
+        if redirect_target_is_public(host, port) {
+            attempt.follow()
+        } else {
+            attempt.error("redirect to local, private or non-routable address blocked")
+        }
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Error
 // ---------------------------------------------------------------------------
@@ -760,7 +858,18 @@ pub fn build_pinned_client(
         user_agent,
         ignore_tls_errors,
         Some((host, ip)),
+        false,
     )
+}
+
+/// Build a client whose redirects are restricted to public http(s) destinations.
+/// Used for MCP-created tasks; normal user downloads keep the browser-like
+/// 30-hop redirect behaviour.
+pub fn build_client_with_redirect_guard(
+    proxy_config: &crate::proxy_config::ProxyConfig,
+    user_agent: &str,
+) -> Result<Client, DownloadError> {
+    build_client_inner(proxy_config, user_agent, false, None, true)
 }
 
 /// Build a download client with an explicit per-task TLS certificate policy.
@@ -772,7 +881,7 @@ pub fn build_client_with_tls_policy(
     user_agent: &str,
     ignore_tls_errors: bool,
 ) -> Result<Client, DownloadError> {
-    build_client_inner(proxy_config, user_agent, ignore_tls_errors, None)
+    build_client_inner(proxy_config, user_agent, ignore_tls_errors, None, false)
 }
 
 /// 共享装配核心：[`build_client_with_tls_policy`] 与 [`build_pinned_client`]
@@ -783,6 +892,7 @@ fn build_client_inner(
     user_agent: &str,
     ignore_tls_errors: bool,
     pin: Option<(&str, std::net::IpAddr)>,
+    guard_redirects: bool,
 ) -> Result<Client, DownloadError> {
     use crate::proxy_config::{ProxyMode, detect_system_proxy};
 
@@ -815,8 +925,13 @@ fn build_client_inner(
         // 确保 NAT/防火墙不会因空闲超时而断开长时间下载的连接。
         // reqwest 底层设置 TCP_KEEPIDLE=60s（首次探测前等待时间）。
         .tcp_keepalive(Duration::from_secs(60))
-        // Redirects — follow up to 30 hops like Chrome
-        .redirect(reqwest::redirect::Policy::limited(30))
+        // Redirects — follow up to 30 hops like Chrome; MCP tasks only follow
+        // hops that stay on public http(s) addresses.
+        .redirect(if guard_redirects {
+            public_only_redirect_policy()
+        } else {
+            reqwest::redirect::Policy::limited(30)
+        })
         // Timeouts — 10 s for initial TCP+TLS handshake（调研 §7-D3：curl 默认 300s、
         // aria2 60s 都太长；10s 快速失败并进入重试）。IPv6 死路径由 reqwest 底层
         // hyper-util 内置的 Happy Eyeballs（默认 300ms 后并行 IPv4）兜底。
@@ -917,12 +1032,15 @@ fn build_client_inner(
                         builder = builder.proxy(proxy);
                     }
                     Err(e) => {
-                        log_info!("[build_client] failed to create proxy from URL: {}", e);
+                        return Err(DownloadError::Other(format!(
+                            "手动代理地址无效，已拒绝直连回退：{e}"
+                        )));
                     }
                 }
             } else {
-                log_info!("[build_client] manual proxy: incomplete config, using direct");
-                builder = builder.no_proxy();
+                return Err(DownloadError::Other(
+                    "手动代理配置不完整，已拒绝直连回退".to_string(),
+                ));
             }
         }
         ProxyMode::Auto => {
@@ -1132,7 +1250,7 @@ async fn resolve_file_info_once(
             log_info!(
                 "[resolve] HEAD failed: status={}, url={}, cookies_len={}",
                 r.status(),
-                r.url(),
+                redact_url_for_log(r.url().as_str()),
                 cookies.len()
             );
             None
@@ -1168,7 +1286,7 @@ async fn resolve_file_info_once(
             log_info!(
                 "[resolve] GET failed: status={}, url={}, cookies_len={}",
                 r.status(),
-                r.url(),
+                redact_url_for_log(r.url().as_str()),
                 cookies.len()
             );
             None
@@ -1283,7 +1401,7 @@ async fn resolve_file_info_once(
     let file_name = extract_filename(&headers, url, final_url.as_str());
     log_info!(
         "[resolve] url={} → name={}, size={}, range={}, ct={}",
-        url,
+        redact_url_for_log(url),
         file_name,
         total_bytes,
         supports_range,
@@ -1438,7 +1556,7 @@ async fn resolve_file_info_plain_get_fallback(
             log_info!(
                 "[resolve] plain GET fallback also failed: status={}, url={}",
                 r.status(),
-                r.url()
+                redact_url_for_log(r.url().as_str())
             );
             return Err(DownloadError::Other(format_probe_failure(
                 head_status_desc,
@@ -1543,7 +1661,7 @@ async fn resolve_file_info_non_get(
     log_info!(
         "[resolve-non-get] method={} url={} body_present={}",
         spec.method,
-        url,
+        redact_url_for_log(url),
         spec.body.is_some()
     );
 
@@ -2142,3 +2260,62 @@ pub const DB_SAVE_INTERVAL_SECS: u64 = 3;
 // ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::IpAddr;
+
+    fn ip(raw: &str) -> IpAddr {
+        raw.parse().expect("test IP literal")
+    }
+
+    #[test]
+    fn public_ip_filter_blocks_local_private_and_mapped_ranges() {
+        for raw in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.0.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "198.18.0.1",
+            "0.0.0.0",
+            "224.0.0.1",
+            "240.0.0.1",
+            "::1",
+            "fc00::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "2001:db8::1",
+        ] {
+            assert!(
+                !is_public_ip(ip(raw)),
+                "{raw} must not be treated as public"
+            );
+        }
+        for raw in ["1.1.1.1", "8.8.8.8", "93.184.216.34", "2606:4700:4700::1111"] {
+            assert!(is_public_ip(ip(raw)), "{raw} must be public");
+        }
+    }
+
+    #[test]
+    fn redirect_target_guard_blocks_local_names_and_private_literals() {
+        for host in [
+            "localhost",
+            "foo.localhost",
+            "printer.local",
+            "metadata.google.internal",
+            "127.0.0.1",
+            "169.254.169.254",
+            "10.0.0.1",
+            "::1",
+        ] {
+            assert!(
+                !redirect_target_is_public(host, 80),
+                "{host} must be blocked"
+            );
+        }
+        assert!(redirect_target_is_public("1.1.1.1", 443));
+    }
+}

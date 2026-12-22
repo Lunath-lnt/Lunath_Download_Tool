@@ -22,7 +22,11 @@ if ($copyCode -ge 8) { throw ("robocopy 失败, exit=" + $copyCode) }
 # 清理阶段再兜一遍（robocopy 的 /XD 对深层目录可能漏掉）
 $clean = @("node_modules","src-tauri/target","src-tauri/gen","dist","dist-demo")
 foreach ($p in $clean) {
-    $full = Join-Path $OutDir "前端源码/$p"
+    $full = if ($p -eq 'node_modules') {
+        Join-Path $OutDir $p
+    } else {
+        Join-Path $OutDir "发行源码/$p"
+    }
     if (Test-Path $full) { Remove-Item -LiteralPath $full -Recurse -Force }
 }
 

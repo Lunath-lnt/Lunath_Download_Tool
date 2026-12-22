@@ -1395,3 +1395,1389 @@ textarea:focus-visible,
     scale: 1;
   }
 }
+
+/* ============================================================
+   Lunath Download Tool v1.4 Control Deck
+   ------------------------------------------------------------
+   统一外壳、下载控制台、设置中心与关于页的视觉语言。
+   不依赖新的运行时库，全部由 CSS 变量和既有 Chakra 组件承载。
+   ============================================================ */
+
+:root {
+  --ldt-bg: #eef0ea;
+  --ldt-ink: #111614;
+  --ldt-muted: #64706a;
+  --ldt-line: rgba(17, 22, 20, 0.12);
+  --ldt-line-strong: rgba(17, 22, 20, 0.22);
+  --ldt-panel: rgba(255, 255, 255, 0.93);
+  --ldt-panel-solid: #ffffff;
+  --ldt-well: rgba(235, 239, 232, 0.76);
+  --ldt-rail: rgba(246, 248, 243, 0.97);
+  --ldt-titlebar: rgba(248, 250, 246, 0.96);
+  --ldt-shadow: 0 1px 0 rgba(255, 255, 255, 0.9) inset, 0 18px 42px -34px rgba(19, 27, 23, 0.48);
+  --ldt-shadow-hover: 0 1px 0 rgba(255, 255, 255, 0.92) inset, 0 22px 48px -32px rgba(19, 27, 23, 0.56);
+  --ldt-good: #0d9668;
+  --ldt-warn: #e46427;
+  --ldt-danger: #d84b4b;
+  --ldt-grid: rgba(17, 22, 20, 0.035);
+}
+
+:root[data-color-mode="dark"] {
+  --ldt-bg: #080a0a;
+  --ldt-ink: #f0f5f1;
+  --ldt-muted: #91a097;
+  --ldt-line: rgba(235, 245, 239, 0.10);
+  --ldt-line-strong: rgba(235, 245, 239, 0.20);
+  --ldt-panel: rgba(17, 21, 21, 0.92);
+  --ldt-panel-solid: #111515;
+  --ldt-well: rgba(5, 8, 8, 0.50);
+  --ldt-rail: rgba(12, 15, 15, 0.97);
+  --ldt-titlebar: rgba(11, 13, 13, 0.96);
+  --ldt-shadow: 0 1px 0 rgba(255, 255, 255, 0.05) inset, 0 22px 52px -34px rgba(0, 0, 0, 0.88);
+  --ldt-shadow-hover: 0 1px 0 rgba(255, 255, 255, 0.07) inset, 0 28px 60px -34px rgba(0, 0, 0, 0.96);
+  --ldt-good: #42c996;
+  --ldt-warn: #ff8b4d;
+  --ldt-danger: #ff6b6b;
+  --ldt-grid: rgba(235, 245, 239, 0.035);
+}
+
+body {
+  background: var(--ldt-bg);
+}
+
+.ldt-v14-shell {
+  min-height: 100vh;
+  color: var(--ldt-ink);
+  isolation: isolate;
+  --ldt-live-accent: var(--ldt-accent, var(--theme-primary, #3b82f6));
+}
+
+.ldt-v14-shell::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background-image:
+    linear-gradient(to right, var(--ldt-grid) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--ldt-grid) 1px, transparent 1px);
+  background-size: 48px 48px;
+  mask-image: linear-gradient(to bottom, rgba(0, 0, 0, 0.82), rgba(0, 0, 0, 0.22));
+}
+
+.ldt-titlebar.ldt-titlebar {
+  background: var(--ldt-titlebar) !important;
+  border-color: var(--ldt-line) !important;
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.05) inset;
+}
+
+.ldt-main-canvas {
+  position: relative;
+  z-index: 1;
+}
+
+.ldt-view {
+  animation: ldt-fade-up 240ms var(--ldt-ease) both;
+}
+
+/* ── Left command rail ─────────────────────────────────────── */
+.ldt-command-rail {
+  position: fixed;
+  z-index: 996;
+  top: 48px;
+  left: 0;
+  bottom: 0;
+  width: 246px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 17px 14px 14px;
+  background: var(--ldt-rail);
+  border-right: 1px solid var(--ldt-line);
+  box-shadow: 14px 0 40px -38px rgba(0, 0, 0, 0.7);
+}
+
+.ldt-rail-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 42px;
+}
+
+.ldt-brand-mark {
+  width: 36px;
+  height: 36px;
+  padding: 4px;
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  border-radius: 8px;
+  background: #f8faf7;
+  border: 1px solid var(--ldt-line-strong);
+  box-shadow: 3px 3px 0 color-mix(in srgb, var(--ldt-live-accent) 28%, transparent);
+}
+
+.ldt-brand-mark img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+
+.ldt-brand-copy {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.05;
+  min-width: 0;
+}
+
+.ldt-brand-copy strong {
+  font-size: 13px;
+  letter-spacing: 0.13em;
+  color: var(--ldt-ink);
+}
+
+.ldt-brand-copy span {
+  margin-top: 4px;
+  font-size: 9px;
+  letter-spacing: 0.22em;
+  color: var(--ldt-muted);
+}
+
+.ldt-build-chip {
+  margin-left: auto;
+  padding: 3px 6px;
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  color: var(--ldt-ink);
+  background: var(--ldt-well);
+  border: 1px solid var(--ldt-line);
+  border-radius: 4px;
+}
+
+.ldt-rail-label,
+.ldt-engine-kicker,
+.ldt-page-banner .ldt-eyebrow,
+.ldt-about-page .ldt-eyebrow,
+.ldt-license-panel .ldt-eyebrow {
+  font-size: 9px;
+  line-height: 1;
+  letter-spacing: 0.18em;
+  font-weight: 800;
+  color: var(--ldt-muted);
+}
+
+.ldt-rail-label {
+  padding: 2px 8px 0;
+}
+
+.ldt-rail-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.ldt-rail-link {
+  position: relative;
+  display: grid;
+  grid-template-columns: 22px 34px minmax(0, 1fr) 8px;
+  align-items: center;
+  gap: 8px;
+  min-height: 54px;
+  padding: 7px 9px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  color: var(--ldt-ink);
+  text-decoration: none;
+  transition:
+    transform var(--ldt-dur) var(--ldt-ease),
+    background-color var(--ldt-dur) var(--ldt-ease),
+    border-color var(--ldt-dur) var(--ldt-ease);
+}
+
+.ldt-rail-link:hover {
+  transform: translateX(3px);
+  background: color-mix(in srgb, var(--ldt-live-accent) 8%, transparent);
+  border-color: color-mix(in srgb, var(--ldt-live-accent) 24%, var(--ldt-line));
+}
+
+.ldt-rail-link.is-active {
+  background:
+    linear-gradient(90deg, color-mix(in srgb, var(--ldt-live-accent) 18%, transparent), transparent 86%),
+    var(--ldt-panel);
+  border-color: color-mix(in srgb, var(--ldt-live-accent) 42%, var(--ldt-line));
+  box-shadow: var(--ldt-shadow);
+}
+
+.ldt-rail-link.is-active::before {
+  content: "";
+  position: absolute;
+  left: -1px;
+  top: 9px;
+  bottom: 9px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--ldt-live-accent);
+}
+
+.ldt-rail-index {
+  font: 700 9px/1 "Cascadia Mono", "Consolas", monospace;
+  color: var(--ldt-muted);
+  letter-spacing: 0.04em;
+}
+
+.ldt-rail-icon {
+  width: 32px;
+  height: 32px;
+  display: grid;
+  place-items: center;
+  border-radius: 7px;
+  background: var(--ldt-well);
+  border: 1px solid var(--ldt-line);
+  color: var(--ldt-muted);
+}
+
+.ldt-rail-link.is-active .ldt-rail-icon {
+  color: var(--ldt-live-accent);
+  background: color-mix(in srgb, var(--ldt-live-accent) 13%, var(--ldt-panel-solid));
+  border-color: color-mix(in srgb, var(--ldt-live-accent) 38%, var(--ldt-line));
+}
+
+.ldt-rail-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  line-height: 1.15;
+}
+
+.ldt-rail-text strong {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ldt-ink);
+}
+
+.ldt-rail-text small {
+  margin-top: 4px;
+  font-size: 8px;
+  letter-spacing: 0.17em;
+  color: var(--ldt-muted);
+}
+
+.ldt-rail-signal {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: transparent;
+  border: 1px solid var(--ldt-line-strong);
+}
+
+.ldt-rail-link.is-active .ldt-rail-signal {
+  background: var(--ldt-live-accent);
+  border-color: var(--ldt-live-accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ldt-live-accent) 16%, transparent);
+}
+
+.ldt-rail-spacer {
+  flex: 1;
+}
+
+.ldt-engine-card {
+  padding: 12px;
+  border-radius: 8px;
+  border: 1px solid var(--ldt-line);
+  background: var(--ldt-well);
+}
+
+.ldt-engine-mode {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 9px;
+  font-size: 12px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  color: var(--ldt-ink);
+}
+
+.ldt-engine-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--ldt-muted);
+}
+
+.ldt-v14-shell[data-fullmode="true"] .ldt-engine-dot {
+  background: var(--ldt-warn);
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--ldt-warn) 16%, transparent);
+}
+
+.ldt-engine-meta {
+  margin-top: 7px;
+  font: 600 8.5px/1.45 "Cascadia Mono", "Consolas", monospace;
+  color: var(--ldt-muted);
+  letter-spacing: 0.07em;
+}
+
+.ldt-rail-foot {
+  display: flex;
+  justify-content: space-between;
+  padding: 0 3px;
+  font: 600 8px/1 "Cascadia Mono", "Consolas", monospace;
+  color: var(--ldt-muted);
+  letter-spacing: 0.08em;
+}
+
+/* ── Shared panels and page headings ───────────────────────── */
+.ldt-card.ldt-card {
+  background: var(--ldt-panel) !important;
+  border-color: var(--ldt-line) !important;
+  border-radius: 8px !important;
+  box-shadow: var(--ldt-shadow) !important;
+}
+
+.ldt-card.ldt-card:hover {
+  transform: translateY(-1px);
+  box-shadow: var(--ldt-shadow-hover) !important;
+}
+
+.ldt-page-banner {
+  position: relative;
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 24px;
+  min-height: 124px;
+  padding: 20px 22px 20px 24px;
+  overflow: hidden;
+  border: 1px solid var(--ldt-line);
+  border-left: 4px solid var(--ldt-live-accent);
+  border-radius: 8px;
+  background: var(--ldt-panel);
+  box-shadow: var(--ldt-shadow);
+}
+
+.ldt-page-banner::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 240px;
+  pointer-events: none;
+  opacity: 0.5;
+  background-image:
+    linear-gradient(to right, var(--ldt-grid) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--ldt-grid) 1px, transparent 1px);
+  background-size: 18px 18px;
+  mask-image: linear-gradient(90deg, transparent, #000);
+}
+
+.ldt-page-banner-copy {
+  position: relative;
+  z-index: 1;
+  min-width: 0;
+}
+
+.ldt-page-title {
+  margin-top: 8px !important;
+  font-size: clamp(27px, 2.4vw, 34px) !important;
+  line-height: 1.08 !important;
+  letter-spacing: 0 !important;
+  font-weight: 800 !important;
+}
+
+.ldt-page-summary {
+  max-width: 620px;
+  margin-top: 7px !important;
+  font-size: 12.5px !important;
+  line-height: 1.55 !important;
+  color: var(--ldt-muted) !important;
+}
+
+.ldt-page-badges {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  padding-bottom: 2px;
+}
+
+.ldt-mode-pill,
+.ldt-edition-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--ldt-line-strong);
+  border-radius: 6px;
+  background: var(--ldt-well);
+  font: 800 9px/1 "Cascadia Mono", "Consolas", monospace;
+  letter-spacing: 0.10em;
+  color: var(--ldt-ink);
+  white-space: nowrap;
+}
+
+.ldt-mode-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ldt-live-accent);
+}
+
+.ldt-mode-pill.is-full {
+  border-color: color-mix(in srgb, var(--ldt-warn) 46%, var(--ldt-line));
+  background: color-mix(in srgb, var(--ldt-warn) 11%, var(--ldt-panel-solid));
+}
+
+.ldt-mode-pill.is-full .ldt-mode-dot {
+  background: var(--ldt-warn);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ldt-warn) 15%, transparent);
+}
+
+/* ── Download command center ───────────────────────────────── */
+.ldt-dashboard-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.55fr) minmax(290px, 0.75fr);
+  gap: 18px;
+  align-items: stretch;
+}
+
+.ldt-command-panel.ldt-card {
+  overflow: visible !important;
+}
+
+.ldt-panel-heading {
+  min-width: 0;
+}
+
+.ldt-heading-icon {
+  width: 36px;
+  height: 36px;
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  border-radius: 8px;
+  background: var(--ldt-well);
+  border: 1px solid var(--ldt-line);
+}
+
+.ldt-live-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex: 0 0 auto;
+  padding: 5px 8px;
+  border: 1px solid var(--ldt-line);
+  border-radius: 5px;
+  font: 700 8.5px/1 "Cascadia Mono", "Consolas", monospace;
+  letter-spacing: 0.09em;
+  color: var(--ldt-muted);
+  background: var(--ldt-well);
+}
+
+.ldt-live-chip span {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ldt-good);
+}
+
+.ldt-url-dock {
+  padding: 12px;
+  border: 1px solid var(--ldt-line);
+  border-radius: 8px;
+  background: var(--ldt-well);
+}
+
+.ldt-url-input {
+  min-height: 44px;
+  font-size: 13px !important;
+  background: var(--ldt-panel-solid) !important;
+  border-radius: 7px !important;
+}
+
+.ldt-launch-button {
+  min-width: 130px;
+  font-weight: 750 !important;
+  border-radius: 7px !important;
+  box-shadow: 0 10px 24px -16px currentColor;
+}
+
+.ldt-command-config {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  margin-top: 16px;
+  padding-top: 15px;
+  border-top: 1px solid var(--ldt-line);
+}
+
+.ldt-config-block {
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+
+.ldt-config-icon {
+  width: 30px;
+  height: 30px;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--ldt-line);
+  border-radius: 7px;
+  background: var(--ldt-panel-solid);
+}
+
+.ldt-config-copy {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  line-height: 1.25;
+}
+
+.ldt-config-copy span {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--ldt-ink);
+}
+
+.ldt-config-copy strong {
+  margin-top: 3px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--ldt-muted);
+}
+
+.ldt-config-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.ldt-telemetry-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.ldt-stat-tile {
+  position: relative;
+  min-height: 105px;
+  padding: 12px 13px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  overflow: hidden;
+  border: 1px solid var(--ldt-line);
+  border-radius: 8px;
+  background: var(--ldt-panel);
+  box-shadow: var(--ldt-shadow);
+}
+
+.ldt-stat-tile--hot {
+  border-color: color-mix(in srgb, var(--ldt-live-accent) 40%, var(--ldt-line));
+  background:
+    linear-gradient(135deg, color-mix(in srgb, var(--ldt-live-accent) 14%, transparent), transparent 72%),
+    var(--ldt-panel);
+}
+
+.ldt-stat-tile::after {
+  content: "";
+  position: absolute;
+  right: -16px;
+  bottom: -22px;
+  width: 64px;
+  height: 64px;
+  border: 1px solid var(--ldt-line);
+  border-radius: 50%;
+  opacity: 0.45;
+}
+
+.ldt-stat-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: var(--ldt-muted);
+}
+
+.ldt-stat-top span {
+  font: 800 8.5px/1 "Cascadia Mono", "Consolas", monospace;
+  letter-spacing: 0.12em;
+}
+
+.ldt-stat-tile > strong {
+  position: relative;
+  z-index: 1;
+  margin-top: 8px;
+  font-size: 25px;
+  line-height: 1;
+  font-weight: 800;
+  color: var(--ldt-ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.ldt-stat-tile > small {
+  position: relative;
+  z-index: 1;
+  margin-top: 6px;
+  font-size: 10px;
+  color: var(--ldt-muted);
+}
+
+.ldt-section-bar {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 4px 3px 0;
+}
+
+.ldt-section-bar > div {
+  display: flex;
+  flex-direction: column;
+}
+
+.ldt-section-bar > div > span {
+  font: 800 8.5px/1 "Cascadia Mono", "Consolas", monospace;
+  letter-spacing: 0.15em;
+  color: var(--ldt-live-accent);
+}
+
+.ldt-section-bar h2 {
+  margin-top: 5px;
+  font-size: 17px;
+  line-height: 1.15;
+  font-weight: 750;
+  color: var(--ldt-ink);
+  letter-spacing: 0;
+}
+
+.ldt-section-bar--compact h2 {
+  font-size: 15px;
+}
+
+.ldt-count-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 34px;
+  height: 28px;
+  padding: 0 9px;
+  border: 1px solid var(--ldt-line-strong);
+  border-radius: 6px;
+  background: var(--ldt-well);
+  font: 800 10px/1 "Cascadia Mono", "Consolas", monospace;
+  color: var(--ldt-ink);
+}
+
+.ldt-count-badge--wide {
+  letter-spacing: 0.07em;
+  color: var(--ldt-muted);
+}
+
+.ldt-activity-empty {
+  display: flex;
+  align-items: center;
+  gap: 13px;
+  min-height: 84px;
+  padding: 16px 18px;
+  border: 1px dashed var(--ldt-line-strong);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--ldt-panel) 76%, transparent);
+}
+
+.ldt-empty-pulse {
+  width: 38px;
+  height: 38px;
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  border: 1px solid var(--ldt-line);
+  border-radius: 8px;
+  color: var(--ldt-muted);
+  background: var(--ldt-well);
+}
+
+.ldt-activity-empty > div {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.ldt-activity-empty strong {
+  font-size: 13px;
+  color: var(--ldt-ink);
+}
+
+.ldt-activity-empty small {
+  font-size: 11px;
+  color: var(--ldt-muted);
+}
+
+.ldt-fullmode-wrap {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.ldt-fullmode-wrap > .ldt-section-bar {
+  grid-column: 1 / -1;
+}
+
+.ldt-fullmode-wrap > .ldt-card {
+  height: 100%;
+}
+
+.ldt-history-shell > .ldt-card {
+  border-top: 3px solid color-mix(in srgb, var(--ldt-live-accent) 55%, var(--ldt-line)) !important;
+}
+
+/* ── Settings command center ───────────────────────────────── */
+.ldt-settings-page {
+  max-width: 1260px;
+  margin: 0 auto;
+}
+
+.ldt-settings-banner {
+  align-items: center;
+}
+
+.ldt-settings-quick-controls {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: stretch;
+  gap: 9px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.ldt-setting-master {
+  min-width: 188px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 10px 9px 12px;
+  border: 1px solid var(--ldt-line);
+  border-radius: 7px;
+  background: var(--ldt-well);
+}
+
+.ldt-setting-master.is-on {
+  border-color: color-mix(in srgb, var(--ldt-warn) 42%, var(--ldt-line));
+  background: color-mix(in srgb, var(--ldt-warn) 9%, var(--ldt-well));
+}
+
+.ldt-setting-master > div:first-child {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.ldt-setting-master span {
+  font: 800 8px/1 "Cascadia Mono", "Consolas", monospace;
+  letter-spacing: 0.10em;
+  color: var(--ldt-muted);
+}
+
+.ldt-setting-master strong {
+  font-size: 11px;
+  white-space: nowrap;
+  color: var(--ldt-ink);
+}
+
+/* 设置分页：把原来一整条超长滚动拆成「启动 / 下载 / 代理 / 扩展 / 系统与外观 / 全量引擎」 */
+.ldt-settings-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 14px;
+  padding: 5px;
+  border: 1px solid var(--ldt-line);
+  border-radius: 8px;
+  background: var(--ldt-well);
+}
+
+.ldt-settings-tab {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex: 1 1 136px;
+  min-width: 0;
+  min-height: 48px;
+  padding: 7px 10px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ldt-ink);
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+  transition:
+    background-color var(--ldt-dur-fast) var(--ldt-ease),
+    border-color var(--ldt-dur-fast) var(--ldt-ease),
+    box-shadow var(--ldt-dur-fast) var(--ldt-ease);
+}
+
+.ldt-settings-tab:hover {
+  background: color-mix(in srgb, var(--ldt-live-accent) 9%, transparent);
+  border-color: color-mix(in srgb, var(--ldt-live-accent) 24%, var(--ldt-line));
+}
+
+.ldt-settings-tab:focus-visible {
+  outline: 2px solid var(--ldt-live-accent);
+  outline-offset: 1px;
+}
+
+.ldt-settings-tab.is-active {
+  background: var(--ldt-panel-solid);
+  border-color: color-mix(in srgb, var(--ldt-live-accent) 44%, var(--ldt-line));
+  box-shadow: var(--ldt-shadow);
+}
+
+.ldt-settings-tab.is-active::after {
+  content: "";
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 0;
+  height: 2px;
+  border-radius: 2px 2px 0 0;
+  background: var(--ldt-live-accent);
+}
+
+.ldt-settings-tab.is-fullmode:hover {
+  background: color-mix(in srgb, var(--ldt-warn) 10%, transparent);
+  border-color: color-mix(in srgb, var(--ldt-warn) 30%, var(--ldt-line));
+}
+
+.ldt-settings-tab.is-fullmode.is-active {
+  border-color: color-mix(in srgb, var(--ldt-warn) 50%, var(--ldt-line));
+  background:
+    linear-gradient(180deg, color-mix(in srgb, var(--ldt-warn) 8%, transparent), transparent),
+    var(--ldt-panel-solid);
+}
+
+.ldt-settings-tab.is-fullmode.is-active::after {
+  background: var(--ldt-warn);
+}
+
+.ldt-settings-tab-icon {
+  width: 28px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  border: 1px solid var(--ldt-line);
+  border-radius: 6px;
+  background: var(--ldt-well);
+  color: var(--ldt-muted);
+  transition:
+    color var(--ldt-dur-fast) var(--ldt-ease),
+    background-color var(--ldt-dur-fast) var(--ldt-ease),
+    border-color var(--ldt-dur-fast) var(--ldt-ease);
+}
+
+.ldt-settings-tab.is-active .ldt-settings-tab-icon {
+  color: var(--ldt-live-accent);
+  border-color: color-mix(in srgb, var(--ldt-live-accent) 38%, var(--ldt-line));
+  background: color-mix(in srgb, var(--ldt-live-accent) 12%, var(--ldt-panel-solid));
+}
+
+.ldt-settings-tab.is-fullmode:not(.is-active) .ldt-settings-tab-icon {
+  color: var(--ldt-warn);
+  border-color: color-mix(in srgb, var(--ldt-warn) 28%, var(--ldt-line));
+  background: color-mix(in srgb, var(--ldt-warn) 8%, var(--ldt-well));
+}
+
+.ldt-settings-tab.is-fullmode.is-active .ldt-settings-tab-icon {
+  color: var(--ldt-warn);
+  border-color: color-mix(in srgb, var(--ldt-warn) 42%, var(--ldt-line));
+  background: color-mix(in srgb, var(--ldt-warn) 12%, var(--ldt-panel-solid));
+}
+
+.ldt-settings-tab-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  line-height: 1.1;
+}
+
+.ldt-settings-tab-copy strong {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--ldt-ink);
+}
+
+.ldt-settings-tab-copy small {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 700 7.5px/1 "Cascadia Mono", "Consolas", monospace;
+  letter-spacing: 0.12em;
+  color: var(--ldt-muted);
+}
+
+.ldt-settings-tab-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  margin-top: 14px;
+  animation: ldt-settings-tab-in 180ms var(--ldt-ease) both;
+}
+
+.ldt-extension-unified {
+  background: color-mix(in srgb, var(--ldt-warn) 5%, transparent);
+}
+
+@keyframes ldt-settings-tab-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ldt-settings-tab-body {
+    animation: none;
+  }
+}
+
+.ldt-settings-columns {
+  margin-top: 18px;
+  columns: 2;
+  column-gap: 18px;
+}
+
+.ldt-settings-columns > .ldt-card,
+.ldt-fullmode-settings > .ldt-card {
+  display: inline-block;
+  width: 100%;
+  margin: 0 0 18px;
+  break-inside: avoid;
+  page-break-inside: avoid;
+  vertical-align: top;
+}
+
+.ldt-fullmode-settings {
+  display: contents !important;
+}
+
+/* ── About capability map ──────────────────────────────────── */
+.ldt-about-page {
+  max-width: 1260px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.ldt-about-hero {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 24px;
+  padding: 22px 24px;
+  border: 1px solid var(--ldt-line);
+  border-left: 4px solid var(--ldt-live-accent);
+  border-radius: 8px;
+  background: var(--ldt-panel);
+  box-shadow: var(--ldt-shadow);
+}
+
+.ldt-about-identity {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  min-width: 0;
+}
+
+.ldt-about-mark {
+  width: 64px;
+  height: 64px;
+  padding: 6px;
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  border: 1px solid var(--ldt-line-strong);
+  border-radius: 8px;
+  background: #f8faf7;
+  box-shadow: 5px 5px 0 color-mix(in srgb, var(--ldt-live-accent) 28%, transparent);
+}
+
+.ldt-about-mark img {
+  width: 100%;
+  height: 100%;
+  display: block;
+  object-fit: contain;
+}
+
+.ldt-about-title {
+  margin-top: 7px !important;
+  font-size: clamp(24px, 2.4vw, 32px) !important;
+  font-weight: 800 !important;
+  line-height: 1.08 !important;
+  letter-spacing: 0 !important;
+}
+
+.ldt-about-metrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(70px, 1fr));
+  gap: 8px;
+}
+
+.ldt-about-metrics > div {
+  min-width: 76px;
+  padding: 10px 11px;
+  border: 1px solid var(--ldt-line);
+  border-radius: 7px;
+  background: var(--ldt-well);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ldt-about-metrics strong {
+  font-size: 22px;
+  line-height: 1;
+  font-weight: 800;
+  color: var(--ldt-ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.ldt-about-metrics span {
+  font: 700 7.5px/1 "Cascadia Mono", "Consolas", monospace;
+  letter-spacing: 0.09em;
+  color: var(--ldt-muted);
+}
+
+.ldt-feature-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(215px, 1fr));
+  gap: 12px;
+}
+
+.ldt-feature-tile {
+  min-height: 148px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  border: 1px solid var(--ldt-line);
+  border-radius: 8px;
+  background: var(--ldt-panel);
+  box-shadow: var(--ldt-shadow);
+  transition:
+    transform var(--ldt-dur) var(--ldt-ease),
+    border-color var(--ldt-dur) var(--ldt-ease),
+    box-shadow var(--ldt-dur) var(--ldt-ease);
+}
+
+.ldt-feature-tile:hover {
+  transform: translateY(-2px);
+  border-color: color-mix(in srgb, var(--ldt-live-accent) 38%, var(--ldt-line));
+  box-shadow: var(--ldt-shadow-hover);
+}
+
+.ldt-feature-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.ldt-feature-icon {
+  width: 32px;
+  height: 32px;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--ldt-line);
+  border-radius: 7px;
+  background: var(--ldt-well);
+  color: var(--ldt-live-accent);
+}
+
+.ldt-feature-index {
+  font: 800 9px/1 "Cascadia Mono", "Consolas", monospace;
+  color: var(--ldt-muted);
+}
+
+.ldt-feature-tag {
+  margin-top: 2px;
+  font: 800 8px/1 "Cascadia Mono", "Consolas", monospace;
+  letter-spacing: 0.11em;
+  color: var(--ldt-live-accent);
+}
+
+.ldt-license-panel.ldt-card {
+  border-top: 3px solid var(--ldt-live-accent) !important;
+}
+
+.ldt-license-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 28px;
+  padding: 22px 24px;
+}
+
+/* ── Full-mode expansion: the same workspace opens into a second control layer ── */
+.ldt-edition-pill--hot {
+  color: var(--ldt-warn);
+  border-color: color-mix(in srgb, var(--ldt-warn) 38%, var(--ldt-line));
+  background: color-mix(in srgb, var(--ldt-warn) 9%, var(--ldt-well));
+}
+
+.ldt-rail-expansion {
+  padding: 10px;
+  border: 1px solid color-mix(in srgb, var(--ldt-warn) 30%, var(--ldt-line));
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--ldt-warn) 5%, var(--ldt-well));
+}
+
+.ldt-rail-expansion-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 2px 8px;
+  border-bottom: 1px solid var(--ldt-line);
+}
+
+.ldt-rail-expansion-head span,
+.ldt-rail-expansion-head small {
+  font: 800 8px/1 "Cascadia Mono", "Consolas", monospace;
+  letter-spacing: 0.10em;
+}
+
+.ldt-rail-expansion-head span {
+  color: var(--ldt-warn);
+}
+
+.ldt-rail-expansion-head small {
+  color: var(--ldt-muted);
+}
+
+.ldt-rail-expansion-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding-top: 7px;
+}
+
+.ldt-rail-sub-link {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+  padding: 4px 6px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  color: var(--ldt-ink);
+  text-decoration: none;
+  transition:
+    transform var(--ldt-dur-fast) var(--ldt-ease),
+    background-color var(--ldt-dur-fast) var(--ldt-ease),
+    border-color var(--ldt-dur-fast) var(--ldt-ease);
+}
+
+.ldt-rail-sub-link:hover,
+.ldt-rail-sub-link.is-active {
+  transform: translateX(2px);
+  background: color-mix(in srgb, var(--ldt-warn) 10%, var(--ldt-panel-solid));
+  border-color: color-mix(in srgb, var(--ldt-warn) 34%, var(--ldt-line));
+}
+
+.ldt-rail-sub-icon {
+  width: 25px;
+  height: 25px;
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  border-radius: 5px;
+  color: var(--ldt-warn);
+  background: color-mix(in srgb, var(--ldt-warn) 10%, transparent);
+}
+
+.ldt-rail-sub-copy {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  line-height: 1.1;
+}
+
+.ldt-rail-sub-copy strong {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--ldt-ink);
+}
+
+.ldt-rail-sub-copy small {
+  margin-top: 3px;
+  font: 700 7px/1 "Cascadia Mono", "Consolas", monospace;
+  letter-spacing: 0.10em;
+  color: var(--ldt-muted);
+}
+
+.ldt-download-view.is-fullmode .ldt-page-banner,
+.ldt-settings-page.is-fullmode .ldt-page-banner {
+  border-left-color: var(--ldt-warn);
+  background:
+    linear-gradient(105deg, color-mix(in srgb, var(--ldt-warn) 7%, transparent), transparent 48%),
+    var(--ldt-panel);
+}
+
+.ldt-download-view.is-fullmode .ldt-command-panel {
+  border-top: 3px solid color-mix(in srgb, var(--ldt-warn) 68%, var(--ldt-line)) !important;
+}
+
+.ldt-fullmode-module.ldt-card {
+  border-top: 3px solid color-mix(in srgb, var(--ldt-warn) 62%, var(--ldt-line)) !important;
+  scroll-margin-top: 18px;
+}
+
+.ldt-torrent-module.ldt-card {
+  border-top-color: color-mix(in srgb, #e67e22 62%, var(--ldt-line)) !important;
+}
+
+.ldt-module-kicker {
+  margin-bottom: 10px !important;
+  font: 800 8px/1 "Cascadia Mono", "Consolas", monospace !important;
+  letter-spacing: 0.14em !important;
+  color: var(--ldt-warn) !important;
+}
+
+.ldt-module-empty {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-height: 72px;
+  padding: 12px;
+  border: 1px dashed var(--ldt-line-strong);
+  border-radius: 7px;
+  background: var(--ldt-well);
+}
+
+.ldt-module-empty > span {
+  width: 34px;
+  height: 34px;
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  border: 1px solid color-mix(in srgb, var(--ldt-warn) 30%, var(--ldt-line));
+  border-radius: 7px;
+  color: var(--ldt-warn);
+  background: color-mix(in srgb, var(--ldt-warn) 8%, var(--ldt-panel-solid));
+}
+
+/* ── Responsive layout for the minimum window size ─────────── */
+@media (max-width: 1160px) {
+  .ldt-dashboard-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .ldt-telemetry-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+
+  .ldt-settings-columns {
+    columns: 1;
+  }
+}
+
+@media (max-width: 1020px) {
+  .ldt-command-config {
+    grid-template-columns: 1fr;
+  }
+
+  .ldt-fullmode-wrap {
+    grid-template-columns: 1fr;
+  }
+
+  .ldt-fullmode-wrap > .ldt-section-bar {
+    grid-column: 1;
+  }
+
+  .ldt-about-hero {
+    grid-template-columns: 1fr;
+  }
+
+  .ldt-about-metrics {
+    grid-template-columns: repeat(4, minmax(70px, 1fr));
+  }
+}
+
+@media (max-width: 900px) {
+  .ldt-telemetry-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .ldt-page-banner {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .ldt-page-badges,
+  .ldt-settings-quick-controls {
+    justify-content: flex-start;
+  }
+
+  .ldt-feature-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .ldt-license-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ldt-view,
+  .ldt-feature-tile,
+  .ldt-rail-link {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+
+/* ── 主界面三页保活堆叠（AppShell）：同一网格单元叠放，隐藏页保留布局缓存 ──
+   切页只切 visibility 与容器高度，不再卸载/重排整页，快速切换不丢帧。 */
+.ldt-page-stack {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  overflow: clip;
+}
+.ldt-page-stack > .ldt-page-slot {
+  grid-area: 1 / 1;
+  min-width: 0;
+  align-self: start;
+  visibility: hidden;
+  pointer-events: none;
+}
+.ldt-page-stack > .ldt-page-slot.is-active {
+  visibility: visible;
+  pointer-events: auto;
+}

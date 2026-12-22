@@ -82,9 +82,12 @@ foreach ($f in $files) {
                 Rel  = ($rel -replace '\\', '/')
                 Line = $i + 1
                 Rule = $ruleName
-                Text = $lines[$i].Trim()
             }
             $ok = $false
+            # 发行清单/官网回退数据里的公开 SHA-256 是完整性校验值，不是凭据。
+            if ($ruleName -like 'entropy-*' -and $lines[$i] -match '(?i)\b(?:sha-?(?:1|256|384|512)|md5)\b') {
+                $ok = $true
+            }
             foreach ($a in $allow) {
                 if ($a.Rule -ne '*' -and $a.Rule -ne $ruleName) { continue }
                 if ($hit.Rel -like ('*' + ($a.Path -replace '\\', '/') + '*')) { $ok = $true; break }
@@ -103,7 +106,8 @@ if ($ignored.Count -gt 0) {
 
 if ($real.Count -gt 0) {
     Write-Host ("[scan] POTENTIAL SECRETS: {0}" -f $real.Count) -ForegroundColor Red
-    $real | Select-Object -First 50 | ForEach-Object { Write-Host ("  {0}:{1} [{2}] {3}" -f $_.Rel, $_.Line, $_.Rule, $_.Text) }
+    # 不输出命中行原文：未来若误提交真实凭据，CI 日志不能成为二次泄露渠道。
+    $real | Select-Object -First 50 | ForEach-Object { Write-Host ("  {0}:{1} [{2}]" -f $_.Rel, $_.Line, $_.Rule) }
     if ($real.Count -gt 50) { Write-Host ("  ... plus {0} more" -f ($real.Count - 50)) }
     exit 1
 }

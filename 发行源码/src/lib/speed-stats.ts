@@ -108,3 +108,13 @@ export function dropSpeedStats(id: string) {
 export function flushSpeedStats() {
   persist(load());
 }
+
+/** 清空历史时同时删除速度采样，避免遗留任务 id / URL 关联。 */
+export function clearSpeedStats() {
+  cache = {};
+  try {
+    localStorage.removeItem(KEY);
+  } catch {
+    // localStorage 不可用时内存缓存已清空。
+  }
+}

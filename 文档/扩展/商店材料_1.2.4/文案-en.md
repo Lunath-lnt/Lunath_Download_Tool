@@ -16,11 +16,13 @@ Key features
 · Clear status: the extension self-checks the desktop app on startup and refreshes connection state automatically; the desktop settings page updates installation and connection status every 5 seconds
 
 Requirements
-· Lunath Download Tool desktop app (version 1.3.1 or later) must be installed
-· The extension talks to the desktop app only over local loopback (127.0.0.1), never through any external server
+· Lunath Download Tool desktop app (version 1.4.0 or later) must be installed
+· The extension talks to the desktop app only over a token-authenticated local loopback bridge (127.0.0.1), never through an external server
+· The generated install includes the per-install token; manual ZIP installs can paste the token from desktop settings
+· Edge, Chrome and Firefox are supported (Firefox is loaded temporarily or installed from a Mozilla-signed package)
 
 Privacy
-· No personal information or browsing data is collected; see the privacy policy
+· Nothing is uploaded to the developer; for handoff, the target URL's cookies/referrer/UA are sent only to the local desktop app. See the privacy policy
 
 Support
 · Website: https://lunath.top

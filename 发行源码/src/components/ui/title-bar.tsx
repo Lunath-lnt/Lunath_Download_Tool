@@ -3,6 +3,7 @@
 import { Box, Flex, HStack, Text, useColorMode, useColorModeValue } from "@chakra-ui/react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useCallback, useEffect, useState } from "react";
+import type { MouseEvent as ReactMouseEvent } from "react";
 import { useThemeMode } from "@/contexts/theme-mode-context";
 
 /**
@@ -84,7 +85,8 @@ export function TitleBar({ onOpenSettings }: { onOpenSettings?: () => void }) {
   }, []);
 
   // 双击标题栏空白处 = 最大化/还原（Windows 习惯）
-  const handleDoubleClick = useCallback(() => {
+  const handleDoubleClick = useCallback((event: ReactMouseEvent<HTMLDivElement>) => {
+    if ((event.target as HTMLElement).closest("button, a, input, select, textarea")) return;
     void handleToggleMaximize();
   }, [handleToggleMaximize]);
 
@@ -150,12 +152,18 @@ export function TitleBar({ onOpenSettings }: { onOpenSettings?: () => void }) {
       </HStack>
 
       {/* 窗口按钮：data-tauri-drag-region="false" 明确排除拖动，否则点不动 */}
-      <HStack spacing={1} align="center" data-tauri-drag-region="false">
+      <HStack
+        spacing={1}
+        align="center"
+        data-tauri-drag-region="false"
+        onDoubleClick={(event) => event.stopPropagation()}
+      >
         <Box
           as="button"
           aria-label="设置"
           title="设置"
           onClick={() => onOpenSettings?.()}
+          onDoubleClick={(event) => event.stopPropagation()}
           {...btnStyle}
         >
           <SettingsIcon />
@@ -165,6 +173,7 @@ export function TitleBar({ onOpenSettings }: { onOpenSettings?: () => void }) {
           aria-label={colorMode === "dark" ? "切换到浅色模式" : "切换到深色模式"}
           title={colorMode === "dark" ? "切换到浅色模式" : "切换到深色模式"}
           onClick={() => setThemeMode(colorMode === "dark" ? "light" : "dark")}
+          onDoubleClick={(event) => event.stopPropagation()}
           {...btnStyle}
         >
           {colorMode === "dark" ? (
@@ -178,6 +187,7 @@ export function TitleBar({ onOpenSettings }: { onOpenSettings?: () => void }) {
           aria-label="最小化"
           title="最小化"
           onClick={handleMinimize}
+          onDoubleClick={(event) => event.stopPropagation()}
           {...btnStyle}
         >
           <MinusIcon />
@@ -187,6 +197,7 @@ export function TitleBar({ onOpenSettings }: { onOpenSettings?: () => void }) {
           aria-label={isMaximized ? "还原" : "最大化"}
           title={isMaximized ? "还原" : "最大化"}
           onClick={handleToggleMaximize}
+          onDoubleClick={(event) => event.stopPropagation()}
           {...btnStyle}
         >
           <SquareIcon maximized={isMaximized} />
@@ -196,6 +207,7 @@ export function TitleBar({ onOpenSettings }: { onOpenSettings?: () => void }) {
           aria-label="关闭"
           title="关闭"
           onClick={handleClose}
+          onDoubleClick={(event) => event.stopPropagation()}
           {...btnStyle}
           _hover={{ bg: closeHoverColor, color: "white" }}
           _active={{ transform: "scale(0.92)" }}

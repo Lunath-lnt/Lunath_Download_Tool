@@ -28,7 +28,7 @@ export function Panel({ children, className, ...props }: PanelProps) {
       bg,
       border: "1px solid",
       borderColor: border,
-      borderRadius: "12px",
+      borderRadius: "8px",
       boxShadow: shadow,
       position: "relative" as const,
       overflow: "hidden" as const,

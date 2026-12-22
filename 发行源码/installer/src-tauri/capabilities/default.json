@@ -12,8 +12,6 @@
     "core:window:allow-set-position",
     "core:window:allow-center",
     "core:window:allow-set-title",
-    "core:webview:allow-create-webview-window",
-    "shell:allow-open",
     "dialog:default"
   ]
 }

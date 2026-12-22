@@ -271,9 +271,10 @@ export function useSmoothedTasks(tasks: Record<string, AccelTask>): Record<strin
     let raf = 0;
     let lastPaint = 0;
     const step = (now: number) => {
-      // 下载满速时主窗/弹窗各有一个 rAF 平滑循环；60fps 的 setState 会
-      // 和路由切换/点击抢主线程。30fps 对进度条足够顺滑，隐藏窗口直接跳过。
-      if (document.hidden || now - lastPaint < 32) {
+      // 下载满速时主窗/弹窗各有一个 rAF 平滑循环；过高频率的 setState 会
+      // 和下载事件、路由切换、点击抢主线程。20fps 对进度条仍足够顺滑，
+      // 同时给高并发下载与界面重绘留出更多 CPU。
+      if (document.hidden || now - lastPaint < 48) {
         raf = requestAnimationFrame(step);
         return;
       }

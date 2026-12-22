@@ -34,6 +34,8 @@ import {
   History,
   Trash2,
   Layers,
+  Activity,
+  ListOrdered,
   Copy,
   ChevronDown,
   ChevronUp,
@@ -42,7 +44,7 @@ import {
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { enqueueSettingWrite, loadSetting, saveSetting } from "@/lib/settings-persist";
 import { Panel } from "@/components/ui/panel";
-import { averageSpeed, dropSpeedStats, flushSpeedStats, getSpeedStats, recordSpeed } from "@/lib/speed-stats";
+import { averageSpeed, clearSpeedStats, dropSpeedStats, flushSpeedStats, getSpeedStats, recordSpeed } from "@/lib/speed-stats";
 import { CustomSelect } from "@/components/special/custom-select";
 import {
   buildSegmentBuckets,
@@ -61,6 +63,7 @@ import {
   saveAccelThreads,
 } from "@/lib/accel-threads";
 import {
+  shortSourceLabel,
   clearDownloadHistory,
   fetchDownloadHistory,
   formatHistoryElapsed,
@@ -69,6 +72,8 @@ import {
 
   type DownloadHistoryItem,
 } from "@/lib/download-history";
+import { FullModeDownloadPanel } from "@/components/download/full-mode-download-panel";
+import { useFullModeStatus } from "@/lib/full-mode";
 
 interface SegmentDto {
   index: number;
@@ -162,6 +167,9 @@ export default function DownloadPage() {
 
   // 历史下载记录
   const [history, setHistory] = useState<DownloadHistoryItem[]>([]);
+  const fullMode = useFullModeStatus();
+  const [historyQuery, setHistoryQuery] = useState("");
+  const [historyStatusFilter, setHistoryStatusFilter] = useState<"all" | "completed" | "cancelled" | "failed">("all");
   const [historyLoading, setHistoryLoading] = useState(true);
   const [clearingHistory, setClearingHistory] = useState(false);
   // 32：历史记录单条展开（同一时间只展开一条，-1 = 全部收起）
@@ -431,8 +439,24 @@ export default function DownloadPage() {
     setStarting(true);
     setError("");
     try {
+      const target = url.trim();
+      if (/^magnet:/i.test(target)) {
+        if (!fullMode) {
+          throw new Error("请先在设置中开启全量模式，再添加 magnet 链接");
+        }
+        await invoke("bt_add", { magnet: target, saveDir: null });
+        setUrl("");
+        toast({
+          id: "ldt-dl",
+          title: t("downloadAccel.start"),
+          status: "success",
+          duration: 1800,
+          isClosable: true,
+        });
+        return;
+      }
       const snap = await invoke<AccelTask>("accel_start", {
-        url: url.trim(),
+        url: target,
         fileName: null,
         saveDir: null,
         maxSegments: threads,
@@ -531,7 +555,9 @@ export default function DownloadPage() {
     setClearingHistory(true);
     try {
       await clearDownloadHistory();
+      clearSpeedStats();
       setHistory([]);
+      setExpandedHistory(-1);
       toast({ id: "ldt-dl", 
         title: t("downloadAccel.historyCleared"),
         status: "success",
@@ -923,6 +949,16 @@ export default function DownloadPage() {
     }
   };
 
+  const visibleHistory = history.filter((item) => {
+    if (historyStatusFilter !== "all" && item.status !== historyStatusFilter) return false;
+    const q = historyQuery.trim().toLowerCase();
+    if (!q) return true;
+    return [item.fileName, item.url, item.saveDir, item.protocol || "", item.proxyLabel || ""]
+      .join("\n")
+      .toLowerCase()
+      .includes(q);
+  });
+
   const historyRow = (item: DownloadHistoryItem, index: number) => {
     const expanded = expandedHistory === index;
     const badge =
@@ -965,11 +1001,25 @@ export default function DownloadPage() {
       { label: t("downloadAccel.historyDetail.finishedAt"), value: formatHistoryTime(item.finishedAt) },
       { label: t("downloadAccel.historyDetail.saveDir"), value: item.saveDir },
       { label: t("downloadAccel.historyDetail.link"), value: item.url },
+      { label: t("downloadAccel.historyDetail.protocol", { defaultValue: "协议" }), value: item.protocol || "—" },
+      { label: t("downloadAccel.historyDetail.proxy", { defaultValue: "线路" }), value: item.proxyLabel || "—" },
+      {
+        label: t("downloadAccel.historyDetail.startedAt", { defaultValue: "创建时间" }),
+        value: item.startedAt ? formatHistoryTime(item.startedAt) : "—",
+      },
+      {
+        label: t("downloadAccel.historyDetail.queueWait", { defaultValue: "排队等待" }),
+        value: item.queueWaitMs ? formatHistoryElapsed(item.queueWaitMs / 1000) : "—",
+      },
+      {
+        label: t("downloadAccel.historyDetail.resumeCount", { defaultValue: "恢复次数" }),
+        value: String(item.resumeCount || 0),
+      },
     ];
     return (
       <Box
         pt={index === 0 ? 0 : 3}
-        pb={index === history.length - 1 ? 0 : 3}
+        pb={index === visibleHistory.length - 1 ? 0 : 3}
         borderTop={index > 0 ? "1px solid" : undefined}
         borderColor={index > 0 ? dividerColor : undefined}
       >
@@ -988,16 +1038,22 @@ export default function DownloadPage() {
               <ChevronDown size={14} color={subTextColor} style={{ flexShrink: 0 }} />
             )}
             <FileCheck2 size={14} color={subTextColor} style={{ flexShrink: 0 }} />
-            <Text
-              fontSize="sm"
-              fontWeight="semibold"
-              color={textColor}
-              isTruncated
-              maxW="300px"
-              title={item.fileName}
-            >
-              {fileNameForDisplay(item.fileName, 40)}
-            </Text>
+            <VStack align="start" spacing={0} minW={0}>
+              <Text
+                fontSize="sm"
+                fontWeight="semibold"
+                color={textColor}
+                isTruncated
+                maxW="300px"
+                title={item.fileName}
+              >
+                {fileNameForDisplay(item.fileName, 40)}
+              </Text>
+              <Text fontSize="10.5px" color={subTextColor} isTruncated maxW="300px">
+                {shortSourceLabel(item.url)}
+                {item.protocol ? ` · ${item.protocol}` : ""}
+              </Text>
+            </VStack>
             {badge}
           </HStack>
           <HStack spacing={1} flexShrink={0}>
@@ -1077,6 +1133,11 @@ export default function DownloadPage() {
             <Text fontSize="sm" fontWeight="semibold" color={textColor}>
               {t("downloadAccel.historyTitle")}
             </Text>
+            {fullMode && history.length > 0 && (
+              <Text fontSize="xs" color={subTextColor}>
+                {visibleHistory.length} / {history.length}
+              </Text>
+            )}
           </HStack>
           {history.length > 0 && (
             <Button
@@ -1091,6 +1152,39 @@ export default function DownloadPage() {
             </Button>
           )}
         </HStack>
+        {fullMode && history.length > 0 && (
+          <Flex gap={2} mb={3} wrap="wrap">
+            <Input
+              size="sm"
+              h="32px"
+              flex="1"
+              minW="180px"
+              value={historyQuery}
+              onChange={(e) => {
+                setHistoryQuery(e.target.value);
+                setExpandedHistory(-1);
+              }}
+              placeholder={t("downloadAccel.historySearch", { defaultValue: "搜索文件、站点、地址或代理" })}
+              borderColor={dividerColor}
+              _focus={{ borderColor: themeColor, boxShadow: `0 0 0 1px ${themeColor}` }}
+            />
+            <CustomSelect
+              value={historyStatusFilter}
+              onChange={(value) => {
+                setHistoryStatusFilter(value as typeof historyStatusFilter);
+                setExpandedHistory(-1);
+              }}
+              options={[
+                { value: "all", label: t("downloadAccel.historyStatus.all", { defaultValue: "全部" }) },
+                { value: "completed", label: t("downloadAccel.historyStatus.completed") },
+                { value: "cancelled", label: t("downloadAccel.historyStatus.cancelled") },
+                { value: "failed", label: t("downloadAccel.historyStatus.failed") },
+              ]}
+              width="118px"
+              height="32px"
+            />
+          </Flex>
+        )}
         {historyLoading ? (
           <Text fontSize="xs" color={subTextColor}>
             {t("downloadAccel.historyLoading")}
@@ -1099,8 +1193,12 @@ export default function DownloadPage() {
           <Text fontSize="xs" color={subTextColor}>
             {t("downloadAccel.historyEmpty")}
           </Text>
+        ) : visibleHistory.length === 0 ? (
+          <Text fontSize="xs" color={subTextColor}>
+            {t("downloadAccel.historyNoMatch", { defaultValue: "没有符合筛选条件的历史记录" })}
+          </Text>
         ) : (
-          history.map((item, i) => historyRow(item, i))
+          visibleHistory.map((item, i) => historyRow(item, i))
         )}
       </VStack>
     </Panel>
@@ -1119,226 +1217,330 @@ export default function DownloadPage() {
     );
   });
 
+  const zh = speedLang === "zh";
+  const activeCount = taskList.length;
+  const runningCount = taskList.filter(
+    (task) => task.status === STATUS_DOWNLOADING || task.status === STATUS_PREPARING,
+  ).length;
+  const totalSpeed = taskList.reduce((sum, task) => sum + (task.speedBps || 0), 0);
+  const completedCount = history.filter((item) => item.status === "completed").length;
+  const pendingCount = taskList.filter((task) => task.status === STATUS_PENDING).length;
+  const successRate =
+    history.length > 0 ? Math.round((completedCount / history.length) * 100) : null;
+
   return (
-    <VStack align="stretch" spacing={5} pb={10} px={8} maxW="1200px" mx="auto">
-      <HStack align="center" minH="44px">
-        <DownloadCloud size={24} color={themeColor} />
-        <Heading size="lg" color={textColor} letterSpacing="-0.01em">
-          {t("sidebar.downloadAccelerator")}
-        </Heading>
-      </HStack>
+    <VStack
+      className={`ldt-view ldt-download-view${fullMode ? " is-fullmode" : ""}`}
+      align="stretch"
+      spacing={5}
+      pb={12}
+      px={0}
+      maxW="1280px"
+      mx="auto"
+    >
+      <section className="ldt-page-banner">
+        <div className="ldt-page-banner-copy">
+          <span className="ldt-eyebrow">TRANSFER CONTROL / V1.4</span>
+          <Heading as="h1" className="ldt-page-title" color={textColor}>
+            {t("sidebar.downloadAccelerator")}
+          </Heading>
+          <Text className="ldt-page-summary" color={subTextColor}>
+            {fullMode
+              ? zh
+                ? "全量工作台已展开：队列、并发、MCP 与磁链任务统一调度。"
+                : "Full workstation active: queue, concurrency, MCP and magnet jobs."
+              : zh
+                ? "极简传输模式：专注于链接、线程与实时进度。"
+                : "Minimal transfer mode focused on links, threads and live progress."}
+          </Text>
+        </div>
+        <div className="ldt-page-badges">
+          <span className={`ldt-mode-pill${fullMode ? " is-full" : ""}`}>
+            <span className="ldt-mode-dot" />
+            {fullMode ? "FULL STACK" : "MINIMAL"}
+          </span>
+          {fullMode && <span className="ldt-edition-pill ldt-edition-pill--hot">03 MODULES</span>}
+          <span className="ldt-edition-pill">BUILD 1.4.0</span>
+        </div>
+      </section>
 
-      {/* 下载位置：应用内统一配置，浏览器扩展交来的任务也落在这里 */}
-      <Panel>
-        <Box p={5}>
-          <HStack justify="space-between" align="center" spacing={3}>
-            <HStack spacing={2} minW={0}>
-              <FolderOpen size={15} color={themeColor} style={{ flexShrink: 0 }} />
-              <VStack align="start" spacing={0} minW={0}>
-                <Text fontSize="sm" fontWeight="semibold" color={textColor}>
-                  {t("downloadAccel.saveDirTitle")}
-                </Text>
-                <Text
-                  fontSize="xs"
-                  color={subTextColor}
-                  isTruncated
-                  title={saveDir || ""}
-                  sx={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
-                >
-                  {saveDir || t("downloadAccel.saveDirDefault")}
-                </Text>
-              </VStack>
-            </HStack>
-            <HStack spacing={2} flexShrink={0}>
-              {saveDir && (
-                <Button
-                  size="xs"
-                  variant="ghost"
-                  color={subTextColor}
-                  onClick={async () => {
-                    try {
-                      await saveSetting("accel_save_dir", null);
-                      setSaveDir(null);
-                      toast({ id: "ldt-dl",
-                        title: t("downloadAccel.saveDirReset"),
-                        status: "success",
-                        duration: 1800,
-                        isClosable: true,
-                      });
-                    } catch (e) {
-                      toast({ id: "ldt-dl",
-                        title: t("downloadAccel.saveDirSaveFailed", {
-                          defaultValue: "保存下载位置失败",
-                        }),
-                        description: explainErrorText(e),
-                        status: "error",
-                        duration: 4000,
-                        isClosable: true,
-                      });
-                    }
-                  }}
-                >
-                  {t("downloadAccel.saveDirResetBtn")}
-                </Button>
-              )}
-              <Button
-                size="xs"
-                leftIcon={<FolderOpen size={12} />}
-                bg={themeColor}
-                color={contrastText}
-                _hover={{ opacity: 0.85 }}
-                onClick={handlePickSaveDir}
-              >
-                {t("downloadAccel.saveDirChange")}
-              </Button>
-            </HStack>
-          </HStack>
-        </Box>
-      </Panel>
-
-      {/* 进度展示：弹窗（NDM 式）/ 鼠标穿透悬浮窗 / 关闭 */}
-      <Panel>
-        <Box p={5}>
-          <HStack justify="space-between" align="center" spacing={3}>
-            <HStack spacing={2} minW={0}>
-              <Layers size={15} color={themeColor} style={{ flexShrink: 0 }} />
-              <VStack align="start" spacing={0} minW={0}>
-                <Text fontSize="sm" fontWeight="semibold" color={textColor}>
-                  {t("downloadAccel.progressModeTitle")}
-                </Text>
-                <Text fontSize="xs" color={subTextColor}>
-                  {progressMode === "popup"
-                    ? t("downloadAccel.progressModePopupDesc")
-                    : t("downloadAccel.progressModeOffDesc")}
-                </Text>
-              </VStack>
-            </HStack>
-            <HStack spacing={1} flexShrink={0} bg={trackBg} borderRadius="8px" p={1}>
-              {(["popup", "off"] as const).map((m) => {
-                const selected = progressMode === m;
-                const label =
-                  m === "popup"
-                    ? t("downloadAccel.progressModePopup")
-                    : t("downloadAccel.progressModeOff");
-                return (
-                  <Box
-                    key={m}
-                    as="button"
-                    px={3}
-                    py={1.5}
-                    borderRadius="6px"
-                    fontSize="xs"
-                    fontWeight="medium"
-                    color={selected ? contrastText : subTextColor}
-                    bg={selected ? themeColor : "transparent"}
-                    transition="all 150ms ease-out"
-                    _hover={{ opacity: selected ? 0.85 : 1 }}
-                    onClick={async () => {
-                      touchedConfigRef.current.add("progressMode");
-                      const request = ++progressRequestRef.current;
-                      setProgressMode(m);
-                      try {
-                        await enqueueSettingWrite(() => invoke("accel_progress_mode_set", { mode: m }));
-                        persistedProgressModeRef.current = m;
-                        if (request !== progressRequestRef.current) return;
-                        toast({ id: "ldt-dl",  title: t("downloadAccel.progressModeSaved"), status: "success", duration: 1500, isClosable: true });
-                      } catch (e) {
-                        if (request !== progressRequestRef.current) return;
-                        setProgressMode(persistedProgressModeRef.current);
-                        toast({ id: "ldt-dl",
-                          title: t("downloadAccel.progressModeSaveFailed", {
-                            defaultValue: "保存进度展示设置失败",
-                          }),
-                          description: explainErrorText(e),
-                          status: "error",
-                          duration: 4000,
-                          isClosable: true,
-                        });
-                      }
-                    }}
-                  >
-                    {label}
-                  </Box>
-                );
-              })}
-            </HStack>
-          </HStack>
-        </Box>
-      </Panel>
-
-      <Panel>
-        <Box p={5}>
-          <HStack spacing={3}>
-            <Input
-              className="ldt-input"
-              placeholder="https://example.com/file.zip"
-              value={url}
-              onChange={(e) => setUrl(e.target.value)}
-              size="md"
-              flex={1}
-              borderColor={useColorModeValue("rgba(15,23,42,0.18)", "rgba(255,255,255,0.25)")}
-              _placeholder={{ color: subTextColor }}
-              _focus={{ borderColor: themeColor, boxShadow: `0 0 0 1px ${themeColor}` }}
-              onKeyDown={(e) => e.key === "Enter" && handleStart()}
-            />
-            <CustomSelect
-              value={String(threads)}
-              onChange={(v) => handleThreadsChange(Number(v))}
-              options={ACCEL_THREAD_OPTIONS.map((n) => ({
-                value: String(n),
-                label: n === 0 ? t("downloadAccel.threadsAuto") : t("downloadAccel.threadsCount", { count: n }),
-              }))}
-              width="150px"
-              height="42px"
-            />
-            <Button
-              className="ldt-button"
-              leftIcon={<Link2 size={15} />}
-              bg={themeColor}
-              color={contrastText}
-              _hover={{ opacity: 0.85 }}
-              _disabled={{ bg: useColorModeValue("gray.300", "whiteAlpha.200"), color: subTextColor, opacity: 1, cursor: "not-allowed" }}
-              isLoading={starting}
-              onClick={handleStart}
-              isDisabled={!url.trim()}
-              px={6}
-            >
-              {t("downloadAccel.start")}
-            </Button>
-          </HStack>
-          {error && (
-            <Text fontSize="xs" color="red.400" mt={2}>
-              {error}
-            </Text>
-          )}
-          {clipboardUrl && clipboardUrl !== url.trim() && (
-            <Flex
-              mt={3}
-              pt={3}
-              borderTop="1px solid"
-              borderColor={useColorModeValue("rgba(15,23,42,0.08)", "rgba(255,255,255,0.10)")}
-              align="center"
-              gap={3}
-            >
-              <Link2 size={13} color={subTextColor} style={{ flexShrink: 0 }} />
-              <Text fontSize="xs" color={subTextColor} flex={1} minW={0} isTruncated title={clipboardUrl}>
-                {t("downloadAccel.clipboardFound")}
-              </Text>
-              <Button
-                size="xs"
-                variant="outline"
-                borderColor={useColorModeValue("rgba(15,23,42,0.15)", "rgba(255,255,255,0.18)")}
-                onClick={() => setUrl(clipboardUrl)}
-              >
-                {t("downloadAccel.clipboardUse")}
-              </Button>
+      <div className="ldt-dashboard-grid">
+        <Panel className="ldt-command-panel">
+          <Box p={{ base: 5, md: 6 }}>
+            <Flex className="ldt-panel-heading" align="center" justify="space-between" gap={4} mb={4}>
+              <HStack spacing={3} minW={0}>
+                <span className="ldt-heading-icon">
+                  <DownloadCloud size={19} color={themeColor} />
+                </span>
+                <Box minW={0}>
+                  <Text fontWeight="700" fontSize="15px" color={textColor}>
+                    {zh ? "新建传输" : "New transfer"}
+                  </Text>
+                  <Text fontSize="11px" letterSpacing="0.12em" color={subTextColor} textTransform="uppercase">
+                    URL / MAGNET DISPATCH
+                  </Text>
+                </Box>
+              </HStack>
+              <span className="ldt-live-chip">
+                <span />
+                {runningCount > 0 ? `${runningCount} LIVE` : zh ? "待命" : "READY"}
+              </span>
             </Flex>
-          )}
-        </Box>
-      </Panel>
 
-      {taskList.length > 0 && (
-        <Panel>
+            <Box className="ldt-url-dock">
+              <HStack spacing={2.5} align="stretch" wrap={{ base: "wrap", lg: "nowrap" }}>
+                <Input
+                  className="ldt-input ldt-url-input"
+                  placeholder={
+                    fullMode
+                      ? "https://example.com/file.zip / magnet:?xt=urn:btih:…"
+                      : "https://example.com/file.zip"
+                  }
+                  value={url}
+                  onChange={(e) => setUrl(e.target.value)}
+                  size="md"
+                  flex={1}
+                  minW={{ base: "100%", lg: "280px" }}
+                  borderColor={useColorModeValue("rgba(15,23,42,0.18)", "rgba(255,255,255,0.2)")}
+                  _placeholder={{ color: subTextColor }}
+                  _focus={{ borderColor: themeColor, boxShadow: `0 0 0 2px ${themeColor}33` }}
+                  onKeyDown={(e) => e.key === "Enter" && handleStart()}
+                />
+                <CustomSelect
+                  value={String(threads)}
+                  onChange={(v) => handleThreadsChange(Number(v))}
+                  options={ACCEL_THREAD_OPTIONS.map((n) => ({
+                    value: String(n),
+                    label: n === 0 ? t("downloadAccel.threadsAuto") : t("downloadAccel.threadsCount", { count: n }),
+                  }))}
+                  width="146px"
+                  height="44px"
+                />
+                <Button
+                  className="ldt-button ldt-launch-button"
+                  leftIcon={<Link2 size={15} />}
+                  bg={themeColor}
+                  color={contrastText}
+                  _hover={{ opacity: 0.88, transform: "translateY(-1px)" }}
+                  _disabled={{
+                    bg: useColorModeValue("gray.200", "whiteAlpha.200"),
+                    color: subTextColor,
+                    opacity: 1,
+                    cursor: "not-allowed",
+                  }}
+                  isLoading={starting}
+                  onClick={handleStart}
+                  isDisabled={!url.trim()}
+                  h="44px"
+                  px={6}
+                >
+                  {t("downloadAccel.start")}
+                </Button>
+              </HStack>
+
+              {error && (
+                <Text fontSize="xs" color="red.400" mt={2}>
+                  {error}
+                </Text>
+              )}
+              {clipboardUrl && clipboardUrl !== url.trim() && (
+                <Flex
+                  mt={3}
+                  pt={3}
+                  borderTop="1px solid"
+                  borderColor={dividerColor}
+                  align="center"
+                  gap={3}
+                >
+                  <Link2 size={13} color={subTextColor} style={{ flexShrink: 0 }} />
+                  <Text fontSize="xs" color={subTextColor} flex={1} minW={0} isTruncated title={clipboardUrl}>
+                    {t("downloadAccel.clipboardFound")}
+                  </Text>
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    borderColor={dividerColor}
+                    onClick={() => setUrl(clipboardUrl)}
+                  >
+                    {t("downloadAccel.clipboardUse")}
+                  </Button>
+                </Flex>
+              )}
+            </Box>
+
+            <div className="ldt-command-config">
+              <div className="ldt-config-block">
+                <span className="ldt-config-icon">
+                  <FolderOpen size={15} color={themeColor} />
+                </span>
+                <div className="ldt-config-copy">
+                  <span>{t("downloadAccel.saveDirTitle")}</span>
+                  <strong title={saveDir || ""}>{saveDir || t("downloadAccel.saveDirDefault")}</strong>
+                </div>
+                <div className="ldt-config-actions">
+                  {saveDir && (
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      color={subTextColor}
+                      onClick={async () => {
+                        try {
+                          await saveSetting("accel_save_dir", null);
+                          setSaveDir(null);
+                          toast({
+                            id: "ldt-dl",
+                            title: t("downloadAccel.saveDirReset"),
+                            status: "success",
+                            duration: 1800,
+                            isClosable: true,
+                          });
+                        } catch (e) {
+                          toast({
+                            id: "ldt-dl",
+                            title: t("downloadAccel.saveDirSaveFailed", { defaultValue: "保存下载位置失败" }),
+                            description: explainErrorText(e),
+                            status: "error",
+                            duration: 4000,
+                            isClosable: true,
+                          });
+                        }
+                      }}
+                    >
+                      {t("downloadAccel.saveDirResetBtn")}
+                    </Button>
+                  )}
+                  <Button
+                    className="ldt-button"
+                    size="xs"
+                    leftIcon={<FolderOpen size={12} />}
+                    variant="outline"
+                    borderColor={dividerColor}
+                    color={textColor}
+                    onClick={handlePickSaveDir}
+                  >
+                    {t("downloadAccel.saveDirChange")}
+                  </Button>
+                </div>
+              </div>
+
+              <div className="ldt-config-block ldt-config-progress">
+                <span className="ldt-config-icon">
+                  <Layers size={15} color={themeColor} />
+                </span>
+                <div className="ldt-config-copy">
+                  <span>{t("downloadAccel.progressModeTitle")}</span>
+                  <strong>
+                    {progressMode === "popup"
+                      ? t("downloadAccel.progressModePopupDesc")
+                      : t("downloadAccel.progressModeOffDesc")}
+                  </strong>
+                </div>
+                <HStack spacing={1} flexShrink={0} bg={trackBg} borderRadius="7px" p={1}>
+                  {(["popup", "off"] as const).map((m) => {
+                    const selected = progressMode === m;
+                    const label =
+                      m === "popup"
+                        ? t("downloadAccel.progressModePopup")
+                        : t("downloadAccel.progressModeOff");
+                    return (
+                      <Box
+                        key={m}
+                        as="button"
+                        px={3}
+                        py={1.5}
+                        borderRadius="5px"
+                        fontSize="xs"
+                        fontWeight="600"
+                        color={selected ? contrastText : subTextColor}
+                        bg={selected ? themeColor : "transparent"}
+                        transition="all 150ms ease-out"
+                        onClick={async () => {
+                          touchedConfigRef.current.add("progressMode");
+                          const request = ++progressRequestRef.current;
+                          setProgressMode(m);
+                          try {
+                            await enqueueSettingWrite(() => invoke("accel_progress_mode_set", { mode: m }));
+                            persistedProgressModeRef.current = m;
+                            if (request !== progressRequestRef.current) return;
+                            toast({
+                              id: "ldt-dl",
+                              title: t("downloadAccel.progressModeSaved"),
+                              status: "success",
+                              duration: 1500,
+                              isClosable: true,
+                            });
+                          } catch (e) {
+                            if (request !== progressRequestRef.current) return;
+                            setProgressMode(persistedProgressModeRef.current);
+                            toast({
+                              id: "ldt-dl",
+                              title: t("downloadAccel.progressModeSaveFailed", {
+                                defaultValue: "保存进度展示设置失败",
+                              }),
+                              description: explainErrorText(e),
+                              status: "error",
+                              duration: 4000,
+                              isClosable: true,
+                            });
+                          }
+                        }}
+                      >
+                        {label}
+                      </Box>
+                    );
+                  })}
+                </HStack>
+              </div>
+            </div>
+          </Box>
+        </Panel>
+
+        <div className="ldt-telemetry-grid">
+          <div className="ldt-stat-tile ldt-stat-tile--hot">
+            <div className="ldt-stat-top">
+              <span>ACTIVE</span>
+              <Activity size={16} />
+            </div>
+            <strong>{activeCount.toString().padStart(2, "0")}</strong>
+            <small>{zh ? `运行中 ${runningCount}` : `${runningCount} running`}</small>
+          </div>
+          <div className="ldt-stat-tile">
+            <div className="ldt-stat-top">
+              <span>LIVE SPEED</span>
+              <Gauge size={16} />
+            </div>
+            <strong>{formatSpeed(totalSpeed, speedLang)}</strong>
+            <small>{zh ? "实时聚合" : "aggregate throughput"}</small>
+          </div>
+          <div className="ldt-stat-tile">
+            <div className="ldt-stat-top">
+              <span>COMPLETED</span>
+              <CheckCircle2 size={16} />
+            </div>
+            <strong>{completedCount.toString().padStart(2, "0")}</strong>
+            <small>{zh ? `历史 ${history.length} 条` : `${history.length} records`}</small>
+          </div>
+          <div className="ldt-stat-tile">
+            <div className="ldt-stat-top">
+              <span>{fullMode ? "QUEUE" : "SUCCESS"}</span>
+              {fullMode ? <ListOrdered size={16} /> : <History size={16} />}
+            </div>
+            <strong>{fullMode ? pendingCount.toString().padStart(2, "0") : successRate == null ? "--" : `${successRate}%`}</strong>
+            <small>{fullMode ? (zh ? "等待调度" : "waiting jobs") : (zh ? "历史完成率" : "history completion")}</small>
+          </div>
+        </div>
+      </div>
+
+      <div className="ldt-section-bar">
+        <div>
+          <span>ACTIVITY</span>
+          <h2>{zh ? "活动传输" : "Active transfers"}</h2>
+        </div>
+        <span className="ldt-count-badge">{taskList.length}</span>
+      </div>
+
+      {taskList.length > 0 ? (
+        <Panel className="ldt-activity-panel">
           <VStack align="stretch" spacing={0} p={4}>
             {taskList.map((task, i) => (
               <Box
@@ -1355,9 +1557,30 @@ export default function DownloadPage() {
             ))}
           </VStack>
         </Panel>
+      ) : (
+        <div className="ldt-activity-empty">
+          <span className="ldt-empty-pulse"><Activity size={18} /></span>
+          <div>
+            <strong>{zh ? "当前没有活动任务" : "No active transfers"}</strong>
+            <small>{zh ? "新的下载会实时出现在这里。" : "New downloads appear here in real time."}</small>
+          </div>
+        </div>
       )}
 
-      {historySection}
+      {fullMode && (
+        <div className="ldt-fullmode-wrap">
+          <div className="ldt-section-bar ldt-section-bar--compact">
+            <div>
+              <span>FULL MODE MATRIX</span>
+              <h2>{zh ? "全量能力矩阵" : "Full-mode matrix"}</h2>
+            </div>
+            <span className="ldt-count-badge ldt-count-badge--wide">QUEUE · BT</span>
+          </div>
+          <FullModeDownloadPanel />
+        </div>
+      )}
+
+      <div className="ldt-history-shell">{historySection}</div>
     </VStack>
   );
 }

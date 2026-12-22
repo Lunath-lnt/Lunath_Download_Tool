@@ -13,6 +13,7 @@
 pub mod auto_proxy;
 pub mod cdn;
 pub mod db;
+pub mod direct_io;
 pub mod downloader;
 pub mod events;
 pub mod logger;

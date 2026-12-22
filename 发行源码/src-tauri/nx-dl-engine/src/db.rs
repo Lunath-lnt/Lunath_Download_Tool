@@ -13,7 +13,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -58,6 +59,10 @@ struct TaskState {
     save_dir: String,
     #[serde(default)]
     file_name: String,
+    /// 浏览器扩展捕获的完整请求规格（方法、Cookie/Referer/额外头与请求体）。
+    /// 暂停/继续或重启恢复时必须原样重用，不能退回裸 GET。
+    #[serde(default)]
+    request_spec: Option<serde_json::Value>,
 }
 
 fn default_true() -> bool {
@@ -89,6 +94,21 @@ pub struct Db {
 struct DbInner {
     path: PathBuf,
     state: State,
+    /// 后台合并写盘器的唤醒/水位信号（见 [`spawn_persist_writer`]）。
+    wake: Arc<PersistWake>,
+}
+
+/// 后台写盘器的信号量：`dirty_seq` 每次内存变更递增，`flushed_seq` 为最近
+/// 一次成功落盘的序号。写盘器只在两者不等时工作，并对突发变更做合并落盘。
+struct PersistWake {
+    state: Mutex<PersistWakeState>,
+    cv: Condvar,
+}
+
+struct PersistWakeState {
+    dirty_seq: u64,
+    flushed_seq: u64,
+    failed_attempts: u64,
 }
 
 /// 进程级 Db 注册表：同一条 accel_state.json 只允许存在一个内存状态。
@@ -140,7 +160,19 @@ impl Db {
         } else {
             State::default()
         };
-        let inner = Arc::new(Mutex::new(DbInner { path, state }));
+        let wake = Arc::new(PersistWake {
+            state: Mutex::new(PersistWakeState {
+                dirty_seq: 0,
+                flushed_seq: 0,
+                failed_attempts: 0,
+            }),
+            cv: Condvar::new(),
+        });
+        let inner = Arc::new(Mutex::new(DbInner {
+            path,
+            state,
+            wake: Arc::clone(&wake),
+        }));
 
         // 双检：读取文件期间可能有别的线程先注册，保留先注册的那份。
         let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
@@ -150,6 +182,9 @@ impl Db {
             });
         }
         reg.insert(key, Arc::clone(&inner));
+        drop(reg);
+        // 仅在确认注册了本实例后才启动后台写盘线程（避免失败分支泄漏线程）。
+        spawn_persist_writer(Arc::clone(&inner), wake);
         Ok(Self { inner })
     }
 
@@ -308,12 +343,18 @@ impl Db {
         let mut db = self.lock();
         if let Some(task) = db.state.tasks.get_mut(task_id) {
             task.segments.clear();
-        } else {
-            db.state
-                .tasks
-                .insert(task_id.to_string(), TaskState::default());
+            db.persist()?;
         }
-        db.persist()
+        Ok(())
+    }
+
+    /// 彻底移除任务行（取消/完成时使用）；保留其它任务与全局 config。
+    pub async fn remove_task(&self, task_id: &str) -> Result<(), DbError> {
+        let mut db = self.lock();
+        if db.state.tasks.remove(task_id).is_some() {
+            db.persist()?;
+        }
+        Ok(())
     }
 
     pub async fn reset_segments_progress(&self, task_id: &str) -> Result<(), DbError> {
@@ -479,6 +520,51 @@ impl Db {
             .map(|t| (t.url.clone(), t.save_dir.clone(), t.file_name.clone())))
     }
 
+    /// 保存任务原始请求规格（由宿主层序列化；数据库层不解释字段，避免凭据进入日志）。
+    pub async fn set_task_request(
+        &self,
+        id: &str,
+        request_spec: serde_json::Value,
+    ) -> Result<(), DbError> {
+        let mut db = self.lock();
+        db.task_mut(id).request_spec = Some(request_spec);
+        db.persist()
+    }
+
+    /// 读取任务原始请求规格。旧库没有该字段时返回 None，由调用方安全回退到空 GET。
+    pub async fn get_task_request(
+        &self,
+        id: &str,
+    ) -> Result<Option<serde_json::Value>, DbError> {
+        let db = self.lock();
+        Ok(db
+            .state
+            .tasks
+            .get(id)
+            .and_then(|t| t.request_spec.clone()))
+    }
+
+    /// 清空历史记录时移除已完成任务及无分段行的终态残留，保留未完成任务供续传。
+    /// 返回移除的任务数。
+    pub async fn clear_completed_tasks(&self) -> Result<usize, DbError> {
+        let mut db = self.lock();
+        let before = db.state.tasks.len();
+        db.state.tasks.retain(|_, task| {
+            if task.segments.is_empty() {
+                return false;
+            }
+            task.segments.iter().any(|seg| {
+                let len = seg.end_byte.saturating_sub(seg.start_byte).saturating_add(1);
+                seg.downloaded_bytes < len
+            })
+        });
+        let removed = before.saturating_sub(db.state.tasks.len());
+        if removed > 0 {
+            db.persist()?;
+        }
+        Ok(removed)
+    }
+
     /// 列出所有含分段行且未完成的任务（供重启后扫描可续传任务）。
     /// 返回 `(task_id, url, save_dir, file_name, total_bytes, downloaded_bytes)`。
     pub async fn list_unfinished_tasks(
@@ -529,6 +615,24 @@ impl Db {
 
     // -----------------------------------------------------------------------
 
+    /// 落盘屏障：等待后台写盘器把调用时刻之前的所有内存变更原子写入磁盘。
+    /// 用于暂停/取消收尾、任务完成收尾等必须保证持久性的关键点；下载热路径
+    /// 不调用它（热路径只做非阻塞的标记）。
+    pub async fn flush_pending(&self) {
+        let wake = match self.inner.lock() {
+            Ok(g) => Arc::clone(&g.wake),
+            Err(poisoned) => Arc::clone(&poisoned.into_inner().wake),
+        };
+        let _ = tokio::task::spawn_blocking(move || {
+            let mut w = wake.state.lock().unwrap_or_else(|e| e.into_inner());
+            let target = w.dirty_seq;
+            while w.flushed_seq < target {
+                w = wake.cv.wait(w).unwrap_or_else(|e| e.into_inner());
+            }
+        })
+        .await;
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, DbInner> {
         match self.inner.lock() {
             Ok(g) => g,
@@ -542,19 +646,206 @@ impl DbInner {
         self.state.tasks.entry(task_id.to_string()).or_default()
     }
 
-    /// 原子落盘：tmp 写入 + rename 覆盖。持锁执行（文件极小，微秒级），
-    /// 保证读改写序列化、杜绝整文件级 last-writer-wins 丢更新。
+    /// 标记状态已变更并唤醒后台写盘线程（**不再在调用线程做文件 I/O**）。
+    ///
+    /// 旧实现持 Db 锁在调用线程同步执行 `std::fs::write(tmp) + ReplaceFileW`：
+    /// 在 Windows 上 ReplaceFileW 实测可被磁盘写回/杀软拖到 0.3–14 s，而调用
+    /// 方多为协调器事件循环（每次拆分 Done 都写一次），一旦卡住整条下载流即
+    /// 冻结（"突然卡死、速度骤降"）。现在调用线程只增加脏序号并 notify，
+    /// 由专用写盘线程合并突发变更后原子落盘；需要落盘屏障的收尾路径调用
+    /// [`Db::flush_pending`]。
     fn persist(&self) -> Result<(), DbError> {
-        let json = serde_json::to_vec_pretty(&self.state)?;
-        let seq = DB_PERSIST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = self
-            .path
-            .with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
-        std::fs::write(&tmp, json)?;
-        if let Err(e) = std::fs::rename(&tmp, &self.path) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e.into());
-        }
+        let mut w = self.wake.state.lock().unwrap_or_else(|e| e.into_inner());
+        w.dirty_seq = w.dirty_seq.wrapping_add(1);
+        self.wake.cv.notify_all();
         Ok(())
+    }
+}
+
+/// 启动后台写盘线程：等待脏信号 → 合并窗口（120ms 内的多次变更只落盘最新
+/// 快照）→ 序列化快照（持锁极短）→ 锁外写 tmp + 原子替换。失败按 200ms
+/// 退避重试，不丢脏标记。
+fn spawn_persist_writer(inner: Arc<Mutex<DbInner>>, wake: Arc<PersistWake>) {
+    let spawn_res = std::thread::Builder::new()
+        .name("ldt-db-writer".to_string())
+        .spawn(move || persist_writer_loop(inner, wake));
+    if let Err(e) = spawn_res {
+        crate::logger::log_info!("[db] 后台写盘线程启动失败: {e}");
+    }
+}
+
+fn persist_writer_loop(inner: Arc<Mutex<DbInner>>, wake: Arc<PersistWake>) {
+    const COALESCE_MS: u64 = 120;
+    loop {
+        {
+            let mut w = wake.state.lock().unwrap_or_else(|e| e.into_inner());
+            while w.dirty_seq == w.flushed_seq {
+                w = wake.cv.wait(w).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        std::thread::sleep(Duration::from_millis(COALESCE_MS));
+        let (seq, path, json_res) = {
+            let g = inner.lock().unwrap_or_else(|e| e.into_inner());
+            let seq = wake
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .dirty_seq;
+            (seq, g.path.clone(), serde_json::to_vec_pretty(&g.state))
+        };
+        let json = match json_res {
+            Ok(v) => v,
+            Err(e) => {
+                crate::logger::log_info!("[db] persist serialize failed: {e}");
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+        };
+        let t0 = Instant::now();
+        let len = json.len();
+        let pseq = DB_PERSIST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), pseq));
+        let res = std::fs::write(&tmp, json)
+            .map_err(DbError::Io)
+            .and_then(|_| replace_atomic(&tmp, &path).map_err(DbError::Io));
+        match res {
+            Ok(()) => {
+                let mut w = wake.state.lock().unwrap_or_else(|e| e.into_inner());
+                if seq > w.flushed_seq {
+                    w.flushed_seq = seq;
+                }
+                w.failed_attempts = 0;
+                wake.cv.notify_all();
+                let total_ms = t0.elapsed().as_millis();
+                if total_ms >= 150 {
+                    crate::logger::log_info!(
+                        "[db] persist slow (bg): total={}ms bytes={}",
+                        total_ms,
+                        len
+                    );
+                }
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                let mut w = wake.state.lock().unwrap_or_else(|e| e.into_inner());
+                w.failed_attempts += 1;
+                let n = w.failed_attempts;
+                if n <= 3 || n % 20 == 0 {
+                    crate::logger::log_info!("[db] persist failed (attempt {}): {}", n, e);
+                }
+                drop(w);
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
+}
+
+fn replace_atomic(temp: &Path, target: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        if target.exists() {
+            use std::os::windows::ffi::OsStrExt;
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn ReplaceFileW(
+                    replaced: *const u16,
+                    replacement: *const u16,
+                    backup: *const u16,
+                    flags: u32,
+                    exclude: *mut std::ffi::c_void,
+                    reserved: *mut std::ffi::c_void,
+                ) -> i32;
+            }
+            let replaced: Vec<u16> = target
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let replacement: Vec<u16> = temp
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let ok = unsafe {
+                ReplaceFileW(
+                    replaced.as_ptr(),
+                    replacement.as_ptr(),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            return Ok(());
+        }
+    }
+    std::fs::rename(temp, target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "nx-db-{name}-{}-{nanos}",
+            std::process::id()
+        ))
+    }
+
+    #[tokio::test]
+    async fn repeated_persist_overwrites_atomically_and_roundtrips_request() {
+        let dir = temp_dir("persist");
+        let db = Db::open(&dir).await.unwrap();
+        db.set_task_meta("a", "https://example.test/a", r"C:\tmp", "a.bin")
+            .await
+            .unwrap();
+        db.set_task_request("a", serde_json::json!({"dpapi": "ciphertext"}))
+            .await
+            .unwrap();
+        db.set_task_validator("a", "etag", "last-modified")
+            .await
+            .unwrap();
+        assert_eq!(
+            db.get_task_request("a").await.unwrap(),
+            Some(serde_json::json!({"dpapi": "ciphertext"}))
+        );
+        assert_eq!(
+            db.get_task_meta("a").await.unwrap().unwrap().2,
+            "a.bin".to_string()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn clear_completed_keeps_unfinished_resume_state() {
+        let dir = temp_dir("clear");
+        let db = Db::open(&dir).await.unwrap();
+        db.set_task_meta("done", "https://example.test/done", r"C:\tmp", "done.bin")
+            .await
+            .unwrap();
+        db.insert_segments("done", &[(0, 0, 99)]).await.unwrap();
+        db.flush_segments_progress("done", vec![(0, 100)])
+            .await
+            .unwrap();
+        db.set_task_meta("open", "https://example.test/open", r"C:\tmp", "open.bin")
+            .await
+            .unwrap();
+        db.insert_segments("open", &[(0, 0, 99)]).await.unwrap();
+        db.flush_segments_progress("open", vec![(0, 40)])
+            .await
+            .unwrap();
+        assert_eq!(db.clear_completed_tasks().await.unwrap(), 1);
+        assert!(db.get_task_meta("done").await.unwrap().is_none());
+        assert_eq!(db.list_unfinished_tasks().await.unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

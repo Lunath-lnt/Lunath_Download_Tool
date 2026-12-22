@@ -192,7 +192,7 @@ mod policy {
 
     /// 删除本程序写入的全部策略（保留给「卸载扩展」类操作使用）。
     #[allow(dead_code)]
-    pub fn uninstall(ext_id: &str) -> Result<(), String> {
+    pub fn uninstall(ext_id: &str, update_secret: Option<&str>) -> Result<(), String> {
         for base in POLICY_BASES {
             for root in hives() {
                 for kind in [
@@ -230,7 +230,11 @@ mod policy {
                         .flatten()
                         .filter(|(_, v)| {
                             let s = v.to_string();
-                            s.contains("127.0.0.1:") && s.ends_with("/ext/*")
+                            let token_match = update_secret.is_some_and(|token| {
+                                s.starts_with("http://127.0.0.1:")
+                                    && s.ends_with(&format!("/ext/{token}/*"))
+                            });
+                            token_match || s == "http://127.0.0.1:5212/ext/*"
                         })
                         .map(|(n, _)| n)
                         .collect();
@@ -544,13 +548,41 @@ pub fn extension_set_takeover(app: tauri::AppHandle, enabled: bool) -> Result<()
     Ok(())
 }
 
-fn current_ext_id(app: &tauri::AppHandle) -> Option<String> {
+pub(crate) fn current_ext_id(app: &tauri::AppHandle) -> Option<String> {
     ext_id_from_key(&key_path(app).ok()?)
+}
+
+/// extension-key.bin 的新格式：`dpapi:<hex>`（当前用户 DPAPI 密文）。
+/// 旧版明文 RSAPRIVATEBLOB 继续可读，并在下次加载时迁移为密文。
+const KEY_FILE_PREFIX: &str = "dpapi:";
+
+fn is_protected_key_file(raw: &[u8]) -> bool {
+    std::str::from_utf8(raw)
+        .ok()
+        .is_some_and(|text| text.trim_start().starts_with(KEY_FILE_PREFIX))
+}
+
+fn decode_key_file(raw: &[u8]) -> Result<Vec<u8>, String> {
+    if let Ok(text) = std::str::from_utf8(raw) {
+        if let Some(hex) = text.trim().strip_prefix(KEY_FILE_PREFIX) {
+            return crate::proxy_manager::unprotect_secret_bytes_hex(hex);
+        }
+    }
+    if raw.is_empty() {
+        return Err("扩展密钥文件为空".into());
+    }
+    Ok(raw.to_vec())
+}
+
+fn encode_key_file(private_blob: &[u8]) -> Result<Vec<u8>, String> {
+    let hex = crate::proxy_manager::protect_secret_bytes_hex(private_blob)?;
+    Ok(format!("{KEY_FILE_PREFIX}{hex}").into_bytes())
 }
 
 /// 从本机私钥文件算出扩展 ID（ID 由公钥派生，装机后不变）。
 fn ext_id_from_key(key_file: &std::path::Path) -> Option<String> {
-    let blob = std::fs::read(key_file).ok()?;
+    let raw = std::fs::read(key_file).ok()?;
+    let blob = decode_key_file(&raw).ok()?;
     let spki = extension_pack::spki_from_private_blob(&blob).ok()?;
     Some(extension_pack::extension_id(&spki))
 }
@@ -573,7 +605,8 @@ pub fn cleanup_for_uninstall() -> usize {
         };
         let ext_id = ext_id_from_key(&data.join("extension-key.bin"));
         if let Some(id) = ext_id.as_deref() {
-            let _ = policy::uninstall(id);
+            let token = crate::bridge_server::read_stored_token(&data.join("bridge-token.txt"));
+            let _ = policy::uninstall(id, token.as_deref());
         }
         policy::unregister_external_by_crx_dir(
             &data.join("extension"),
@@ -611,15 +644,79 @@ fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     }
     let tmp = path.with_extension("tmp-write");
     retry_io(|| std::fs::write(&tmp, bytes))?;
-    retry_io(|| std::fs::rename(&tmp, path))
+    let result = retry_io(|| {
+        #[cfg(windows)]
+        {
+            if path.exists() {
+                use std::os::windows::ffi::OsStrExt;
+                #[link(name = "kernel32")]
+                extern "system" {
+                    fn ReplaceFileW(
+                        replaced: *const u16,
+                        replacement: *const u16,
+                        backup: *const u16,
+                        flags: u32,
+                        exclude: *mut std::ffi::c_void,
+                        reserved: *mut std::ffi::c_void,
+                    ) -> i32;
+                }
+                let replaced: Vec<u16> = path
+                    .as_os_str()
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let replacement: Vec<u16> = tmp
+                    .as_os_str()
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let ok = unsafe {
+                    ReplaceFileW(
+                        replaced.as_ptr(),
+                        replacement.as_ptr(),
+                        std::ptr::null(),
+                        0,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    )
+                };
+                if ok == 0 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            } else {
+                std::fs::rename(&tmp, path)
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            std::fs::rename(&tmp, path)
+        }
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 fn load_or_create_key(app: &tauri::AppHandle) -> Result<Vec<u8>, String> {
     let file = key_path(app)?;
-    if let Ok(blob) = std::fs::read(&file) {
-        if !blob.is_empty() {
+    match std::fs::read(&file) {
+        Ok(raw) if !raw.is_empty() => {
+            let blob = decode_key_file(&raw)
+                .map_err(|e| format!("读取扩展密钥失败（不会自动更换扩展 ID）：{e}"))?;
+            if !is_protected_key_file(&raw) {
+                // 旧版明文私钥：迁移为 DPAPI 密文。迁移失败不影响本次使用。
+                if let Ok(protected) = encode_key_file(&blob) {
+                    let _ = write_atomic(&file, &protected);
+                }
+            }
             return Ok(blob);
         }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("读取扩展密钥失败：{e}")),
     }
     #[cfg(windows)]
     {
@@ -627,7 +724,9 @@ fn load_or_create_key(app: &tauri::AppHandle) -> Result<Vec<u8>, String> {
         for _ in 0..3 {
             match extension_pack::cng_generate() {
                 Ok(key) => {
-                    retry_io(|| std::fs::write(&file, &key.private_blob))
+                    let protected = encode_key_file(&key.private_blob)
+                        .map_err(|e| format!("加密扩展密钥失败：{e}"))?;
+                    retry_io(|| write_atomic(&file, &protected))
                         .map_err(|e| format!("保存扩展密钥失败：{e}"))?;
                     return Ok(key.private_blob);
                 }
@@ -642,12 +741,12 @@ fn load_or_create_key(app: &tauri::AppHandle) -> Result<Vec<u8>, String> {
     }
 }
 
-fn update_xml_text(ext_id: &str, port: u16) -> String {
+fn update_xml_text(ext_id: &str, port: u16, update_secret: &str) -> String {
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <gupdate xmlns=\"http://www.google.com/update2/response\" protocol=\"2.0\">\n\
          \x20 <app appid=\"{ext_id}\">\n\
-         \x20   <updatecheck codebase=\"http://127.0.0.1:{port}/ext/extension.crx\" version=\"{ver}\"/>\n\
+         \x20   <updatecheck codebase=\"http://127.0.0.1:{port}/ext/{update_secret}/extension.crx\" version=\"{ver}\"/>\n\
          \x20 </app>\n\
          </gupdate>\n",
         ver = extension_pack::EXT_VERSION_NUMERIC
@@ -670,7 +769,8 @@ fn expected_crx(app: &tauri::AppHandle) -> Result<(String, Vec<u8>, Vec<u8>), St
         let spki = extension_pack::spki_from_private_blob(&private_blob)
             .map_err(|e| format!("解析扩展公钥失败：{e}"))?;
         let ext_id = extension_pack::extension_id(&spki);
-        let zip = extension_pack::build_zip(extension_pack::EXT_FILES);
+        let token = crate::bridge_server::extension_bridge_token(app)?;
+        let zip = extension_pack::build_chromium_zip(&token, crate::bridge_server::current_port());
         let crx = extension_pack::build_crx(&zip, &spki, &private_blob, &ext_id)?;
         let out = (ext_id, crx, private_blob);
         *g = Some(out.clone());
@@ -739,7 +839,9 @@ fn install_blocking(app: &tauri::AppHandle) -> Result<ExtensionInstallResult, St
         .map_err(|_| "扩展安装锁异常".to_string())?;
     let data = work_dir(app)?;
     let ext_dir = extension_pack::extension_dir(&data);
-    retry_io(|| extension_pack::extract_files(&ext_dir))
+    let token = crate::bridge_server::extension_bridge_token(app)?;
+    let port = crate::bridge_server::current_port();
+    retry_io(|| extension_pack::extract_files(&ext_dir, &token, port))
         .map_err(|e| format!("释放扩展文件失败：{e}"))?;
 
     let (ext_id, crx, _private_blob) = expected_crx(app)?;
@@ -758,8 +860,8 @@ fn install_blocking(app: &tauri::AppHandle) -> Result<ExtensionInstallResult, St
         crx_written = true;
     }
 
-    let port = crate::bridge_server::current_port();
-    let xml = update_xml_text(&ext_id, port);
+    let update_secret = crate::bridge_server::extension_bridge_token(app)?;
+    let xml = update_xml_text(&ext_id, port, &update_secret);
     let xml_file = ext_out.join("update.xml");
     if std::fs::read_to_string(&xml_file).ok().as_deref() != Some(xml.as_str()) {
         write_atomic(&xml_file, xml.as_bytes()).map_err(|e| format!("写入更新清单失败：{e}"))?;
@@ -778,7 +880,7 @@ fn install_blocking(app: &tauri::AppHandle) -> Result<ExtensionInstallResult, St
     if !registry_ok {
         warnings.push("未能写入浏览器外部扩展注册表（可能被安全软件拦截）".to_string());
     }
-    let update_url = format!("http://127.0.0.1:{port}/ext/update.xml");
+    let update_url = format!("http://127.0.0.1:{port}/ext/{update_secret}/update.xml");
     let policy_ok = match policy::install(&ext_id, &update_url) {
         Ok(_) => policy::has_id(&ext_id),
         Err(e) => {
@@ -797,7 +899,8 @@ fn install_blocking(app: &tauri::AppHandle) -> Result<ExtensionInstallResult, St
     let ok = registry_ok && ext_dir.join("manifest.json").is_file() && crx_file.is_file();
     // v1.2.0：自动安装检测。安装后本地核验不通过就整体回滚，不留半装状态。
     if !ok {
-        let _ = policy::uninstall(&ext_id);
+        let update_secret = crate::bridge_server::extension_bridge_token(app).ok();
+        let _ = policy::uninstall(&ext_id, update_secret.as_deref());
         policy::unregister_external(&ext_id);
         let _ = std::fs::remove_dir_all(&ext_dir);
         let _ = std::fs::remove_file(&crx_file);
@@ -891,11 +994,9 @@ fn verify_blocking(app: &tauri::AppHandle) -> Result<ExtensionVerifyReport, Stri
     let xml_file = data.join("extension").join("update.xml");
     let mut checks = Vec::new();
 
-    let files_ok = extension_pack::EXT_FILES.iter().all(|(rel, bytes)| {
-        std::fs::read(ext_dir.join(rel))
-            .map(|have| have == *bytes)
-            .unwrap_or(false)
-    });
+    let token = crate::bridge_server::extension_bridge_token(app)?;
+    let port = crate::bridge_server::current_port();
+    let files_ok = extension_pack::chromium_files_ok(&ext_dir, &token, port);
     checks.push(ExtensionCheck {
         name: "扩展文件".into(),
         ok: files_ok,
@@ -1046,7 +1147,9 @@ pub fn manual_install_dir(_app: &tauri::AppHandle) -> Result<std::path::PathBuf,
 pub async fn extension_prepare_manual(app: tauri::AppHandle) -> Result<ManualInstallResult, String> {
     tauri::async_runtime::spawn_blocking(move || -> Result<ManualInstallResult, String> {
         let dir = manual_install_dir(&app)?;
-        retry_io(|| extension_pack::extract_files(&dir))
+        let token = crate::bridge_server::extension_bridge_token(&app)?;
+        let port = crate::bridge_server::current_port();
+        retry_io(|| extension_pack::extract_files(&dir, &token, port))
             .map_err(|e| format!("释放扩展文件失败：{e}"))?;
         if !dir.join("manifest.json").is_file() {
             return Err(format!("扩展目录不完整：{}", dir.display()));
@@ -1068,6 +1171,36 @@ pub async fn extension_prepare_manual(app: tauri::AppHandle) -> Result<ManualIns
     .map_err(|e| format!("准备手动安装目录失败：{e}"))?
 }
 
+/// Firefox 手动加载目录。Firefox 的临时扩展不读取 Chromium 外部扩展注册表，
+/// 因此这里释放 Firefox 清单与本机令牌，用户在 about:debugging 中载入 manifest.json。
+#[tauri::command]
+pub async fn extension_prepare_firefox(
+    app: tauri::AppHandle,
+) -> Result<ManualInstallResult, String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<ManualInstallResult, String> {
+        let exe = std::env::current_exe().map_err(|e| format!("拿不到程序目录：{e}"))?;
+        let exe_dir = exe.parent().ok_or_else(|| "拿不到程序目录".to_string())?;
+        let dir = exe_dir
+            .join("手动安装扩展")
+            .join(format!("Lunath-Extension_{}_Firefox", extension_pack::EXT_VERSION));
+        let token = crate::bridge_server::extension_bridge_token(&app)?;
+        let port = crate::bridge_server::current_port();
+        retry_io(|| extension_pack::extract_firefox_files(&dir, &token, port))
+            .map_err(|e| format!("释放 Firefox 扩展文件失败：{e}"))?;
+        if !dir.join("manifest.json").is_file() {
+            return Err(format!("Firefox 扩展目录不完整：{}", dir.display()));
+        }
+        Ok(ManualInstallResult {
+            ok: true,
+            dir: dir.to_string_lossy().to_string(),
+            browser: "Firefox".into(),
+            message: "Firefox 扩展已准备到深层目录（含本机连接令牌）。打开 about:debugging#/runtime/this-firefox，临时载入 manifest.json。".into(),
+        })
+    })
+    .await
+    .map_err(|e| format!("准备 Firefox 扩展失败：{e}"))?
+}
+
 pub fn policy_ready(app: &tauri::AppHandle) -> bool {
     let Some(id) = current_ext_id(app) else {
         return false;
@@ -1078,8 +1211,36 @@ pub fn policy_ready(app: &tauri::AppHandle) -> bool {
     };
     let crx = data.join("extension").join("extension.crx");
     let ext_dir = extension_pack::extension_dir(&data);
-    let files_ok = extension_pack::EXT_FILES
-        .iter()
-        .all(|(rel, bytes)| std::fs::read(ext_dir.join(rel)).map(|h| h == *bytes).unwrap_or(false));
+    let Ok(token) = crate::bridge_server::extension_bridge_token(app) else {
+        return false;
+    };
+    let files_ok = extension_pack::chromium_files_ok(
+        &ext_dir,
+        &token,
+        crate::bridge_server::current_port(),
+    );
     files_ok && policy::external_ok(&id, &crx, extension_pack::EXT_VERSION_NUMERIC)
+}
+
+#[cfg(test)]
+mod key_file_tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn protected_key_file_roundtrips_and_legacy_plaintext_stays_readable() {
+        let blob: Vec<u8> = (0u8..=255).collect();
+        let encoded = encode_key_file(&blob).unwrap();
+        assert!(is_protected_key_file(&encoded));
+        assert_ne!(encoded, blob, "the private blob must not be stored in plaintext");
+        assert!(std::str::from_utf8(&encoded)
+            .unwrap()
+            .trim_start()
+            .starts_with(KEY_FILE_PREFIX));
+        assert_eq!(decode_key_file(&encoded).unwrap(), blob);
+
+        // 旧版直接保存的明文 RSAPRIVATEBLOB 仍按原样读取，由调用方迁移。
+        assert!(!is_protected_key_file(&blob));
+        assert_eq!(decode_key_file(&blob).unwrap(), blob);
+    }
 }

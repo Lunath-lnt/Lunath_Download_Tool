@@ -15,16 +15,33 @@ import {
 } from "@chakra-ui/react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { ExternalLink, Puzzle, RotateCcw, ShieldCheck } from "lucide-react";
-import { openUrl } from "@tauri-apps/plugin-opener";
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  Check,
+  Code2,
+  Copy,
+  DownloadCloud,
+  ExternalLink,
+  Flame,
+  KeyRound,
+  Network,
+  Palette,
+  Puzzle,
+  Rocket,
+  RotateCcw,
+  ShieldCheck,
+  Sparkles,
+} from "lucide-react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { useLocation } from "react-router-dom";
 import { Panel } from "@/components/ui/panel";
 import { CustomSelect } from "@/components/special/custom-select";
+import { FullModeSettings, ProxySettings } from "@/components/settings/full-mode-settings";
 import { loadSetting, saveSetting } from "@/lib/settings-persist";
 import { useThemeMode } from "@/contexts/theme-mode-context";
 import { useThemeColor } from "@/contexts/theme-color-context";
 import { explainErrorText } from "@/lib/error-explain";
+import { notifyFullMode } from "@/lib/full-mode";
 import {
   fromBps,
   loadSpeedLimit,
@@ -35,10 +52,12 @@ import {
 
 /** 退出行为：close = 直接退出；tray = 最小化到托盘；ask = 每次询问 */
 type ExitBehavior = "close" | "tray" | "ask";
+type SettingsTab = "startup" | "download" | "proxy" | "extension" | "system" | "fullmode";
 
 /** 微软 Edge 加载项商店页（审核已通过，v1.3.0 起为唯一推荐安装方式）。 */
 const EXTENSION_STORE_URL =
   "https://microsoftedge.microsoft.com/addons/detail/lunath_download_expand/cbmdmclfflfoljmgbplpgmlflhhppmon";
+const GITCODE_URL = "https://gitcode.com/Lunath/Lunath_Download_Tool";
 
 /**
  * 设置页。
@@ -51,6 +70,20 @@ const EXTENSION_STORE_URL =
  * 5. 语言与外观（界面语言 + 深色模式）
  */
 export default function SettingsPage() {
+  const location = useLocation();
+  // 外壳保活三页后，本页只在「hash 变化」时重渲染：仅因路径切换（/settings ↔ / ↔ /about）
+  // 导致 location 对象变化时，memo 直接跳过整页几千节点的重渲染（实测这是快速切页
+  // 40–50ms 长帧的来源）。
+  return <SettingsPageInner routeHash={location.hash} routePath={location.pathname} />;
+}
+
+const SettingsPageInner = memo(function SettingsPageInner({
+  routeHash,
+  routePath,
+}: {
+  routeHash: string;
+  routePath: string;
+}) {
   const { t } = useTranslation();
   // 设置页所有提示共用同一个 toast id：Chakra 默认会把同 id 的提示叠成
   // 一列（截图里「已保存退出方式」叠了七层）。这里先 update 再 create，
@@ -76,6 +109,8 @@ export default function SettingsPage() {
   const [keepOpen, setKeepOpen] = useState(true);
   // 站点学习：按域名记住连接数上限/正面起步规模；关闭后不学也不用（旧数据保留）
   const [siteLearning, setSiteLearning] = useState(true);
+  const [fullMode, setFullMode] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>("startup");
   const [lang, setLang] = useState<"zh" | "en">("zh");
   const [busy, setBusy] = useState(false);
   // 全局限速（NDM 式）：对所有并发任务生效。v1.3.0 起为「任意数值 + 单位」。
@@ -118,6 +153,9 @@ export default function SettingsPage() {
   // 浏览器扩展：安装与启用拆成两个独立动作
   const [extInstalling, setExtInstalling] = useState(false);
   const [extVerifying, setExtVerifying] = useState(false);
+  const [firefoxBusy, setFirefoxBusy] = useState(false);
+  const [firefoxDir, setFirefoxDir] = useState("");
+  const [pairingCopied, setPairingCopied] = useState(false);
   // 图文教程弹层（设置页按钮展开，不常驻）
   const [extResult, setExtResult] = useState<{
     ok: boolean;
@@ -154,12 +192,13 @@ export default function SettingsPage() {
   const exitSaveRef = useRef<ExitBehavior | null>(null);
   const persistedKeepOpenRef = useRef(true);
   const persistedSiteLearningRef = useRef(true);
+  const persistedFullModeRef = useRef(false);
   const [settingsReady, setSettingsReady] = useState(false);
 
   useEffect(() => {
     (async () => {
       try {
-        const [a, s, k, l, eb, d, sl] = await Promise.all([
+        const [a, s, k, l, eb, d, sl, fm] = await Promise.all([
           invoke<boolean>("get_autostart"),
           invoke<boolean>("get_autostart_silent"),
           invoke<boolean>("get_keep_open_after_download"),
@@ -168,10 +207,15 @@ export default function SettingsPage() {
           invoke<string>("get_exit_behavior").catch(() => "close"),
           invoke<number>("get_autostart_delay").catch(() => 0),
           invoke<boolean>("get_site_learning").catch(() => true),
+          invoke<boolean>("get_full_mode").catch(() => false),
         ]);
         if (!touchedSettingsRef.current.has("siteLearning")) {
           persistedSiteLearningRef.current = sl;
           setSiteLearning(sl);
+        }
+        if (!touchedSettingsRef.current.has("fullMode")) {
+          persistedFullModeRef.current = fm;
+          setFullMode(fm);
         }
         if (!touchedSettingsRef.current.has("autostart")) {
           setAutostart(a);
@@ -207,6 +251,17 @@ export default function SettingsPage() {
       }
     })();
   }, []);
+
+  useEffect(() => {
+    const hash = routeHash.replace(/^#/, "");
+    if (hash === "fullmode-mcp" && fullMode) setSettingsTab("fullmode");
+    else if (hash === "settings-proxy") setSettingsTab("proxy");
+    else if (hash === "settings-extension") setSettingsTab("extension");
+  }, [fullMode, routeHash]);
+
+  useEffect(() => {
+    if (!fullMode && settingsTab === "fullmode") setSettingsTab("download");
+  }, [fullMode, settingsTab]);
 
   /** 开机自启：开关变化时重写注册表，并同步保存静默/错峰选项 */
   const applyAutostart = useCallback(
@@ -282,6 +337,42 @@ export default function SettingsPage() {
       }
     },
     [toast]
+  );
+
+  const applyFullMode = useCallback(
+    async (enable: boolean) => {
+      touchedSettingsRef.current.add("fullMode");
+      const request = (settingRequestsRef.current.fullMode ?? 0) + 1;
+      settingRequestsRef.current.fullMode = request;
+      setFullMode(enable);
+      notifyFullMode(enable);
+      try {
+        await invoke("set_full_mode", { enabled: enable });
+        persistedFullModeRef.current = enable;
+        if (request !== settingRequestsRef.current.fullMode) return;
+        toast({
+          id: "ldt-settings",
+          containerStyle: { maxW: "380px" },
+          title: enable ? "全量模式已开启" : "已切换为极简模式",
+          status: "success",
+          duration: 1800,
+          isClosable: true,
+        });
+      } catch (e) {
+        if (request !== settingRequestsRef.current.fullMode) return;
+        setFullMode(persistedFullModeRef.current);
+        notifyFullMode(persistedFullModeRef.current);
+        toast({
+          id: "ldt-settings",
+          containerStyle: { maxW: "380px" },
+          title: explainErrorText(e),
+          status: "error",
+          duration: 3500,
+          isClosable: true,
+        });
+      }
+    },
+    [toast],
   );
 
   useEffect(() => {
@@ -619,6 +710,64 @@ export default function SettingsPage() {
     [t, toast],
   );
 
+  const copyManualExtensionToken = useCallback(async () => {
+    try {
+      const token = await invoke<string>("bridge_extension_token");
+      const { writeText } = await import("@tauri-apps/plugin-clipboard-manager");
+      await writeText(token);
+      setPairingCopied(true);
+      window.setTimeout(() => setPairingCopied(false), 1600);
+      toast({
+        id: "ldt-settings",
+        title: lang === "zh" ? "手动扩展令牌已复制" : "Manual extension token copied",
+        status: "success",
+        duration: 1800,
+        isClosable: true,
+        containerStyle: { maxW: "380px" },
+      });
+    } catch (e) {
+      toast({
+        id: "ldt-settings",
+        title: explainErrorText(e),
+        status: "error",
+        duration: 3000,
+        isClosable: true,
+        containerStyle: { maxW: "380px" },
+      });
+    }
+  }, [lang, toast]);
+
+  const prepareFirefoxExtension = useCallback(async () => {
+    setFirefoxBusy(true);
+    try {
+      const res = await invoke<{ ok: boolean; dir: string; message: string }>(
+        "extension_prepare_firefox",
+      );
+      setFirefoxDir(res.dir);
+      const { writeText } = await import("@tauri-apps/plugin-clipboard-manager");
+      await writeText(res.dir);
+      toast({
+        id: "ldt-settings",
+        title: lang === "zh" ? "Firefox 扩展目录已生成并复制路径" : "Firefox extension directory copied",
+        status: "success",
+        duration: 2200,
+        isClosable: true,
+        containerStyle: { maxW: "380px" },
+      });
+    } catch (e) {
+      toast({
+        id: "ldt-settings",
+        title: explainErrorText(e),
+        status: "error",
+        duration: 3200,
+        isClosable: true,
+        containerStyle: { maxW: "380px" },
+      });
+    } finally {
+      setFirefoxBusy(false);
+    }
+  }, [lang, toast]);
+
   const Row = ({
     title,
     desc,
@@ -666,6 +815,22 @@ export default function SettingsPage() {
     { id: "ask", labelKey: "settings.exitBehaviorAsk" },
   ];
 
+  const settingsTabs: Array<{
+    id: SettingsTab;
+    label: string;
+    en: string;
+    icon: typeof Rocket;
+  }> = [
+    { id: "startup", label: lang === "zh" ? "启动" : "Startup", en: "STARTUP", icon: Rocket },
+    { id: "download", label: lang === "zh" ? "下载" : "Download", en: "DOWNLOAD", icon: DownloadCloud },
+    { id: "proxy", label: lang === "zh" ? "代理" : "Proxy", en: "PROXY", icon: Network },
+    { id: "extension", label: lang === "zh" ? "扩展" : "Extensions", en: "EXTENSIONS", icon: Puzzle },
+    { id: "system", label: lang === "zh" ? "系统与外观" : "System", en: "SYSTEM", icon: Palette },
+    ...(fullMode
+      ? [{ id: "fullmode" as const, label: lang === "zh" ? "全量引擎" : "Full mode", en: "FULL STACK", icon: Sparkles }]
+      : []),
+  ];
+
   const copyBtnStyle = (selected: boolean) => ({
     className: "ldt-button",
     size: "sm" as const,
@@ -677,16 +842,82 @@ export default function SettingsPage() {
 
   return (
     <>
-      <VStack align="stretch" spacing={5} maxW="820px" mx="auto">
-        <Box>
-          <Text fontSize="22px" fontWeight="600" color={textColor} letterSpacing="-0.01em">
-            {t("settings.title")}
-          </Text>
-          <Text fontSize="12.5px" color={subTextColor} mt={1}>
-            {t("settings.subtitle")}
-          </Text>
-        </Box>
+      <div className={`ldt-view ldt-settings-page${fullMode ? " is-fullmode" : ""}`}>
+        <section className="ldt-page-banner ldt-settings-banner">
+          <div className="ldt-page-banner-copy">
+            <span className="ldt-eyebrow">SYSTEM CONFIG / V1.4</span>
+            <Text as="h1" fontSize={{ base: "25px", md: "30px" }} fontWeight="750" color={textColor} letterSpacing="0" lineHeight="1.15">
+              {t("settings.title")}
+            </Text>
+            <Text fontSize="12.5px" color={subTextColor} mt={1.5}>
+              {t("settings.subtitle")}
+            </Text>
+          </div>
+          <div className="ldt-settings-quick-controls">
+            <div className={`ldt-setting-master${fullMode ? " is-on" : ""}`}>
+              <div>
+                <span>FULL MODE</span>
+                <strong>{fullMode ? "全量模式 · 3 模块在线" : "极简模式运行中"}</strong>
+              </div>
+              <Switch
+                colorScheme="blue"
+                isChecked={fullMode}
+                isDisabled={busy}
+                onChange={(event) => void applyFullMode(event.target.checked)}
+                aria-label="full mode"
+              />
+            </div>
+            <div className="ldt-setting-master">
+              <div>
+                <span>APPEARANCE</span>
+                <strong>主题模式</strong>
+              </div>
+              <CustomSelect
+                value={themeMode}
+                onChange={(value) =>
+                  setThemeMode(value as "system" | "light" | "dark")
+                }
+                options={[
+                  { value: "system", label: lang === "zh" ? "跟随系统" : "System" },
+                  { value: "light", label: lang === "zh" ? "浅色" : "Light" },
+                  { value: "dark", label: lang === "zh" ? "深色" : "Dark" },
+                ]}
+                width="118px"
+                height="34px"
+              />
+            </div>
+          </div>
+        </section>
 
+        <div className="ldt-settings-tabs" role="tablist" aria-label={lang === "zh" ? "设置分区" : "Settings sections"}>
+          {settingsTabs.map((tab) => {
+            const Icon = tab.icon;
+            const active = settingsTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                className={`ldt-settings-tab${active ? " is-active" : ""}${tab.id === "fullmode" ? " is-fullmode" : ""}`}
+                onClick={() => {
+                  setSettingsTab(tab.id);
+                  if (routeHash) window.history.replaceState(null, "", routePath);
+                }}
+              >
+                <span className="ldt-settings-tab-icon"><Icon size={16} strokeWidth={1.9} /></span>
+                <span className="ldt-settings-tab-copy">
+                  <strong>{tab.label}</strong>
+                  <small>{tab.en}</small>
+                </span>
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="ldt-settings-tab-body">
+        {settingsTab === "startup" && (
+        <>
         {/* 启动 */}
         <Panel px={5} py={1}>
           <Box pt={4} pb={1}>
@@ -784,7 +1015,11 @@ export default function SettingsPage() {
             </Box>
           </Box>
         </Panel>
+        </>
+        )}
 
+        {settingsTab === "download" && (
+        <>
         {/* 下载 */}
         <Panel px={5} py={1}>
           <Box pt={4} pb={1}>
@@ -951,7 +1186,14 @@ export default function SettingsPage() {
             </Flex>
           </Box>
         </Panel>
+        </>
+        )}
 
+        {settingsTab === "proxy" && <ProxySettings />}
+        {fullMode && settingsTab === "fullmode" && <FullModeSettings />}
+
+        {settingsTab === "system" && (
+        <>
         {/* 退出与托盘 */}
         <Panel px={5} py={1}>
           <Box pt={4} pb={1}>
@@ -1000,7 +1242,11 @@ export default function SettingsPage() {
             )}
           </Box>
         </Panel>
+        </>
+        )}
 
+        {settingsTab === "extension" && (
+        <>
         {/* 浏览器扩展 */}
         <Panel px={5} py={1}>
           <Box pt={5} pb={4}>
@@ -1048,7 +1294,7 @@ export default function SettingsPage() {
                 leftIcon={<ExternalLink size={14} />}
                 onClick={async () => {
                   try {
-                    await openUrl(EXTENSION_STORE_URL);
+                    await invoke("open_external_url", { url: EXTENSION_STORE_URL });
                     return;
                   } catch (e) {
                     console.error("打开扩展商店失败:", e);
@@ -1204,8 +1450,66 @@ export default function SettingsPage() {
               </Button>
             </Flex>
           </Box>
+          <Box borderTop="1px solid" borderColor={divider} py={4} className="ldt-extension-unified">
+            <Flex align="center" justify="space-between" gap={5} wrap="wrap">
+              <Box minW={0}>
+                <HStack spacing={2} mb={1}>
+                  <Flame size={14} color={warnColor} />
+                  <Text fontSize="13.5px" fontWeight="600" color={textColor}>
+                    {lang === "zh" ? "Firefox 扩展与手动令牌" : "Firefox extension & manual token"}
+                  </Text>
+                </HStack>
+                <Text fontSize="12px" color={subTextColor} lineHeight="1.55">
+                  {lang === "zh"
+                    ? "极简模式与全量模式统一提供：生成带本机令牌的 Firefox 临时扩展目录，或复制手动安装所需令牌。"
+                    : "Available in both modes: generate a tokenized Firefox temporary extension folder or copy the manual-install token."}
+                </Text>
+              </Box>
+              <HStack spacing={2} flexShrink={0} wrap="wrap">
+                <Button
+                  className="ldt-button"
+                  size="sm"
+                  variant="outline"
+                  borderColor={divider}
+                  color={subTextColor}
+                  leftIcon={pairingCopied ? <Check size={14} /> : <KeyRound size={14} />}
+                  onClick={() => void copyManualExtensionToken()}
+                >
+                  {lang === "zh" ? "复制手动扩展令牌" : "Copy manual token"}
+                </Button>
+                <Button
+                  className="ldt-button"
+                  size="sm"
+                  colorScheme="orange"
+                  leftIcon={<Flame size={14} />}
+                  isLoading={firefoxBusy}
+                  onClick={() => void prepareFirefoxExtension()}
+                >
+                  {lang === "zh" ? "准备 Firefox 扩展" : "Prepare Firefox"}
+                </Button>
+              </HStack>
+            </Flex>
+            {firefoxDir && (
+              <Input
+                className="ldt-input"
+                mt={3}
+                size="sm"
+                readOnly
+                value={firefoxDir}
+                bg={useColorModeValue("gray.50", "whiteAlpha.100")}
+                borderColor={divider}
+                color={textColor}
+                fontSize="11.5px"
+                title={firefoxDir}
+              />
+            )}
+          </Box>
         </Panel>
+        </>
+        )}
 
+        {settingsTab === "system" && (
+        <>
         {/* 功能自检 */}
         <Panel px={5} py={1}>
           <Box pt={4} pb={1}>
@@ -1285,17 +1589,86 @@ export default function SettingsPage() {
             </HStack>
           </Box>
           <Box borderTop="1px solid" borderColor={divider}>
+            <Flex className="ldt-row" align="center" justify="space-between" gap={6} py={4}>
+              <Box minW={0}>
+                <Text fontSize="13.5px" fontWeight="500" color={textColor} mb={1}>
+                  {t("settings.themeMode")}
+                </Text>
+                <Text fontSize="12px" color={subTextColor} lineHeight="1.55">
+                  {t("settings.themeModeDesc")}
+                </Text>
+              </Box>
+              <CustomSelect
+                value={themeMode}
+                onChange={(value) =>
+                  setThemeMode(value as "system" | "light" | "dark")
+                }
+                options={[
+                  { value: "system", label: lang === "zh" ? "跟随系统" : "System" },
+                  { value: "light", label: lang === "zh" ? "浅色" : "Light" },
+                  { value: "dark", label: lang === "zh" ? "深色" : "Dark" },
+                ]}
+                width="144px"
+                height="36px"
+              />
+            </Flex>
+          </Box>
+          <Box borderTop="1px solid" borderColor={divider}>
             <Row
-              title={t("settings.themeMode")}
-              desc={t("settings.themeModeDesc")}
-              checked={themeMode === "dark"}
-              onChange={(v) => setThemeMode(v ? "dark" : "light")}
+              title={lang === "zh" ? "全量模式" : "Full mode"}
+              desc={
+                lang === "zh"
+                  ? "默认关闭；开启后显示下载队列、MCP 与 BitTorrent 等高级功能。代理与 Firefox 扩展两种模式均可用。"
+                  : "Off by default. Enables queue management, MCP and BitTorrent. Proxy and Firefox extension are available in both modes."
+              }
+              checked={fullMode}
+              onChange={(value) => void applyFullMode(value)}
             />
           </Box>
+          <Box borderTop="1px solid" borderColor={divider} py={4}>
+            <Flex align="center" justify="space-between" gap={4}>
+              <Box minW={0}>
+                <Text fontSize="13.5px" fontWeight="500" color={textColor} mb={1}>
+                  GitCode
+                </Text>
+                <Text fontSize="12px" color={subTextColor}>
+                  Lunath/Lunath_Download_Tool
+                </Text>
+              </Box>
+              <Button
+                className="ldt-button"
+                size="sm"
+                variant="outline"
+                borderColor={divider}
+                color={subTextColor}
+                leftIcon={<Code2 size={14} />}
+                flexShrink={0}
+                onClick={async () => {
+                  try {
+                    await invoke("open_external_url", { url: GITCODE_URL });
+                  } catch (e) {
+                    toast({
+                      id: "ldt-settings",
+                      containerStyle: { maxW: "380px" },
+                      title: explainErrorText(e),
+                      status: "error",
+                      duration: 3500,
+                      isClosable: true,
+                    });
+                  }
+                }}
+              >
+                GitCode 仓库
+              </Button>
+            </Flex>
+          </Box>
         </Panel>
-      </VStack>
+        </>
+        )}
+        </div>
+      </div>
 
       {/* 浏览器扩展图文教程：按钮展开的弹层，不常驻页面 */}
     </>
   );
-}
+});

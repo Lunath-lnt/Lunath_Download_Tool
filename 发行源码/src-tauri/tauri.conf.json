@@ -1,7 +1,8 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "Lunath Download Tool",
-  "version": "1.3.2",
+  "version": "1.4.0",
+
 
 
 
@@ -29,19 +30,17 @@
         "resizable": true,
         "fullscreen": false,
         "decorations": false,
-        "devtools": true,
+        "devtools": false,
         "visible": false,
         "center": true,
-        "additionalBrowserArgs": "--disable-features=MediaSessionService,HardwareMediaKeyHandling,msWebOOUI,msPdfOOUI,msSmartScreenProtection,msEdgeAutofill,msEdgeShopping,msEdgeWallet,IntensiveWakeUpThrottling --autoplay-policy=no-user-gesture-required --disable-background-networking --disable-client-side-phishing-detection --disable-component-update --disable-default-apps --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-background-timer-throttling --disable-extensions --disable-sync"
+        "additionalBrowserArgs": "--disable-features=MediaSessionService,HardwareMediaKeyHandling,msWebOOUI,msPdfOOUI,msEdgeAutofill,msEdgeShopping,msEdgeWallet,IntensiveWakeUpThrottling --autoplay-policy=no-user-gesture-required --disable-background-networking --disable-client-side-phishing-detection --disable-component-update --disable-default-apps --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-background-timer-throttling --disable-extensions --disable-sync"
       }
     ],
     "security": {
-      "csp": null,
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+      "dangerousDisableAssetCspModification": ["style-src"],
       "assetProtocol": {
-        "enable": true,
-        "scope": [
-          "**"
-        ]
+        "enable": false
       }
     }
   },

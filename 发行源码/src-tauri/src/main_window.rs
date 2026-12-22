@@ -115,7 +115,10 @@ pub fn restore_size<R: Runtime>(app: &AppHandle<R>) {
     let min_h = (MIN_WINDOW_H * scale).round() as u32;
     let (w, h) = match read_saved_size(app) {
         Some((w, h)) if w >= min_w && h >= min_h => (w, h),
-        _ => (FIX_WINDOW_W.round() as u32, FIX_WINDOW_H.round() as u32),
+        _ => (
+            (FIX_WINDOW_W * scale).round() as u32,
+            (FIX_WINDOW_H * scale).round() as u32,
+        ),
     };
     let _ = window.set_size(tauri::PhysicalSize::new(w, h));
     log::info!("[main-window] size ensured: {w}x{h} physical (scale={scale})");
@@ -124,7 +127,7 @@ pub fn restore_size<R: Runtime>(app: &AppHandle<R>) {
 /// 主窗口最小客户区尺寸（逻辑像素）。
 const MIN_WINDOW_W: f64 = 900.0;
 const MIN_WINDOW_H: f64 = 600.0;
-/// 主窗口默认客户区尺寸（物理像素）。
+/// 主窗口默认客户区尺寸（逻辑像素，创建/纠正时乘缩放因子）。
 const FIX_WINDOW_W: f64 = 1280.0;
 const FIX_WINDOW_H: f64 = 860.0;
 
@@ -158,9 +161,10 @@ pub fn enforce_min_size<R: Runtime>(app: &AppHandle<R>) {
                     min_h,
                     scale
                 );
+                let scale = window.scale_factor().unwrap_or(1.0);
                 let _ = window.set_size(tauri::PhysicalSize::new(
-                    FIX_WINDOW_W.round() as u32,
-                    FIX_WINDOW_H.round() as u32,
+                    (FIX_WINDOW_W * scale).round() as u32,
+                    (FIX_WINDOW_H * scale).round() as u32,
                 ));
             }
         }

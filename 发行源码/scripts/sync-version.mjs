@@ -25,6 +25,13 @@ const TARGETS = [
   { file: "installer/src-tauri/Cargo.lock", kind: "cargo-lock", pkg: "lunath-download-tool-installer", label: "自解压安装器 Cargo 锁" },
   { file: "package-lock.json", kind: "npm-lock", label: "npm 锁" },
   { file: "installer/package-lock.json", kind: "npm-lock", label: "安装器 npm 锁" },
+  { file: "../扩展源码/浏览器扩展/manifest.json", kind: "extension-manifest", label: "Chromium 扩展清单" },
+  { file: "../扩展源码/浏览器扩展/manifest.firefox.json", kind: "extension-manifest", label: "Firefox 扩展清单" },
+  { file: "src-tauri/src/extension_pack.rs", kind: "rust-const", name: "EXT_VERSION", label: "扩展版本常量" },
+  { file: "src-tauri/src/extension_pack.rs", kind: "rust-const", name: "EXT_VERSION_NUMERIC", label: "扩展数值版本常量" },
+  { file: "../管理平台源码/server.py", kind: "python-version", label: "管理平台版本" },
+  { file: "../管理平台源码/tools/set-password.py", kind: "python-config-version", label: "管理平台密码脚本版本" },
+  { file: "../官网源码/version.json", kind: "json-field", label: "官网站点版本" },
 ];
 
 const SEMVER = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
@@ -60,11 +67,17 @@ function lockRe(pkg) {
   return new RegExp(`(\\[\\[package\\]\\]\\r?\\nname = "${esc}"\\r?\\nversion = ")([^"]*)"`);
 }
 
-function readVersion(rel, kind) {
+function readVersion(rel, kind, target = {}) {
   const p = path.join(ROOT, rel);
   if (!fs.existsSync(p)) return null;
   const text = fs.readFileSync(p, "utf8");
   if (kind === "json-field") return JSON.parse(text).version ?? null;
+  if (kind === "extension-manifest") {
+    const json = JSON.parse(text);
+    return json.version === json.version_name
+      ? json.version
+      : `${json.version}/${json.version_name}`;
+  }
   if (kind === "cargo-package") {
     const m = text.match(/^version\s*=\s*"([^"]+)"/m);
     return m ? m[1] : null;
@@ -82,10 +95,23 @@ function readVersion(rel, kind) {
     const m = text.match(/^!define APP_VERSION\s+"([^"]+)"/m);
     return m ? m[1] : null;
   }
+  if (kind === "rust-const") {
+    const re = new RegExp(`(pub const ${target.name}: &str = ")([^"]+)(";)`);
+    const m = text.match(re);
+    return m ? m[2] : null;
+  }
+  if (kind === "python-version") {
+    const m = text.match(/^VERSION\s*=\s*"([^"]+)"/m);
+    return m ? m[1] : null;
+  }
+  if (kind === "python-config-version") {
+    const m = text.match(/^    config\["version"\]\s*=\s*"([^"]+)"/m);
+    return m ? m[1] : null;
+  }
   return null;
 }
 
-function writeVersion(rel, kind, version) {
+function writeVersion(rel, kind, version, target = {}) {
   const p = path.join(ROOT, rel);
   const text = fs.readFileSync(p, "utf8");
   let next = text;
@@ -95,6 +121,17 @@ function writeVersion(rel, kind, version) {
       /^([ \t]*)"version":[ \t]*"[^"]*"(,?)[ \t]*\r?$/m,
       (_m, indent, comma) => `${indent}"version": "${version}"${comma}${eol}`,
     );
+  } else if (kind === "extension-manifest") {
+    const eol = text.includes("\r\n") ? "\r\n" : "\n";
+    next = text
+      .replace(
+        /^([ \t]*)"version":[ \t]*"[^"]*"(,?)[ \t]*\r?$/m,
+        (_m, indent, comma) => `${indent}"version": "${version}"${comma}${eol}`,
+      )
+      .replace(
+        /^([ \t]*)"version_name":[ \t]*"[^"]*"(,?)[ \t]*\r?$/m,
+        (_m, indent, comma) => `${indent}"version_name": "${version}"${comma}${eol}`,
+      );
   } else if (kind === "cargo-package") {
     next = text.replace(/^version\s*=\s*"[^"]*"/m, `version = "${version}"`);
   } else if (kind === "cargo-lock") {
@@ -108,6 +145,18 @@ function writeVersion(rel, kind, version) {
     next = update(text.slice(0, at)) + text.slice(at, at + marker.length) + update(text.slice(at + marker.length));
   } else if (kind === "nsi-define") {
     next = text.replace(/^(!define APP_VERSION\s+)"[^"]*"/m, `$1"${version}"`);
+  } else if (kind === "rust-const") {
+    next = text.replace(
+      new RegExp(`(pub const ${target.name}: &str = ")([^"]+)(";)`),
+      `$1${version}$3`,
+    );
+  } else if (kind === "python-version") {
+    next = text.replace(/^(VERSION\s*=\s*)"[^"]*"/m, `$1"${version}"`);
+  } else if (kind === "python-config-version") {
+    next = text.replace(
+      /^(    config\["version"\]\s*=\s*)"[^"]*"/m,
+      `$1"${version}"`,
+    );
   }
   if (next === text) return false;
   fs.writeFileSync(p, next, "utf8");
@@ -138,11 +187,11 @@ for (const t of TARGETS) {
     drift.push(`${t.file} 缺失`);
     continue;
   }
-  const have = readVersion(t.file, t.kind);
+  const have = readVersion(t.file, t.kind, t);
   if (have === want) continue;
   if (checkOnly) {
     drift.push(`${t.file} = ${have ?? "(读不到)"}  应为 ${want}   [${t.label}]`);
-  } else if (writeVersion(t.file, t.kind, want)) {
+  } else if (writeVersion(t.file, t.kind, want, t)) {
     changed.push(`${t.file}: ${have} -> ${want}`);
   }
 }

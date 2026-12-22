@@ -1,12 +1,17 @@
-import { Box, Flex, Text, useColorMode } from "@chakra-ui/react";
+import { Box, useColorMode } from "@chakra-ui/react";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { ReactNode } from "react";
-import { useEffect, useState } from "react";
+import type { CSSProperties, ReactNode } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { useThemeColor } from "@/contexts/theme-color-context";
 import { TitleBar } from "@/components/ui/title-bar";
 import { ExitAskDialog } from "@/components/ui/exit-ask-dialog";
 import { WallpaperLayer, BG_BLUR_KEY } from "@/components/ui/wallpaper-layer";
+import { useFullModeStatus } from "@/lib/full-mode";
+import { Bot, ListOrdered, Magnet } from "lucide-react";
+import DownloadPage from "@/pages/DownloadPage";
+import SettingsPage from "@/pages/SettingsPage";
+import AboutPage from "@/pages/AboutPage";
 
 /**
  * 板块外壳：左侧分组导航 + 右侧内容区。
@@ -32,6 +37,12 @@ export const NAV_ITEMS: NavItem[] = [
   { path: "/about", label: "关于", enLabel: "ABOUT", icon: InfoIcon },
 ];
 
+const FULL_MODE_SHORTCUTS = [
+  { to: "/#fullmode-queue", label: "队列调度", enLabel: "QUEUE", icon: ListOrdered },
+  { to: "/settings#fullmode-mcp", label: "MCP 终端", enLabel: "AI AGENT", icon: Bot },
+  { to: "/#fullmode-torrent", label: "磁链引擎", enLabel: "BIT TORRENT", icon: Magnet },
+];
+
 /** 顶栏下方固定条的通用外观 */
 export function useSurface() {
   const { colorMode } = useColorMode();
@@ -52,9 +63,9 @@ export function useSurface() {
 export function ContentFrame({
   children,
   paddingTop = "72px",
-  paddingBottom = "40px",
-  paddingLeft = "252px",
-  paddingRight = "40px",
+  paddingBottom = "48px",
+  paddingLeft = "270px",
+  paddingRight = "32px",
   maxWidth,
 }: {
   children: ReactNode;
@@ -68,7 +79,7 @@ export function ContentFrame({
   return (
     <Box
       id="app-main-scroll"
-      className="lunathbox-page"
+      className="lunathbox-page ldt-main-canvas"
       tabIndex={-1}
       outline="none"
       position="relative"
@@ -109,13 +120,155 @@ function darken(hex: string): string {
   return `rgb(${r},${g},${b})`;
 }
 
+const PAGE_PATHS = ["/", "/settings", "/about"] as const;
+type PagePath = (typeof PAGE_PATHS)[number];
+
+// 保活页面全部无 props：memo 后切页只让 AppShell（导航高亮/显隐切换）重渲染，
+// 三页内部几千个节点不再跟着 location 变化白跑一遍 vdom diff（实测长帧主因）。
+const DownloadPageKept = memo(DownloadPage);
+const SettingsPageKept = memo(SettingsPage);
+const AboutPageKept = memo(AboutPage);
+
+function normalizePagePath(pathname: string): PagePath {
+  return pathname === "/settings" || pathname === "/about" ? pathname : "/";
+}
+
 /**
  * 板块外壳：左侧导航 + 右侧内容。
+ *
+ * 三个页面常驻挂载（首次访问后保活），切换时只切换显隐：
+ * - 外壳（壁纸、标题栏、导航）不再随路由卸载重挂；
+ * - 页面内部的滚动位置、子标签、已加载数据原样保留，快速切换不重跑挂载副作用；
+ * - 首次访问前不挂载未用页面，不拖慢冷启动。
  */
-export function AppShell({ children }: { children: ReactNode }) {
+export function AppShell() {
   const location = useLocation();
   const navigate = useNavigate();
   const s = useSurface();
+  const fullMode = useFullModeStatus();
+  const activePath = normalizePagePath(location.pathname);
+
+  // 记录已挂载过的页面（首次访问时在渲染期补齐，避免切页先闪一帧空白）
+  const [mountedPages, setMountedPages] = useState<Record<string, boolean>>({
+    "/": true,
+  });
+  if (!mountedPages[activePath]) {
+    setMountedPages((prev) => ({ ...prev, [activePath]: true }));
+  }
+
+  // 每页独立的滚动位置：切走时保留，切回时恢复。
+  const activePathRef = useRef<PagePath>(activePath);
+  const prevPathRef = useRef<PagePath>(activePath);
+  const scrollPosRef = useRef<Record<string, number>>({});
+  const pageRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  // 页面堆叠容器高度：始终跟随当前激活页的自然高度，隐藏页虽仍参与布局但不撑高滚动区。
+  const [stackHeight, setStackHeight] = useState<number | undefined>(undefined);
+
+  const syncStackHeight = useCallback(() => {
+    const el = pageRefs.current[activePathRef.current];
+    const h = el?.offsetHeight ?? 0;
+    if (h > 0) {
+      setStackHeight((prev) => (prev === h ? prev : h));
+    }
+  }, []);
+
+  // 路由切换恢复滚动位置 + 同步堆叠高度；全量模式快捷入口带 hash 时精确定位模块。
+  useLayoutEffect(() => {
+    activePathRef.current = activePath;
+    const frame = document.getElementById("app-main-scroll");
+    const prevPath = prevPathRef.current;
+    prevPathRef.current = activePath;
+    syncStackHeight();
+    if (!frame) return;
+    const hash = decodeURIComponent(location.hash.replace(/^#/, ""));
+    if (!hash) {
+      // 同一页内 hash 变化（如 /#fullmode-queue）不重置滚动；真正换页才恢复目标页位置。
+      if (prevPath !== activePath) {
+        frame.scrollTop = scrollPosRef.current[activePath] ?? 0;
+      } else if (location.hash === "") {
+        frame.scrollTop = 0;
+      }
+      return;
+    }
+    let cancelled = false;
+    let retries = 0;
+    let timer = 0;
+    const scrollToTarget = () => {
+      if (cancelled) return;
+      const scope = pageRefs.current[activePath] ?? frame;
+      let target: HTMLElement | null = null;
+      try {
+        target = scope.querySelector<HTMLElement>(`#${CSS.escape(hash)}`);
+      } catch {
+        target = null;
+      }
+      if (!target) {
+        if (retries < 10) {
+          retries += 1;
+          timer = window.setTimeout(scrollToTarget, 40);
+        }
+        return;
+      }
+      const frameRect = frame.getBoundingClientRect();
+      const targetRect = target.getBoundingClientRect();
+      frame.scrollTo({
+        top: Math.max(0, frame.scrollTop + targetRect.top - frameRect.top - 18),
+        behavior: "auto",
+      });
+    };
+    const raf = requestAnimationFrame(scrollToTarget);
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(raf);
+      window.clearTimeout(timer);
+    };
+  }, [activePath, location.hash, syncStackHeight]);
+
+  // 激活页内容高度变化（下载卡片出现/消失、设置项展开等）时同步堆叠高度。
+  // 隐藏页始终保持布局（visibility 隐藏而非 display:none），切页只触发绘制，
+  // 不再重新排版整页。
+  useEffect(() => {
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => {
+      syncStackHeight();
+    });
+    for (const el of Object.values(pageRefs.current)) {
+      if (el) ro.observe(el);
+    }
+    return () => ro.disconnect();
+  }, [mountedPages, syncStackHeight]);
+
+  // 持续记录当前页滚动位置（按页隔离，恢复时不会串页）。
+  useEffect(() => {
+    const frame = document.getElementById("app-main-scroll");
+    if (!frame) return;
+    const onScroll = () => {
+      scrollPosRef.current[activePathRef.current] = frame.scrollTop;
+    };
+    frame.addEventListener("scroll", onScroll, { passive: true });
+    return () => frame.removeEventListener("scroll", onScroll);
+  }, []);
+
+  // 启动稳定后在浏览器空闲时段预挂载其余页面（不可见）：
+  // 首次切到设置/关于页时不再临时承担整页挂载与首次样式计算，消除首切长帧。
+  useEffect(() => {
+    const warm = () =>
+      setMountedPages((prev) =>
+        prev["/settings"] && prev["/about"] ? prev : { ...prev, "/settings": true, "/about": true }
+      );
+    const w = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (typeof w.requestIdleCallback === "function") {
+      const idleId = w.requestIdleCallback(warm, { timeout: 2500 });
+      return () => {
+        if (typeof w.cancelIdleCallback === "function") w.cancelIdleCallback(idleId);
+      };
+    }
+    const timer = window.setTimeout(warm, 1200);
+    return () => window.clearTimeout(timer);
+  }, []);
 
   // 壁纸模糊值：从 settings.json 读（键 accel_bg_blur），设置页改动通过事件同步
   const [wallpaperBlur, setWallpaperBlur] = useState(0);
@@ -163,7 +316,11 @@ export function AppShell({ children }: { children: ReactNode }) {
   }, [navigate]);
 
   return (
-    <>
+    <Box
+      className="ldt-v14-shell"
+      data-fullmode={fullMode ? "true" : "false"}
+      style={{ "--ldt-accent": s.accent } as CSSProperties}
+    >
       {/* 退出询问弹窗：后端在「每次询问」模式下点关闭按钮时发 ldt:ask-exit */}
       <ExitAskDialog />
 
@@ -173,67 +330,136 @@ export function AppShell({ children }: { children: ReactNode }) {
       {/* 自绘标题栏：拖动区 + 最小化 / 最大化 / 关闭（fixed zIndex 1000，必须在内容之后）*/}
       <TitleBar onOpenSettings={() => navigate("/settings")} />
 
-      {/* 左侧导航：实心面板 + 硬边框 */}
-      <Flex
-        position="fixed"
-        top="0"
-        left="0"
-        bottom="0"
-        w="220px"
-        direction="column"
-        px={4}
-        pt="60px"
-        pb={6}
-        overflowY="auto"
-        bg={s.panel}
-        borderRight="1px solid"
-        borderColor={s.border}
-        zIndex={997}
-        className="lunath-console-nav"
-        sx={{ scrollbarWidth: "none", "&::-webkit-scrollbar": { width: 0 } }}
-      >
-        <Text fontSize="10px" letterSpacing="0.18em" color={s.accent} mb={2} fontWeight="600">
-          LUNATH//DOWNLOAD
-        </Text>
-        <Box h="1px" bg={s.border} mb={5} />
+      <aside className="ldt-command-rail">
+        <div className="ldt-rail-brand">
+          <span className="ldt-brand-mark">
+            <img src="/icon.png" alt="" />
+          </span>
+          <span className="ldt-brand-copy">
+            <strong>LUNATH</strong>
+            <span>DOWNLOAD</span>
+          </span>
+          <span className="ldt-build-chip">1.4</span>
+        </div>
 
-        {NAV_ITEMS.map((item) => {
-          const isActive = item.path === location.pathname;
-          const Icon = item.icon;
-          return (
-            <Link key={item.path} to={item.path} aria-label={item.label}>
-              <Flex
-                as="span"
-                align="center"
-                gap={3}
-                px={3}
-                py="9px"
-                mb={1}
-                borderRadius="8px"
-                border="1px solid"
-                borderColor={isActive ? s.accent : "transparent"}
-                bg={isActive ? "rgba(59,111,245,0.10)" : "transparent"}
-                color={isActive ? s.accent : s.text}
-                className="ldt-nav-item"
-                _hover={{ bg: isActive ? "rgba(59,111,245,0.14)" : s.dark ? "rgba(255,255,255,0.05)" : "rgba(15,23,42,0.045)" }}
+        <div className="ldt-rail-label">CONTROL DECK</div>
+        <nav className="ldt-rail-nav" aria-label="主导航">
+          {NAV_ITEMS.map((item, index) => {
+            const isActive = item.path === location.pathname;
+            const Icon = item.icon;
+            return (
+              <Link
+                key={item.path}
+                to={item.path}
+                aria-label={item.label}
+                className={`ldt-rail-link${isActive ? " is-active" : ""}`}
               >
-                <Icon size={17} strokeWidth={1.8} />
-                <Box>
-                  <Text fontSize="13px" fontWeight={isActive ? 600 : 400} lineHeight="1.2">
-                    {item.label}
-                  </Text>
-                  <Text fontSize="9.5px" letterSpacing="0.1em" color={s.muted} lineHeight="1.3">
-                    {item.enLabel}
-                  </Text>
-                </Box>
-              </Flex>
-            </Link>
-          );
-        })}
-      </Flex>
+                <span className="ldt-rail-index">0{index + 1}</span>
+                <span className="ldt-rail-icon">
+                  <Icon size={18} strokeWidth={1.9} />
+                </span>
+                <span className="ldt-rail-text">
+                  <strong>{item.label}</strong>
+                  <small>{item.enLabel}</small>
+                </span>
+                <span className="ldt-rail-signal" />
+              </Link>
+            );
+          })}
+        </nav>
 
-      <ContentFrame>{children}</ContentFrame>
-    </>
+        {fullMode && (
+          <div className="ldt-rail-expansion">
+            <div className="ldt-rail-expansion-head">
+              <span>FULL MATRIX</span>
+              <small>03 MODULES</small>
+            </div>
+            <div className="ldt-rail-expansion-list">
+              {FULL_MODE_SHORTCUTS.map((item) => {
+                const Icon = item.icon;
+                const href = new URL(item.to, "http://tauri.localhost");
+                const active =
+                  location.pathname === href.pathname &&
+                  location.hash === href.hash;
+                return (
+                  <Link
+                    key={item.to}
+                    to={item.to}
+                    className={`ldt-rail-sub-link${active ? " is-active" : ""}`}
+                  >
+                    <span className="ldt-rail-sub-icon"><Icon size={13} strokeWidth={1.9} /></span>
+                    <span className="ldt-rail-sub-copy">
+                      <strong>{item.label}</strong>
+                      <small>{item.enLabel}</small>
+                    </span>
+                  </Link>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        <div className="ldt-rail-spacer" />
+        <div className="ldt-engine-card">
+          <div className="ldt-engine-kicker">ENGINE PROFILE</div>
+          <div className="ldt-engine-mode">
+            <span className="ldt-engine-dot" />
+            {fullMode ? "FULL STACK" : "CORE STACK"}
+          </div>
+          <div className="ldt-engine-meta">
+            {fullMode ? "MCP · BT · QUEUE" : "RANGE · RESUME · SITE LEARN"}
+          </div>
+        </div>
+        <div className="ldt-rail-foot">
+          <span>v1.4.0</span>
+          <span>RUST / TAURI</span>
+        </div>
+      </aside>
+
+      <ContentFrame>
+        {/* 三页叠放在同一网格单元：隐藏页用 visibility 隐藏但保留布局缓存，
+            切页只改可见性 + 容器高度，不触发整页重排。 */}
+        <div
+          className="ldt-page-stack"
+          style={stackHeight !== undefined ? { height: `${stackHeight}px` } : undefined}
+        >
+          <div
+            ref={(el) => {
+              pageRefs.current["/"] = el;
+            }}
+            data-page="/"
+            className={`ldt-page-slot${activePath === "/" ? " is-active" : ""}`}
+            aria-hidden={activePath !== "/"}
+          >
+            <DownloadPageKept />
+          </div>
+          {mountedPages["/settings"] && (
+            <div
+              ref={(el) => {
+                pageRefs.current["/settings"] = el;
+              }}
+              data-page="/settings"
+              className={`ldt-page-slot${activePath === "/settings" ? " is-active" : ""}`}
+              aria-hidden={activePath !== "/settings"}
+            >
+              <SettingsPageKept />
+            </div>
+          )}
+          {mountedPages["/about"] && (
+            <div
+              ref={(el) => {
+                pageRefs.current["/about"] = el;
+              }}
+              data-page="/about"
+              className={`ldt-page-slot${activePath === "/about" ? " is-active" : ""}`}
+              aria-hidden={activePath !== "/about"}
+            >
+              <AboutPageKept />
+            </div>
+          )}
+        </div>
+      </ContentFrame>
+    </Box>
   );
 }
 

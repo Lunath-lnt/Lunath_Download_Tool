@@ -22,43 +22,82 @@ const DEFAULT_PORT = 5212;
 /** 桌面端端口回退范围（见 bridge_server：5212 被占时顺延）。 */
 const PORT_RANGE_END = 5232;
 const BRIDGE_PRODUCT = 'LunathDownloadTool';
+const BRIDGE_TOKEN_HEADER = 'X-LDT-Bridge-Token';
+
+// Chromium MV3 service worker 读取同目录运行配置；Firefox 由 manifest 的
+// background.scripts 先载入 runtime-config.js，二者共享同一个全局对象。
+if (typeof importScripts === 'function') {
+  try {
+    importScripts('runtime-config.js');
+  } catch (e) {
+    console.debug('[LunathDownloadTool] 读取扩展运行配置失败:', e);
+  }
+}
+const RUNTIME_CONFIG =
+  globalThis.LDT_RUNTIME_CONFIG && typeof globalThis.LDT_RUNTIME_CONFIG === 'object'
+    ? globalThis.LDT_RUNTIME_CONFIG
+    : {};
 
 /** 读取开关与桥接端口（enabled 默认 true，只认单一总开关） */
 async function getSettings() {
   return new Promise((resolve) => {
     chrome.storage.local.get(
-      { enabled: true, bridgePort: DEFAULT_PORT, maxSegments: 0 },
+      { enabled: true, bridgePort: DEFAULT_PORT, maxSegments: 0, bridgeToken: '' },
       (cfg) => {
-        const port = Number(cfg.bridgePort) || DEFAULT_PORT;
+        const port = Number(cfg.bridgePort) || Number(RUNTIME_CONFIG.port) || DEFAULT_PORT;
         resolve({
           // 只认单一总开关。旧版的 extensionEnabled=false 不再作为永久禁用
           // 依据（升级用户没有迁移入口，会永远打不开）。
           enabled: cfg.enabled !== false,
           bridgePort: port,
           maxSegments: Number(cfg.maxSegments) || 0,
+          bridgeToken: String(cfg.bridgeToken || RUNTIME_CONFIG.token || '').trim(),
         });
       },
     );
   });
 }
 
+function bridgeHeaders(token, extra) {
+  const headers = { ...(extra || {}) };
+  if (token) headers[BRIDGE_TOKEN_HEADER] = token;
+  return headers;
+}
+
+async function sha256Hex(text) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function secureStringEqual(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
 /**
  * 探测桥接服务是否在线。
- * /status 必须同时明确报告 running 与产品标识，alive 服务一律不接管。
- * 回环请求很快，超时即视为“这个端口上没有桌面端”。
+ * 先发随机 nonce，由桌面端返回 SHA256(token + ":" + nonce) 证明它持有共享令牌；
+ * 验证通过前绝不把桥接令牌发送到候选端口，避免被抢先占口的本地进程套取。
  */
-async function probeBridge(port, timeoutMs) {
+async function probeBridge(port, timeoutMs, token) {
+  if (!token) return false;
+  const rawNonce = crypto.getRandomValues(new Uint8Array(16));
+  const nonce = Array.from(rawNonce, (b) => b.toString(16).padStart(2, "0")).join("");
   const ctrl = typeof AbortController === "function" ? new AbortController() : null;
   const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs || 1200) : null;
   try {
-    const res = await fetch(`http://127.0.0.1:${port}/status`, {
+    const res = await fetch(`http://127.0.0.1:${port}/bridge/identify?nonce=${nonce}`, {
       method: "GET",
       cache: "no-store",
       signal: ctrl ? ctrl.signal : undefined,
     });
     if (!res.ok) return false;
     const data = await res.json();
-    return !!(data && data.running === true && data.product === BRIDGE_PRODUCT);
+    if (!data || data.running !== true || data.product !== BRIDGE_PRODUCT) return false;
+    const expected = await sha256Hex(`${token}:${nonce}`);
+    return secureStringEqual(expected, String(data.proof || "").toLowerCase());
   } catch (e) {
     // 连不上本地端口 = 这个端口没有桌面端；异常原文只进 console
     console.debug("[LunathDownloadTool] 桥接探测失败:", port, e);
@@ -77,7 +116,8 @@ async function probeBridge(port, timeoutMs) {
  * /status 与 /version 均确认是 LunathDownloadTool 后才记住并返回。
  * 找不到时返回 null，让调用方安全回退浏览器原生下载。
  */
-async function discoverBridge(preferred) {
+async function discoverBridge(preferred, token) {
+  if (!token) return null;
   const order = [];
   const push = (p) => {
     const n = Number(p);
@@ -88,9 +128,12 @@ async function discoverBridge(preferred) {
   for (let p = DEFAULT_PORT + 1; p <= PORT_RANGE_END; p++) push(p);
 
   for (const port of order) {
-    if (!(await probeBridge(port, port === Number(preferred) ? 1200 : 450))) continue;
+    if (!(await probeBridge(port, port === Number(preferred) ? 1200 : 450, token))) continue;
     try {
-      const r = await fetch(`http://127.0.0.1:${port}/version`, { cache: "no-store" });
+      const r = await fetch(`http://127.0.0.1:${port}/version`, {
+        cache: "no-store",
+        headers: bridgeHeaders(token),
+      });
       if (!r.ok) continue;
       const data = await r.json();
       if (!data || data.product !== BRIDGE_PRODUCT) continue;
@@ -106,7 +149,10 @@ async function discoverBridge(preferred) {
       typeof chrome !== "undefined" && chrome.runtime && typeof chrome.runtime.getManifest === "function"
         ? String((chrome.runtime.getManifest() || {}).version || "")
         : "";
-    fetch(`http://127.0.0.1:${port}/extension/ping?port=${port}&v=${encodeURIComponent(extVersion)}`).catch(() => {});
+    fetch(`http://127.0.0.1:${port}/extension/ping?port=${port}&v=${encodeURIComponent(extVersion)}`, {
+      cache: "no-store",
+      headers: bridgeHeaders(token),
+    }).catch(() => {});
     if (port !== Number(preferred)) {
       chrome.storage.local.set({ bridgePort: port });
       console.debug("[LunathDownloadTool] 使用下载器桥接端口", port);
@@ -128,10 +174,13 @@ async function discoverBridge(preferred) {
  */
 async function syncTakeover() {
   const s = await getSettings();
-  const port = await discoverBridge(s.bridgePort);
+  const port = await discoverBridge(s.bridgePort, s.bridgeToken);
   if (!port) return null;
   try {
-    const res = await fetch(`http://127.0.0.1:${port}/extension/config`, { cache: "no-store" });
+    const res = await fetch(`http://127.0.0.1:${port}/extension/config`, {
+      cache: "no-store",
+      headers: bridgeHeaders(s.bridgeToken),
+    });
     if (!res.ok) return null;
     const cfg = await res.json();
     if (cfg && typeof cfg.enabled === "boolean") {
@@ -181,11 +230,11 @@ async function syncTakeover() {
 async function pushTakeoverToDesktop(enabled) {
   try {
     const s = await getSettings();
-    const port = await discoverBridge(s.bridgePort);
+    const port = await discoverBridge(s.bridgePort, s.bridgeToken);
     if (!port) return;
     const res = await fetch(`http://127.0.0.1:${port}/extension/config`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: bridgeHeaders(s.bridgeToken, { "Content-Type": "application/json" }),
       body: JSON.stringify({ enabled: !!enabled }),
       cache: "no-store",
     });
@@ -244,7 +293,7 @@ if (chrome.alarms && chrome.alarms.onAlarm) {
 }
 
 /** 把任务交给桌面端。接口协议与字段名保持不变，v1.3.2 多带一个 download_id */
-async function sendToBridge(url, fileName, port, maxSegments, downloadId, headers) {
+async function sendToBridge(url, fileName, port, maxSegments, downloadId, headers, token) {
   const body = {
     url,
     file_name: fileName || null,
@@ -258,7 +307,7 @@ async function sendToBridge(url, fileName, port, maxSegments, downloadId, header
   };
   const res = await fetch(`http://127.0.0.1:${port}/download`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: bridgeHeaders(token, { "Content-Type": "application/json" }),
     body: JSON.stringify(body),
   });
   if (!res.ok) throw new Error("HTTP " + res.status);
@@ -403,10 +452,10 @@ async function handleDownload(downloadItem, suggest) {
   // 表现就是"点了下载没反应"。
   let port = sync ? sync.port : null;
   if (!port) {
-    port = await discoverBridge(settings.bridgePort);
+    port = await discoverBridge(settings.bridgePort, settings.bridgeToken);
     if (!port) {
       await new Promise((r) => setTimeout(r, 700));
-      port = await discoverBridge(settings.bridgePort);
+      port = await discoverBridge(settings.bridgePort, settings.bridgeToken);
     }
   }
   if (!port) {
@@ -430,7 +479,7 @@ async function handleDownload(downloadItem, suggest) {
   };
 
   try {
-    const result = await sendToBridge(url, fileName, port, settings.maxSegments, downloadId, capturedHeaders);
+    const result = await sendToBridge(url, fileName, port, settings.maxSegments, downloadId, capturedHeaders, settings.bridgeToken);
     if (result && result.success) {
       // 桌面端已接管：先让 Chrome 完成命名回调，再取消浏览器自身的下载
       acceptDefault(suggest);
@@ -446,9 +495,9 @@ async function handleDownload(downloadItem, suggest) {
     // 桥接中途掉线：重新发现端口再交一次，仍失败才回退
     console.error("[LunathDownloadTool] 桥接失败，重试一次:", e);
     try {
-      const retryPort = await discoverBridge(port);
+      const retryPort = await discoverBridge(port, settings.bridgeToken);
       if (retryPort) {
-        const retry = await sendToBridge(url, fileName, retryPort, settings.maxSegments, downloadId, capturedHeaders);
+        const retry = await sendToBridge(url, fileName, retryPort, settings.maxSegments, downloadId, capturedHeaders, settings.bridgeToken);
         if (retry && retry.success) {
           acceptDefault(suggest);
           markTakenOver(downloadId);
@@ -474,14 +523,29 @@ async function cancelBrowserDownload(downloadId) {
   }
 }
 
-chrome.downloads.onDeterminingFilename.addListener((downloadItem, suggest) => {
-  handleDownload(downloadItem, suggest).catch((e) => {
-    console.error("[LunathDownloadTool] 处理下载异常，回退浏览器下载:", e);
-    acceptDefault(suggest);
+if (chrome.downloads.onDeterminingFilename &&
+    typeof chrome.downloads.onDeterminingFilename.addListener === "function") {
+  chrome.downloads.onDeterminingFilename.addListener((downloadItem, suggest) => {
+    handleDownload(downloadItem, suggest).catch((e) => {
+      console.error("[LunathDownloadTool] 处理下载异常，回退浏览器下载:", e);
+      acceptDefault(suggest);
+    });
+    // 异步调用 suggest 时必须返回 true 以保持回调通道打开
+    return true;
   });
-  // 异步调用 suggest 时必须返回 true 以保持回调通道打开
-  return true;
-});
+} else if (chrome.downloads.onCreated &&
+           typeof chrome.downloads.onCreated.addListener === "function") {
+  // Firefox 不提供 onDeterminingFilename。onCreated 阶段立即竞速投递桌面端，
+  // 成功后取消并擦除浏览器自带的下载项；失败则不干预原生下载。
+  chrome.downloads.onCreated.addListener((downloadItem) => {
+    if (!downloadItem) return;
+    const url = downloadItem.finalUrl || downloadItem.url;
+    if (!url || !isTakeoverableUrl(url)) return;
+    handleDownload(downloadItem, () => {}).catch((e) => {
+      console.error("[LunathDownloadTool] Firefox 下载接管异常，保留浏览器下载:", e);
+    });
+  });
+}
 
 /** 弹窗问连接状态时走这里 */
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
@@ -497,7 +561,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.type === "probe" || msg.type === "discover") {
     getSettings()
       .then(async (s) => {
-        const port = await discoverBridge(s.bridgePort);
+        const port = await discoverBridge(s.bridgePort, s.bridgeToken);
         sendResponse({ ok: port !== null, port: port || 0 });
       })
       .catch(() => sendResponse({ ok: false, port: 0 }));

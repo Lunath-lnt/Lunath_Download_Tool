@@ -3,6 +3,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const nodeCrypto = require("node:crypto");
 
 const extensionDir = path.join(__dirname, "..");
 const backgroundSource = fs.readFileSync(path.join(extensionDir, "background.js"), "utf8");
@@ -60,7 +61,7 @@ function jsonResponse(body, status = 200) {
   };
 }
 
-function createChrome(initial = {}, services = {}) {
+function createChrome(initial = {}, services = {}, behavior = {}) {
   const storage = createStorage(initial);
   const calls = [];
   const action = {
@@ -95,6 +96,7 @@ function createChrome(initial = {}, services = {}) {
       return Promise.resolve();
     },
   };
+  if (behavior.firefox) delete downloads.onDeterminingFilename;
   const chrome = {
     storage: { local: storage, onChanged: storage.onChanged },
     runtime: {
@@ -112,7 +114,28 @@ function createChrome(initial = {}, services = {}) {
     const parsed = new URL(url);
     const port = Number(parsed.port);
     const service = services[port];
-    calls.push({ type: "fetch", url: String(url), method: options.method || "GET", body: options.body });
+    calls.push({
+      type: "fetch",
+      url: String(url),
+      method: options.method || "GET",
+      body: options.body,
+      headers: options.headers || {},
+    });
+    if (parsed.pathname === "/bridge/identify") {
+      const nonce = parsed.searchParams.get("nonce") || "";
+      const identityOk =
+        service &&
+        service.status?.running === true &&
+        service.status?.product === "LunathDownloadTool" &&
+        service.version?.product === "LunathDownloadTool" &&
+        service.identifyOk !== false;
+      if (!identityOk) return jsonResponse({}, 404);
+      const token = service.identifyToken || "test-token";
+      const proof = service.badProof
+        ? "0".repeat(64)
+        : nodeCrypto.createHash("sha256").update(`${token}:${nonce}`).digest("hex");
+      return jsonResponse({ running: true, product: "LunathDownloadTool", proof });
+    }
     if (parsed.pathname === "/status") {
       return service && service.status ? jsonResponse(service.status) : jsonResponse({}, 404);
     }
@@ -133,15 +156,20 @@ function createChrome(initial = {}, services = {}) {
 }
 
 function createBackground(options = {}) {
-  const mock = createChrome(options.initial, options.services);
+  const mock = createChrome(options.initial, options.services, options);
   const context = vm.createContext({
     chrome: mock.chrome,
     fetch: mock.fetch,
     console: { debug() {}, error: console.error, log: console.log },
     AbortController,
+    TextEncoder,
+    crypto: nodeCrypto.webcrypto,
     setTimeout,
     clearTimeout,
     URL,
+    LDT_RUNTIME_CONFIG:
+      options.runtimeConfig ||
+      (options.token === null ? { token: "", port: 5212 } : { token: "test-token", port: 5212 }),
   });
   vm.runInContext(backgroundSource, context, { filename: "background.js" });
   return { ...mock, context };
@@ -149,6 +177,15 @@ function createBackground(options = {}) {
 
 async function settle() {
   for (let i = 0; i < 4; i++) await new Promise((resolve) => setImmediate(resolve));
+}
+
+async function waitUntil(predicate, timeoutMs = 1500) {
+  const start = Date.now();
+  while (!predicate()) {
+    if (Date.now() - start > timeoutMs) return false;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  return true;
 }
 
 async function initialize(background) {
@@ -179,11 +216,39 @@ function validService(extra = {}) {
 
 test("manifest version matches the desktop release and has no popup", () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(extensionDir, "manifest.json"), "utf8"));
-  assert.equal(manifest.version, "1.3.2");
-  assert.equal(manifest.version_name, "1.3.2");
+  assert.equal(manifest.version, "1.4.0");
+  assert.equal(manifest.version_name, "1.4.0");
   assert.equal(manifest.manifest_version, 3);
   assert.ok(manifest.action);
   assert.equal(Object.hasOwn(manifest.action, "default_popup"), false);
+});
+
+test("bridge requests carry the per-install token and reject missing token locally", async () => {
+  const background = createBackground({
+    services: { 5212: validService({ config: { enabled: true } }) },
+  });
+  await initialize(background);
+  const protectedCall = background.calls.find(
+    (call) => call.type === "fetch" && new URL(call.url).pathname === "/extension/config",
+  );
+  assert.equal(protectedCall.headers["X-LDT-Bridge-Token"], "test-token");
+  const handshakeCalls = background.calls.filter(
+    (call) => call.type === "fetch" && new URL(call.url).pathname === "/bridge/identify",
+  );
+  assert.ok(handshakeCalls.length > 0);
+  assert.equal(
+    handshakeCalls.some((call) => Object.hasOwn(call.headers, "X-LDT-Bridge-Token")),
+    false,
+    "桥接身份尚未证明前不得发送共享令牌",
+  );
+
+  const noToken = createBackground({
+    token: null,
+    services: { 5212: validService({ config: { enabled: true } }) },
+  });
+  await initialize(noToken);
+  assert.equal(await vm.runInContext("discoverBridge(5212)", noToken.context), null);
+  assert.equal(fetchCalls(noToken, "/extension/config").length, 0);
 });
 
 test("service worker cold start defaults to enabled with a clean badge", async () => {
@@ -301,7 +366,7 @@ test("discoverBridge requires exact product identity in both /status and /versio
     },
   });
   await initialize(background);
-  const port = await vm.runInContext("discoverBridge(5212)", background.context);
+  const port = await vm.runInContext("discoverBridge(5212, 'test-token')", background.context);
   assert.equal(port, 5217);
   assert.equal(background.storage.data.bridgePort, 5217);
   const pings = fetchCalls(background, "/extension/ping");
@@ -335,7 +400,7 @@ test("alive Box-only services are rejected without heartbeat, port persistence, 
     },
   });
   await initialize(background);
-  assert.equal(await vm.runInContext("discoverBridge(5212)", background.context), null);
+  assert.equal(await vm.runInContext("discoverBridge(5212, 'test-token')", background.context), null);
   assert.equal(background.storage.data.bridgePort, 5212);
   assert.equal(fetchCalls(background, "/extension/ping").length, 0);
   assert.equal(fetchCalls(background, "/download").length, 0);
@@ -369,7 +434,7 @@ test("heartbeat carries the extension version so the desktop can tell an outdate
   });
   vm.runInContext("chrome.runtime.getManifest = () => ({ version: '9.9.9' })", background.context);
   await initialize(background);
-  assert.equal(await vm.runInContext("discoverBridge(5212)", background.context), 5212);
+  assert.equal(await vm.runInContext("discoverBridge(5212, 'test-token')", background.context), 5212);
   const pings = fetchCalls(background, "/extension/ping");
   assert.ok(pings.length >= 1);
   assert.equal(
@@ -407,8 +472,14 @@ test("download POST reuses the port discovered by syncTakeover instead of probin
   background.context.suggest = () => {};
   const before = background.calls.length;
   await vm.runInContext("handleDownload({ id: 7, url: 'https://example.test/a.bin' }, suggest)", background.context);
-  const statusProbes = background.calls.slice(before).filter((call) => call.type === "fetch" && new URL(call.url).pathname === "/status");
-  assert.equal(statusProbes.length, 1, "only syncTakeover probes /status; handleDownload reuses its port");
+  const identifyProbes = background.calls
+    .slice(before)
+    .filter((call) => call.type === "fetch" && new URL(call.url).pathname === "/bridge/identify");
+  assert.equal(identifyProbes.length, 1, "only syncTakeover probes /bridge/identify; handleDownload reuses its port");
+  const downloadCalls = background.calls
+    .slice(before)
+    .filter((call) => call.type === "fetch" && new URL(call.url).pathname === "/download");
+  assert.equal(downloadCalls.length, 1, "the takeover POST goes straight to the discovered port");
 });
 
 test("a second click on the same URL within seconds is a new download item and must not be cancelled", async () => {
@@ -551,4 +622,38 @@ test("optional popup follows storage changes and automatically refreshes connect
   await popup.storage.set({ lastDesktopEnabled: true });
   await settle();
   assert.equal(popup.elements.get("statusText").textContent, "未连接");
+});
+
+test("Firefox without onDeterminingFilename takes over from onCreated and removes the browser download", async () => {
+  const background = createBackground({
+    firefox: true,
+    services: { 5212: validService({ config: { enabled: true }, download: { success: true } }) },
+  });
+  await initialize(background);
+  assert.equal(background.chrome.downloads.onDeterminingFilename, undefined);
+  await background.downloads.onCreated.emit({ id: 88, url: "https://example.test/firefox.bin" });
+  const takenOver = await waitUntil(() => background.downloads.cancelled.includes(88));
+  assert.equal(takenOver, true, "Firefox download must be cancelled after the desktop accepts it");
+  assert.ok(background.downloads.erased.includes(88), "the cancelled browser download is also erased");
+  assert.equal(fetchCalls(background, "/download").length, 1);
+  assert.equal(JSON.parse(fetchCalls(background, "/download")[0].body).url, "https://example.test/firefox.bin");
+});
+
+test("Firefox keeps the native download untouched when the desktop rejects the takeover", async () => {
+  const background = createBackground({
+    firefox: true,
+    services: {
+      5212: validService({
+        config: { enabled: true },
+        download: { success: false, error: "disk full", code: "io_error" },
+      }),
+    },
+  });
+  await initialize(background);
+  await background.downloads.onCreated.emit({ id: 89, url: "https://example.test/firefox-reject.bin" });
+  const settled = await waitUntil(() => fetchCalls(background, "/download").length === 1);
+  await settle();
+  assert.equal(settled, true);
+  assert.deepEqual(background.downloads.cancelled, [], "a rejected takeover must never cancel the browser download");
+  assert.deepEqual(background.downloads.erased, []);
 });

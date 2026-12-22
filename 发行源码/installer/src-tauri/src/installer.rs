@@ -448,10 +448,11 @@ pub fn do_uninstall(install_dir: String, purge_user_data: Option<bool>) -> Resul
     // 统一挪到卸载器进程退出后的收尾任务。
     let mut extra_dirs = vec![installer_webview_dir()];
     if let Some((local, roaming)) = app_data_dirs() {
-        extra_dirs.push(local);
-        if purge_user_data.unwrap_or(false) {
-            extra_dirs.push(roaming);
-        }
+        extra_dirs.extend(uninstall_data_targets(
+            &local,
+            &roaming,
+            purge_user_data.unwrap_or(false),
+        ));
     }
 
     // 文件：先删主程序；卸载器自身正在运行，Windows 不允许删正在执行的 exe，
@@ -491,28 +492,29 @@ fn app_data_dirs() -> Option<(PathBuf, PathBuf)> {
     ))
 }
 
-/// 卸载时处理主程序的数据目录。
+/// 卸载时允许删除的数据目标。
 ///
-/// - 默认：只删程序自己生成的运行数据（WebView2 缓存、日志、桥接端口记录）；
-/// - 彻底删除：设置、下载历史、加速引擎数据连同扩展文件一起清掉
-///   （绿色版与安装版共用这一份数据，勾了就都没了）。
-fn clean_app_data(purge: bool) {
-    let Some((local, roaming)) = app_data_dirs() else {
-        return;
-    };
+/// 默认只清 WebView 缓存、日志、端口记录与浏览器扩展运行时；
+/// `download-history.json`、`settings.json`、`accel-engine/` 等用户数据默认保留。
+/// 只有用户明确勾选彻底删除时才把整个本地/漫游应用数据目录纳入。
+fn uninstall_data_targets(local: &Path, roaming: &Path, purge: bool) -> Vec<PathBuf> {
     if purge {
-        let _ = remove_dir_all_with_retry(&local, 8, 250);
-        let _ = remove_dir_all_with_retry(&roaming, 5, 200);
-        return;
+        return vec![local.to_path_buf(), roaming.to_path_buf()];
     }
-    for name in [
-        "EBWebView",
-        "logs",
-        "lunath-download-tool.log",
-        "bridge-port.txt",
-    ] {
-        let _ = remove_dir_all_with_retry(&local.join(name), 8, 250);
-    }
+    vec![
+        local.join("EBWebView"),
+        local.join("logs"),
+        local.join("lunath-download-tool.log"),
+        local.join("bridge-port.txt"),
+        local.join("extension"),
+        local.join("browser-extension"),
+        local.join("extension-key.bin"),
+        roaming.join("extension"),
+        roaming.join("browser-extension"),
+        roaming.join("extension-key.bin"),
+        roaming.join("bridge-token.txt"),
+        roaming.join("mcp-token.txt"),
+    ]
 }
 
 /// 系统对程序的运行记录：资源管理器的 MuiCache、程序兼容性助手以完整路径为名记着
@@ -598,7 +600,9 @@ fn payload_file_names() -> Vec<String> {
         for i in 0..archive.len() {
             if let Ok(file) = archive.by_index(i) {
                 if file.is_file() {
-                    names.push(file.name().replace('\\', "/"));
+                    if let Ok(name) = file.name() {
+                        names.push(name.replace('\\', "/"));
+                    }
                 }
             }
         }
@@ -804,11 +808,14 @@ fn extract_payload(target: &std::path::Path) -> Result<(), String> {
     let mut archive = zip::ZipArchive::new(cursor).map_err(|e| format!("读取内嵌载荷失败: {e}"))?;
     for i in 0..archive.len() {
         let mut file = archive.by_index(i).map_err(|e| format!("读取载荷条目失败: {e}"))?;
-        let name = file.name().replace('\\', "/");
-        if name.starts_with('/') || name.split('/').any(|p| p == "..") {
-            continue; // 安全：跳过路径穿越条目
-        }
-        let outpath = target.join(name.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let name = file
+            .name()
+            .map_err(|e| format!("读取载荷条目名称失败: {e}"))?
+            .replace('\\', "/");
+        let Some(relative) = safe_payload_relative_path(&name) else {
+            continue; // 安全：跳过绝对路径、盘符、父目录与其它前缀
+        };
+        let outpath = target.join(relative);
         if file.is_dir() {
             fs::create_dir_all(&outpath).map_err(|e| format!("创建目录失败: {e}"))?;
             continue;
@@ -828,6 +835,26 @@ fn extract_payload(target: &std::path::Path) -> Result<(), String> {
         writer.flush().map_err(|e| format!("解压刷盘失败: {e}"))?;
     }
     Ok(())
+}
+
+/// 只接受普通相对路径组件；拒绝 `/abs`、`C:/drive`、UNC、`..`、`.` 空路径。
+fn safe_payload_relative_path(name: &str) -> Option<PathBuf> {
+    let normalized = name.replace('\\', "/");
+    let path = Path::new(&normalized);
+    if normalized.starts_with('/') || path.is_absolute() {
+        return None;
+    }
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Normal(part) => out.push(part),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => return None,
+        }
+    }
+    (!out.as_os_str().is_empty()).then_some(out)
 }
 
 
@@ -946,10 +973,38 @@ mod tests {
     }
 
     #[test]
+    fn default_uninstall_preserves_history_and_settings() {
+        let local = Path::new(r"C:\Users\a\AppData\Local\LunathDownloadTool");
+        let roaming = Path::new(r"C:\Users\a\AppData\Roaming\LunathDownloadTool");
+        let targets = uninstall_data_targets(local, roaming, false);
+        assert!(!targets.iter().any(|p| p == local || p == roaming));
+        assert!(!targets.iter().any(|p| {
+            let n = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            n == "download-history.json" || n == "settings.json" || n == "accel-engine"
+        }));
+        for name in ["extension", "browser-extension", "extension-key.bin"] {
+            assert!(targets.contains(&local.join(name)), "默认卸载应清理本地扩展运行时：{name}");
+            assert!(targets.contains(&roaming.join(name)), "默认卸载应清理漫游扩展运行时：{name}");
+        }
+        assert!(targets.contains(&roaming.join("bridge-token.txt")));
+        assert!(targets.contains(&roaming.join("mcp-token.txt")));
+        let purge = uninstall_data_targets(local, roaming, true);
+        assert_eq!(purge, vec![local.to_path_buf(), roaming.to_path_buf()]);
+    }
+
+    #[test]
     fn payload_file_names_are_our_own_files() {
         let names = payload_file_names();
         assert!(names.contains(&PAYLOAD_APP_EXE.to_string()), "清单里必须有主程序：{names:?}");
         assert!(names.iter().all(|n| !n.is_empty() && !n.ends_with('/')), "只收文件，不收目录：{names:?}");
         assert!(names.iter().all(|n| !n.starts_with('/') && !n.split('/').any(|p| p == "..")), "不能出现绝对路径或穿越：{names:?}");
+    }
+
+    #[test]
+    fn payload_relative_paths_reject_drive_roots_and_parent_components() {
+        assert!(safe_payload_relative_path("文档/使用协议.md").is_some());
+        for bad in ["/etc/passwd", r"\Windows\x", "C:/Users/x", r"C:\Users\x", "//server/share/a", "../x", "a/../../b", ""] {
+            assert!(safe_payload_relative_path(bad).is_none(), "应拒绝不安全路径: {bad}");
+        }
     }
 }

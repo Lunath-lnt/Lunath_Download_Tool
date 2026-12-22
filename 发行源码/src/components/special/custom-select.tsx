@@ -31,10 +31,16 @@ export function CustomSelect({
   direction = "down"
 }: CustomSelectProps) {
   const [isOpen, setIsOpen] = useState(false);
-  const [dropdownPos, setDropdownPos] = useState<{ top?: number; bottom?: number; left: number; width: number } | null>(null);
+  const [dropdownPos, setDropdownPos] = useState<{
+    top?: number;
+    bottom?: number;
+    left: number;
+    width: number;
+    maxH: number;
+  } | null>(null);
   const selectRef = useRef<HTMLDivElement>(null);
   const dropdownRef = useRef<HTMLDivElement>(null);
-  
+
   const textColor = useColorModeValue("gray.700", "#ffffff");
   const iconColor = useColorModeValue("gray.500", "#999999");
   const dropdownBg = useColorModeValue("white", "#111111");
@@ -45,12 +51,62 @@ export function CustomSelect({
   const itemText = useColorModeValue("gray.600", "#cccccc");
   const itemTextActive = useColorModeValue("gray.900", getActiveColor());
 
+  // 视口边距与下拉最大高度（与下方 maxH 样式保持一致）。
+  const VIEWPORT_MARGIN = 8;
+  const DROPDOWN_MAX_H = 280;
+
+  /**
+   * 依据触发区在视口中的实时位置决定展开方向：
+   * - 默认向下（direction="down"），仅当下方空间放不下【且】上方空间更大时
+   *   才自动翻转为向上，避免浮层被视口底部裁掉且页面无法再滚动看到；
+   * - 显式 direction="up" 始终向上；
+   * - 同时按所选方向的可用空间收紧 maxH，极端情况下也不会超出视口。
+   */
+  const measureDropdown = useCallback(() => {
+    const el = selectRef.current;
+    if (!el) return null;
+    const rect = el.getBoundingClientRect();
+    const viewportW = window.innerWidth;
+    const viewportH = window.innerHeight;
+    // 估算选项总高度：单行选项约 40px（py-2 + 文本行高），长文本会换行，
+    // 由 maxH 截断并内部滚动兜底。
+    const desiredH = Math.min(DROPDOWN_MAX_H, Math.max(44, options.length * 40 + 8));
+    const spaceBelow = Math.max(0, viewportH - rect.bottom - 4 - VIEWPORT_MARGIN);
+    const spaceAbove = Math.max(0, rect.top - 4 - VIEWPORT_MARGIN);
+
+    let placement: "up" | "down" = "down";
+    if (direction === "up") {
+      placement = "up";
+    } else if (spaceBelow < desiredH && spaceAbove > spaceBelow) {
+      placement = "up";
+    }
+    const available = placement === "up" ? spaceAbove : spaceBelow;
+    const maxH = Math.max(96, Math.min(DROPDOWN_MAX_H, Math.floor(available)));
+    const width = rect.width;
+    const left = Math.max(VIEWPORT_MARGIN, Math.min(rect.left, viewportW - width - VIEWPORT_MARGIN));
+
+    if (placement === "up") {
+      return {
+        bottom: viewportH - rect.top + 4,
+        left,
+        width,
+        maxH,
+      };
+    }
+    return {
+      top: rect.bottom + 4,
+      left,
+      width,
+      maxH,
+    };
+  }, [direction, options.length]);
+
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
       const target = event.target as Node;
       const isClickInsideSelect = selectRef.current?.contains(target);
       const isClickInsideDropdown = dropdownRef.current?.contains(target);
-      
+
       if (!isClickInsideSelect && !isClickInsideDropdown) {
         setIsOpen(false);
       }
@@ -62,25 +118,18 @@ export function CustomSelect({
 
   // Set initial position when opening
   useEffect(() => {
-    if (isOpen && selectRef.current) {
-      const rect = selectRef.current.getBoundingClientRect();
-      if (direction === "up") {
-        setDropdownPos({
-          bottom: window.innerHeight - rect.top + 4,
-          left: rect.left,
-          width: rect.width,
-        });
-      } else {
-        setDropdownPos({
-          top: rect.bottom + 4,
-          left: rect.left,
-          width: rect.width,
-        });
-      }
-    } else {
-      setDropdownPos(null);
+    if (isOpen) {
+      const layout = measureDropdown();
+      setDropdownPos(layout);
+      // 打开后字体/布局落定再量一次，避免首帧 rect 尚未稳定导致方向误判。
+      const raf = requestAnimationFrame(() => {
+        const again = measureDropdown();
+        if (again) setDropdownPos(again);
+      });
+      return () => cancelAnimationFrame(raf);
     }
-  }, [isOpen, direction]);
+    setDropdownPos(null);
+  }, [isOpen, measureDropdown]);
 
   // 浮层是 createPortal 出来的，跟着页面滚会看起来"钉在屏幕中间不走"，
   // 所以页面滚动时要收起。但浮层自己在列表里滚动（线程档位列表超过 280px 高）
@@ -183,8 +232,9 @@ export function CustomSelect({
             borderRadius="lg"
             boxShadow="2xl"
             zIndex={99999}
-            maxH="280px"
+            maxH={`${dropdownPos.maxH}px`}
             overflowY="auto"
+            data-placement={dropdownPos.top !== undefined ? "down" : "up"}
             sx={{
               "&::-webkit-scrollbar": {
                 width: "6px",

@@ -1,6 +1,6 @@
 [package]
 name = "lunath-download-tool"
-version = "1.3.2"
+version = "1.4.0"
 description = "Lunath Download Tool - 多线程动态分段下载工具"
 authors = ["Lunath"]
 license = "GPL-3.0"
@@ -30,7 +30,7 @@ custom-protocol = ["tauri/custom-protocol"]
 
 [lib]
 name = "lunath_download_tool_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2.5", features = [] }
@@ -41,14 +41,12 @@ tokio-util = { version = "0.7", features = ["io"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
 serde = { version = "1.0", features = ["derive"] }
 log = "0.4"
-filetime = "0.2"
-tauri = { version = "2.10", features = ["protocol-asset", "tray-icon", "image-png"] }
+tauri = { version = "2.10", features = ["tray-icon", "image-png"] }
 tauri-plugin-log = "2"
 tauri-plugin-fs = "2"
 tauri-plugin-store = "2"
 tauri-plugin-os = "2"
 tauri-plugin-single-instance = "2"
-reqwest = { version = "0.11", features = ["stream", "json", "blocking", "cookies"] }
 tokio = { version = "1", features = ["full"] }
 futures-util = "0.3"
 dirs = "5.0"
@@ -60,8 +58,15 @@ url = "2"
 axum = "0.7"
 tower-http = { version = "0.5", features = ["cors", "trace"] }
 sha2 = "0.10"
-tauri-plugin-opener = "2"
 tauri-plugin-clipboard-manager = "2"
+uuid = { version = "1", features = ["v4"] }
+librqbit = { version = "9.1", default-features = false, features = ["rust-tls"] }
+
+[patch.crates-io]
+librqbit-utp = { path = "vendor/librqbit-utp" }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"

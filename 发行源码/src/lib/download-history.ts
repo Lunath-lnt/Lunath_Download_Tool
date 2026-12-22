@@ -36,6 +36,11 @@ export interface DownloadHistoryItem {
   avgBps?: number;
   /** 实际传输耗时（毫秒，不含探测/准备）。旧记录缺省为 0。 */
   elapsedMs?: number;
+  protocol?: string;
+  proxyLabel?: string;
+  startedAt?: number;
+  queueWaitMs?: number;
+  resumeCount?: number;
 }
 
 /** 展示用历史列表条数上限（后端也会截断，这里再兜一层）。 */
@@ -74,6 +79,11 @@ export function normalizeHistory(raw: unknown): DownloadHistoryItem[] {
       peakConns: Math.max(0, Math.round(toFiniteNumber(r.peakConns))),
       avgBps: Math.max(0, Math.round(toFiniteNumber(r.avgBps))),
       elapsedMs: Math.max(0, Math.round(toFiniteNumber(r.elapsedMs))),
+      protocol: typeof r.protocol === "string" ? r.protocol : "",
+      proxyLabel: typeof r.proxyLabel === "string" ? r.proxyLabel : "",
+      startedAt: Math.max(0, Math.round(toFiniteNumber(r.startedAt))),
+      queueWaitMs: Math.max(0, Math.round(toFiniteNumber(r.queueWaitMs))),
+      resumeCount: Math.max(0, Math.round(toFiniteNumber(r.resumeCount))),
     });
   }
   return out;

@@ -5,6 +5,7 @@
 //! 状态码语义（对齐上游）：0=等待 1=下载中 2=暂停 3=完成 4=错误 5=准备中。
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Once};
@@ -18,30 +19,64 @@ use tokio_util::sync::CancellationToken;
 use nx_dl_engine::cdn::NodePool;
 use nx_dl_engine::db::Db;
 use nx_dl_engine::downloader::{
-    build_client, dedup_filename, resolve_file_info, DownloadError, ProgressUpdate, RequestSpec,
-    TEMP_EXT,
+    build_client, build_pinned_client, dedup_filename, resolve_file_info, DownloadError,
+    ProgressUpdate, RequestBodyDecoded, RequestSpec, TEMP_EXT,
 };
 use nx_dl_engine::events::{EngineEvent, EventSink};
-use nx_dl_engine::proxy_config::ProxyConfig;
+use nx_dl_engine::proxy_config::{ProxyConfig, ProxyMode};
 use nx_dl_engine::segment_advisor::{advise_static, AdvisorInput};
 use nx_dl_engine::segment_coordinator::{
     load_domain_conn_caps, run_coordinated_download, ReportScope,
 };
 use nx_dl_engine::speed_limiter::SpeedLimiter;
 
-/// 每个任务新建一个 HTTP 客户端（连接池随任务结束释放）。
+/// 任务级客户端与不敏感的多上游开关。
 ///
-/// 旧实现是进程级共享客户端，想复用“已证明快”的连接；但站点会按连接做
-/// 限速/配额，上一个任务跑完后这些连接本身已经处于被限速状态，下一个任务
-/// 接着用就能把 156 MB/s 直接拖到 30~40 MB/s（实测同进程第二个任务必掉、
-/// 重启进程后同配置立刻恢复 156.6）。每个任务独立连接池后，任务内仍复用
-/// 连接（48 段/24 worker 不重复握手），任务之间不再互相污染。
-fn shared_client() -> Result<nx_dl_engine::reqwest::Client, String> {
-    let proxy = ProxyConfig {
-        mode: nx_dl_engine::proxy_config::ProxyMode::System,
-        ..Default::default()
-    };
-    build_client(&proxy, "").map_err(|e| e.to_string())
+/// 不保留代理密码：只有确认直连时才允许为每个 DNS 上游建立钉定客户端。
+#[derive(Clone)]
+struct TaskClient {
+    client: nx_dl_engine::reqwest::Client,
+    proxy_label: String,
+    allow_multi_node: bool,
+    public_only_redirects: bool,
+}
+
+/// 每个任务按目标 URL 选择代理并新建独立客户端。连接池随任务结束释放，
+/// 避免上一个任务被站点限速后污染同进程后续任务。
+fn client_for_url(
+    app: &AppHandle,
+    url: &str,
+    public_only_redirects: bool,
+) -> Result<TaskClient, String> {
+    let (proxy, label) = crate::proxy_manager::proxy_config_for_url(app, url)?;
+    let client = if public_only_redirects {
+        nx_dl_engine::downloader::build_client_with_redirect_guard(&proxy, "")
+    } else {
+        build_client(&proxy, "")
+    }
+    .map_err(|e| format!("构建下载客户端失败：{e}"))?;
+    let allow_multi_node =
+        !public_only_redirects && matches!(&proxy.mode, ProxyMode::None | ProxyMode::Auto);
+    Ok(TaskClient {
+        client,
+        proxy_label: label,
+        allow_multi_node,
+        public_only_redirects,
+    })
+}
+
+/// Windows 多段任务的分段临时目录（与 nx-dl-engine 的命名约定保持一致）。
+fn parts_dir_for(temp_path: &std::path::Path) -> PathBuf {
+    let mut name = temp_path.as_os_str().to_os_string();
+    name.push(".parts");
+    PathBuf::from(name)
+}
+
+/// 与引擎 parts_mode_enabled 同一口径：Windows、文件 >= 2 MB，且未强制 legacy。
+fn parts_mode_will_use(total_bytes: i64) -> bool {
+    cfg!(windows)
+        && total_bytes >= 2 * 1024 * 1024
+        && std::env::var_os("LUNATH_DL_LEGACY_SINGLEFILE").is_none()
 }
 
 /// 引擎状态目录（域名连接策略学习缓存等持久化位置）。
@@ -50,6 +85,13 @@ fn engine_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
         .join("LunathDownloadTool")
         .join("accel-engine")
+}
+
+/// 代理或站点策略变化后清空域名连接学习缓存。
+pub async fn clear_site_learning_cache() -> Result<(), String> {
+    let db = Db::open(&engine_dir()).await.map_err(|e| e.to_string())?;
+    nx_dl_engine::segment_coordinator::clear_domain_conn_caps(&db);
+    Ok(())
 }
 
 /// 下载目录的解析规则：应用内「下载位置」设置 > 系统下载目录。
@@ -79,11 +121,16 @@ pub async fn engine_db_check() -> Result<String, String> {
 }
 
 /// 状态码（对齐上游）：0=等待 1=下载中 2=暂停 3=完成 4=错误 5=准备中。
+const STATUS_PENDING: i32 = 0;
 const STATUS_PAUSED: i32 = 2;
 const STATUS_COMPLETED: i32 = 3;
 const STATUS_ERROR: i32 = 4;
 /// 数据已收完，正在 sync/rename 合并落盘（NDM 的“合并中”阶段）。
 const STATUS_FINALIZING: i32 = 6;
+
+const DEFAULT_MAX_CONCURRENT: usize = 5;
+const MIN_MAX_CONCURRENT: usize = 1;
+const MAX_MAX_CONCURRENT: usize = 30;
 
 // ---------------------------------------------------------------------------
 // 任务注册表
@@ -137,6 +184,16 @@ pub struct TaskEntry {
     pub download_elapsed_ms: AtomicI64,
     /// 实际传输字节数（与 download_elapsed_ms 配对，用于准确平均速）。
     pub download_bytes: AtomicI64,
+    /// 任务创建时间（Unix 毫秒，用于历史详情）。
+    pub created_at_ms: i64,
+    /// 首次真正进入运行队列的时间（Unix 毫秒；0 = 尚未开始）。
+    pub first_started_ms: AtomicI64,
+    /// 自定义队列次序（数字越小越先；默认等于 created_seq）。
+    pub queue_order: AtomicI64,
+    /// 当前任务所选代理的脱敏说明。
+    pub proxy_label: Mutex<String>,
+    /// 用户继续任务的次数，供历史详情展示。
+    pub resume_count: AtomicI64,
 }
 
 impl TaskEntry {
@@ -165,6 +222,24 @@ static TASKS: LazyLock<Mutex<HashMap<String, Arc<TaskEntry>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 /// 会话内任务创建序号，用于注册表裁剪时保留最近项
 static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// 占用同时下载槽位的任务 id → runner 代次。
+static ACTIVE_RUNNERS: LazyLock<Mutex<HashMap<String, i64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+struct QueuedRunner {
+    app: AppHandle,
+    entry: Arc<TaskEntry>,
+    task_client: TaskClient,
+    info: nx_dl_engine::downloader::FileInfo,
+    spec: RequestSpec,
+    db: Db,
+    max_segments: i32,
+}
+
+/// 已探测完成、等待并发槽位的任务；出队时不重新请求一次性签名 URL。
+static PENDING_RUNNERS: LazyLock<Mutex<HashMap<String, QueuedRunner>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static SCHEDULER_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 /// 注册表内存里最多保留的终态（完成/错误）条目数，防止长会话内无界增长。
 /// 活跃/进行中任务永远保留；超出部分仅从内存移除，历史仍可从持久层恢复。
 const MAX_FINISHED_TASKS: usize = 50;
@@ -276,6 +351,21 @@ pub struct DownloadHistoryItem {
     /// 实际传输耗时（毫秒，不含探测/准备）。旧记录缺省为 0。
     #[serde(default)]
     pub elapsed_ms: i64,
+    /// HTTP 单流 / Range 多段等协议说明。
+    #[serde(default)]
+    pub protocol: String,
+    /// 脱敏后的代理说明（直连 / 系统代理 / 配置名称）。
+    #[serde(default)]
+    pub proxy_label: String,
+    /// 创建时间（Unix 毫秒）。
+    #[serde(default)]
+    pub started_at: i64,
+    /// 从创建到获得并发槽位的等待耗时（毫秒）。
+    #[serde(default)]
+    pub queue_wait_ms: i64,
+    /// 被用户恢复的次数。
+    #[serde(default)]
+    pub resume_count: i64,
 }
 
 /// 历史记录文件所在目录：%LOCALAPPDATA%\LunathDownloadTool
@@ -296,6 +386,117 @@ fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// 请求规格持久化（恢复时保留 Cookie / Referer / 额外请求头）
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum StoredRequestPart {
+    Form { pairs: Vec<(String, String)> },
+    Urlencoded { raw: String },
+    Raw {
+        bytes: Vec<u8>,
+        content_type: Option<String>,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredRequestSpec {
+    method: String,
+    cookies: String,
+    referrer: String,
+    extra_headers: HashMap<String, String>,
+    body: Option<StoredRequestPart>,
+}
+
+/// 普通手动链接就是空 GET，恢复时 decode(None) 已经等价于空 GET；
+/// 没有必要为它额外加密并多写一次状态库，避免给常规下载增加启动延迟。
+fn request_spec_needs_persistence(spec: &RequestSpec) -> bool {
+    spec.method != nx_dl_engine::reqwest::Method::GET
+        || !spec.cookies.is_empty()
+        || !spec.referrer.is_empty()
+        || !spec.extra_headers.is_empty()
+        || spec.body.is_some()
+}
+
+fn encode_request_spec(spec: &RequestSpec) -> Result<serde_json::Value, String> {
+    let body = match &spec.body {
+        None => None,
+        Some(RequestBodyDecoded::Form(pairs)) => {
+            Some(StoredRequestPart::Form { pairs: pairs.clone() })
+        }
+        Some(RequestBodyDecoded::Urlencoded(raw)) => {
+            Some(StoredRequestPart::Urlencoded { raw: raw.clone() })
+        }
+        Some(RequestBodyDecoded::Raw { bytes, content_type }) => Some(StoredRequestPart::Raw {
+            bytes: bytes.clone(),
+            content_type: content_type.clone(),
+        }),
+    };
+    let plain = serde_json::to_string(&StoredRequestSpec {
+        method: spec.method.as_str().to_string(),
+        cookies: spec.cookies.clone(),
+        referrer: spec.referrer.clone(),
+        extra_headers: spec.extra_headers.clone(),
+        body,
+    })
+    .map_err(|e| format!("序列化请求规格失败：{e}"))?;
+    let protected = crate::proxy_manager::protect_secret(&plain)?;
+    Ok(serde_json::json!({ "version": 1, "dpapi": protected }))
+}
+
+fn decode_request_spec(value: Option<serde_json::Value>) -> RequestSpec {
+    let Some(value) = value else {
+        return RequestSpec::empty_get();
+    };
+    let Some(protected) = value.get("dpapi").and_then(|v| v.as_str()) else {
+        log::warn!("[accel] 持久化请求规格缺少加密字段，安全回退为空 GET");
+        return RequestSpec::empty_get();
+    };
+    let plain = match crate::proxy_manager::unprotect_secret(protected) {
+        Ok(v) => v,
+        Err(e) => {
+            log::warn!("[accel] 解密持久化请求规格失败：{e}");
+            return RequestSpec::empty_get();
+        }
+    };
+    let stored: StoredRequestSpec = match serde_json::from_str(&plain) {
+        Ok(v) => v,
+        Err(e) => {
+            log::warn!("[accel] 解析持久化请求规格失败：{e}");
+            return RequestSpec::empty_get();
+        }
+    };
+    let mut method = reqwest_method(&stored.method);
+    if method == nx_dl_engine::reqwest::Method::OPTIONS {
+        method = nx_dl_engine::reqwest::Method::GET;
+    }
+    let body = stored.body.map(|part| match part {
+        StoredRequestPart::Form { pairs } => RequestBodyDecoded::Form(pairs),
+        StoredRequestPart::Urlencoded { raw } => RequestBodyDecoded::Urlencoded(raw),
+        StoredRequestPart::Raw {
+            bytes,
+            content_type,
+        } => RequestBodyDecoded::Raw {
+            bytes,
+            content_type,
+        },
+    });
+    RequestSpec {
+        method,
+        cookies: stored.cookies,
+        referrer: stored.referrer,
+        extra_headers: stored.extra_headers,
+        body,
+    }
+}
+
+fn reqwest_method(raw: &str) -> nx_dl_engine::reqwest::Method {
+    nx_dl_engine::reqwest::Method::from_bytes(raw.trim().to_ascii_uppercase().as_bytes())
+        .unwrap_or(nx_dl_engine::reqwest::Method::GET)
 }
 
 /// 读取全部历史记录。文件缺失或损坏时返回空列表（不 panic）。
@@ -383,6 +584,24 @@ fn record_history(entry: &TaskEntry, status: &str, size: i64) {
                 entry.started_at.elapsed().as_millis() as i64
             }
         },
+        protocol: if entry.url.starts_with("magnet:") {
+            "BitTorrent".to_string()
+        } else if entry.max_segments.load(Ordering::Relaxed) > 0 {
+            "HTTP Range".to_string()
+        } else {
+            "HTTP 自适应".to_string()
+        },
+        proxy_label: entry.proxy_label.lock().unwrap().clone(),
+        started_at: entry.created_at_ms,
+        queue_wait_ms: {
+            let first = entry.first_started_ms.load(Ordering::Relaxed);
+            if first > 0 {
+                first.saturating_sub(entry.created_at_ms).max(0)
+            } else {
+                0
+            }
+        },
+        resume_count: entry.resume_count.load(Ordering::Relaxed),
     });
 }
 
@@ -399,13 +618,39 @@ pub async fn accel_history(limit: Option<usize>) -> Vec<DownloadHistoryItem> {
 
 /// 清空历史记录。
 #[tauri::command]
-pub async fn accel_history_clear() -> Result<(), String> {
+pub async fn accel_history_clear(app: AppHandle) -> Result<(), String> {
+    let _guard = HISTORY_WRITE_LOCK
+        .lock()
+        .map_err(|_| "清空下载历史失败：历史写入锁异常".to_string())?;
     let dir = history_dir();
-    let _ = std::fs::create_dir_all(&dir);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("清空下载历史失败：{e}"))?;
     let path = history_path();
     if path.exists() {
         std::fs::remove_file(&path).map_err(|e| format!("清空下载历史失败: {e}"))?;
     }
+    // 之前异常退出遗留的原子写入临时文件同样包含完整 URL/路径，清空时一并清除。
+    for entry in std::fs::read_dir(&dir).map_err(|e| format!("读取历史目录失败：{e}"))? {
+        let entry = entry.map_err(|e| format!("读取历史临时文件失败：{e}"))?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with("download-history.json.tmp-") {
+            std::fs::remove_file(entry.path())
+                .map_err(|e| format!("清理历史临时文件失败：{e}"))?;
+        }
+    }
+    drop(_guard);
+    // 清掉 accel_state.json 中已完成任务的 URL/目录/文件名与请求规格，
+    // 同时保留真正未完成的分段任务供断点续传。
+    let db = Db::open(&engine_dir())
+        .await
+        .map_err(|e| format!("清空引擎历史任务失败：{e}"))?;
+    db.clear_completed_tasks()
+        .await
+        .map_err(|e| format!("清空引擎历史任务失败：{e}"))?;
+    crate::settings::save_settings_value(
+        &app,
+        "paused_tasks",
+        serde_json::json!([]),
+    )?;
     Ok(())
 }
 
@@ -434,6 +679,143 @@ fn snapshot(entry: &TaskEntry, speed_bps: i64, segments: Vec<SegmentDto>) -> Acc
         max_segments: entry.max_segments.load(Ordering::Relaxed),
         created_seq: entry.created_seq,
     }
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingQueueItem {
+    pub id: String,
+    pub file_name: String,
+    pub total_bytes: i64,
+    pub downloaded_bytes: i64,
+    pub queue_order: i64,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueStatus {
+    pub limit: usize,
+    pub strategy: String,
+    pub active_ids: Vec<String>,
+    pub pending: Vec<PendingQueueItem>,
+}
+
+pub fn accel_queue_status(app: &AppHandle) -> QueueStatus {
+    let strategy = queue_strategy_setting(app);
+    let active_ids = ACTIVE_RUNNERS
+        .lock()
+        .unwrap()
+        .keys()
+        .filter(|id| task_alive(id))
+        .cloned()
+        .collect();
+    let pending_lock = PENDING_RUNNERS.lock().unwrap();
+    let mut pending_refs: Vec<&QueuedRunner> = pending_lock
+        .values()
+        .filter(|q| registry_owns(&q.entry))
+        .collect();
+    pending_refs.sort_by(|a, b| pending_sort_compare(&strategy, a, b));
+    let pending = pending_refs
+        .into_iter()
+        .map(|q| PendingQueueItem {
+            id: q.entry.id.clone(),
+            file_name: q.entry.file_name.clone(),
+            total_bytes: q.entry.total_bytes.load(Ordering::Relaxed),
+            downloaded_bytes: q.entry.downloaded_bytes.load(Ordering::Relaxed),
+            queue_order: q.entry.queue_order.load(Ordering::Relaxed),
+        })
+        .collect();
+    QueueStatus {
+        limit: max_concurrent_setting(app),
+        strategy,
+        active_ids,
+        pending,
+    }
+}
+
+#[tauri::command]
+pub fn accel_get_queue_settings(app: AppHandle) -> QueueStatus {
+    accel_queue_status(&app)
+}
+
+#[tauri::command]
+pub fn accel_set_max_concurrent(app: AppHandle, limit: u32) -> Result<(), String> {
+    let limit = limit as usize;
+    if !(MIN_MAX_CONCURRENT..=MAX_MAX_CONCURRENT).contains(&limit) {
+        return Err(format!(
+            "同时下载数必须在 {MIN_MAX_CONCURRENT}-{MAX_MAX_CONCURRENT} 之间"
+        ));
+    }
+    crate::settings::save_settings_value(&app, "accel_max_concurrent", serde_json::json!(limit))?;
+    dispatch_queued(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn accel_set_queue_strategy(app: AppHandle, strategy: String) -> Result<(), String> {
+    if !matches!(
+        strategy.as_str(),
+        "fifo" | "lifo" | "name" | "size" | "custom"
+    ) {
+        return Err("队列排序策略不合法".into());
+    }
+    crate::settings::save_settings_value(
+        &app,
+        "accel_queue_strategy",
+        serde_json::json!(strategy),
+    )?;
+    dispatch_queued(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn accel_queue_move(app: AppHandle, id: String, direction: String) -> Result<(), String> {
+    if direction != "up" && direction != "down" {
+        return Err("队列移动方向只能是 up 或 down".into());
+    }
+    let _scheduler = SCHEDULER_LOCK.lock().unwrap();
+    let strategy = queue_strategy_setting(&app);
+    let pending = PENDING_RUNNERS.lock().unwrap();
+    let mut ids: Vec<String> = pending.keys().cloned().collect();
+    ids.sort_by(|a, b| {
+        pending
+            .get(a)
+            .zip(pending.get(b))
+            .map(|(qa, qb)| pending_sort_compare(&strategy, qa, qb))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let Some(pos) = ids.iter().position(|x| x == &id) else {
+        return Err("该任务不在等待队列中".into());
+    };
+    let target = if direction == "up" {
+        pos.checked_sub(1)
+    } else if pos + 1 < ids.len() {
+        Some(pos + 1)
+    } else {
+        None
+    };
+    let Some(target) = target else {
+        return Ok(());
+    };
+    let other_id = ids[target].clone();
+    let (a_order, b_order) = {
+        let a = pending.get(&id).ok_or_else(|| "等待任务不存在".to_string())?;
+        let b = pending
+            .get(&other_id)
+            .ok_or_else(|| "目标等待任务不存在".to_string())?;
+        (
+            a.entry.queue_order.load(Ordering::Relaxed),
+            b.entry.queue_order.load(Ordering::Relaxed),
+        )
+    };
+    if let Some(a) = pending.get(&id) {
+        a.entry.queue_order.store(b_order, Ordering::Relaxed);
+    }
+    if let Some(b) = pending.get(&other_id) {
+        b.entry.queue_order.store(a_order, Ordering::Relaxed);
+    }
+    drop(pending);
+    crate::settings::save_settings_value(&app, "accel_queue_strategy", serde_json::json!("custom"))
 }
 
 // ---------------------------------------------------------------------------
@@ -562,6 +944,7 @@ pub async fn accel_start_impl(
 
     let final_path = dir.join(&name);
     let temp_path = PathBuf::from(format!("{}{}", final_path.display(), TEMP_EXT));
+    let created_seq = SEQ.fetch_add(1, Ordering::Relaxed);
 
     // 占位任务：status=5 准备中、total=0。弹窗与界面立刻可见，探测在后台跑。
     let entry = Arc::new(TaskEntry {
@@ -575,7 +958,7 @@ pub async fn accel_start_impl(
         downloaded_bytes: AtomicI64::new(0),
         status: AtomicI32::new(5),
         error_message: Mutex::new(String::new()),
-        created_seq: SEQ.fetch_add(1, Ordering::Relaxed),
+        created_seq,
         started_at: Instant::now(),
         explicit_cancel: AtomicBool::new(false),
         cancel: Mutex::new(CancellationToken::new()),
@@ -588,6 +971,11 @@ pub async fn accel_start_impl(
         download_elapsed_ms: AtomicI64::new(0),
         download_bytes: AtomicI64::new(0),
         max_segments: AtomicI32::new(max_segments.unwrap_or(0)),
+        created_at_ms: now_ms(),
+        first_started_ms: AtomicI64::new(0),
+        queue_order: AtomicI64::new(created_seq as i64),
+        proxy_label: Mutex::new("待探测".to_string()),
+        resume_count: AtomicI64::new(0),
     });
     tasks().lock().unwrap().insert(entry.id.clone(), entry.clone());
     drop(name_guard);
@@ -604,6 +992,8 @@ pub async fn accel_start_impl(
     let spawn_source = source.to_string();
     let spawn_segments = max_segments.unwrap_or(0);
     tokio::spawn(async move {
+        let failure_app = spawn_app.clone();
+        let failure_entry = spawn_entry.clone();
         if let Err(e) = prepare_and_launch(
             spawn_app,
             spawn_entry,
@@ -616,6 +1006,22 @@ pub async fn accel_start_impl(
         .await
         {
             log::warn!("[accel] prepare failed: {e}");
+            // 探测完成后的任何启动错误都不能把任务永久留在“准备中”。
+            // 若任务仍归注册表所有，转为失败历史并通知前端；用户已取消则保持静默。
+            let removed = tasks().lock().unwrap().remove(&failure_entry.id);
+            if let Some(entry) = removed {
+                if !entry.explicit_cancel.load(Ordering::Relaxed) {
+                    entry.token().cancel();
+                    entry.status.store(STATUS_ERROR, Ordering::Relaxed);
+                    *entry.error_message.lock().unwrap() = e.clone();
+                    record_history(
+                        &entry,
+                        HISTORY_STATUS_FAILED,
+                        entry.downloaded_bytes.load(Ordering::Relaxed),
+                    );
+                    crate::dl_popup::emit_task_removed(&failure_app, &entry.id);
+                }
+            }
         }
     });
 
@@ -650,12 +1056,16 @@ async fn prepare_and_launch(
     // 探测结束后只改标题（rebind_task），不再开第二个窗。
     crate::dl_popup::show_task_popup(&app, &placeholder.id, &placeholder.file_name, &url, &source);
 
-    let client = shared_client()?;
+    // MCP 创建的下载在后续每一跳重定向都要继续满足「仅公网 http(s)」，
+    // 防止公网短链 302 到 127.0.0.1 / 内网地址形成 SSRF。
+    let public_only_redirects = source == "mcp";
+    let task_client = client_for_url(&app, &url, public_only_redirects)?;
+    *placeholder.proxy_label.lock().unwrap() = task_client.proxy_label.clone();
     let mut spec = RequestSpec::empty_get();
     if let Some(headers) = headers {
         spec.extra_headers = headers;
     }
-    let info = match resolve_file_info(&client, &url, &spec).await {
+    let info = match resolve_file_info(&task_client.client, &url, &spec).await {
         Ok(i) => i,
         Err(e) => {
             // 探测失败：占位任务转错误态并写历史（界面显示失败原因，可重试）
@@ -670,7 +1080,6 @@ async fn prepare_and_launch(
             return Err(format!("探测失败：{e}"));
         }
     };
-
     // 占位任务在探测期间被取消？
     let alive = tasks().lock().unwrap().contains_key(&placeholder.id);
     if !alive {
@@ -692,12 +1101,16 @@ async fn prepare_and_launch(
 
     // 磁盘空间预检（上游 disk_space 同语义：预分配前确认可用空间）
     if info.total_bytes > 0 {
-        let needed = info.total_bytes as u64 + 256 * 1024 * 1024;
+        // Windows 分段模式：下载阶段写 part 文件，合并阶段还要同时生成最终
+        // 临时文件，峰值占用约为 2×文件大小；提前按峰值校验，避免下载完后
+        // 才发现空间不足无法合并。
+        let copies = if parts_mode_will_use(info.total_bytes) { 2 } else { 1 };
+        let needed = info.total_bytes as u64 * copies + 256 * 1024 * 1024;
         if let Some(free) = free_disk_bytes(&placeholder.save_dir) {
             if free < needed {
                 let msg = format!(
                     "磁盘空间不足：需要 {}，剩余 {}",
-                    format_bytes_cn(info.total_bytes as u64),
+                    format_bytes_cn(needed),
                     format_bytes_cn(free)
                 );
                 let removed = tasks().lock().unwrap().remove(&placeholder.id);
@@ -737,6 +1150,11 @@ async fn prepare_and_launch(
     let _ = db
         .set_config(&format!("task_seg:{name}"), &max_segments.to_string())
         .await;
+    if public_only_redirects {
+        let _ = db
+            .set_config(&format!("task_public_only:{name}"), "1")
+            .await;
+    }
     if !info.etag.is_empty() || !info.last_modified.is_empty() {
         let _ = db.set_task_validator(&name, &info.etag, &info.last_modified).await;
     }
@@ -744,57 +1162,83 @@ async fn prepare_and_launch(
     let _ = db
         .set_task_meta(&name, &url, &placeholder.save_dir.to_string_lossy(), &name)
         .await;
+    if request_spec_needs_persistence(&spec) {
+        let stored_spec = encode_request_spec(&spec)?;
+        db.set_task_request(&name, stored_spec)
+            .await
+            .map_err(|e| format!("保存请求规格失败：{e}"))?;
+    }
 
     // 重注册：探测出的真实名与占位名不同时，换 id/路径重建 entry；
     // 相同时复用占位 entry（沿用同一 cancel 令牌与 explicit_cancel 状态）。
     let entry = if name == placeholder.id {
+        // 探测期间任务可能已被取消并从注册表移除：必须确认占位任务仍在，
+        // 否则后续会为一个已取消的任务启动 runner（或重新写回暂停态）。
+        let still_registered = tasks().lock().unwrap().contains_key(&placeholder.id);
+        if !still_registered {
+            placeholder.preparing.store(false, Ordering::SeqCst);
+            drop(name_guard);
+            return Err("任务已取消".into());
+        }
         placeholder.total_bytes.store(info.total_bytes as i64, Ordering::Relaxed);
         placeholder.clone()
     } else {
-        let removed = tasks().lock().unwrap().remove(&placeholder.id);
-        let keep_explicit_cancel = removed
-            .as_ref()
-            .map(|e| e.explicit_cancel.load(Ordering::Relaxed))
-            .unwrap_or(false);
-        let keep_pause_requested = removed
-            .as_ref()
-            .map(|e| e.pause_requested.load(Ordering::SeqCst))
-            .unwrap_or(false);
-        let cancelled = removed
-            .as_ref()
-            .map(|e| e.token().is_cancelled())
-            .unwrap_or(false);
-        let fresh = Arc::new(TaskEntry {
-            id: name.clone(),
-            url: url.clone(),
-            file_name: name.clone(),
-            save_dir: placeholder.save_dir.clone(),
-            final_path: final_path.clone(),
-            temp_path: temp_path.clone(),
-            total_bytes: AtomicI64::new(info.total_bytes as i64),
-            downloaded_bytes: AtomicI64::new(0),
-            status: AtomicI32::new(5),
-            error_message: Mutex::new(String::new()),
-            created_seq: SEQ.fetch_add(1, Ordering::Relaxed),
-            started_at: Instant::now(),
-            explicit_cancel: AtomicBool::new(keep_explicit_cancel),
-            cancel: Mutex::new(CancellationToken::new()),
-            // 暂停意图必须跟着一起搬到新 entry：否则探测期点的暂停到此为止，
-            // 新 entry 会照常下载，用户看到「暂停没反应」，之后再点继续还被拒。
-            pause_requested: AtomicBool::new(keep_pause_requested),
-            runner_gen: AtomicI64::new(0),
-            runner_active: AtomicBool::new(false),
-            preparing: AtomicBool::new(true),
-            active_conns: AtomicI32::new(0),
-            peak_conns: AtomicI32::new(0),
-            download_elapsed_ms: AtomicI64::new(0),
-            download_bytes: AtomicI64::new(0),
-            max_segments: AtomicI32::new(removed.as_ref().map(|e| e.max_segments.load(Ordering::Relaxed)).unwrap_or(0)),
-        });
-        if cancelled {
-            fresh.token().cancel();
-        }
-        tasks().lock().unwrap().insert(fresh.id.clone(), fresh.clone());
+        // 改名重注册必须与取消/暂停互斥：旧实现先 remove 释放锁、再单独 insert，
+        // 中间的窗口里 accel_cancel 会找不到占位任务而直接成功，随后新任务又被插入并启动。
+        // 整段「确认仍在 → 取出 → 继承状态 → 插入新 entry」放在同一把 TASKS 锁内完成。
+        let fresh = {
+            let mut map = tasks().lock().unwrap();
+            let Some(removed) = map.remove(&placeholder.id) else {
+                drop(map);
+                placeholder.preparing.store(false, Ordering::SeqCst);
+                drop(name_guard);
+                return Err("任务已取消".into());
+            };
+            let keep_explicit_cancel = removed.explicit_cancel.load(Ordering::Relaxed);
+            let keep_pause_requested = removed.pause_requested.load(Ordering::SeqCst);
+            let cancelled = removed.token().is_cancelled();
+            let created_seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let created_at_ms = removed.created_at_ms;
+            let queue_order = removed.queue_order.load(Ordering::Relaxed);
+            let kept_segments = removed.max_segments.load(Ordering::Relaxed);
+            let fresh = Arc::new(TaskEntry {
+                id: name.clone(),
+                url: url.clone(),
+                file_name: name.clone(),
+                save_dir: placeholder.save_dir.clone(),
+                final_path: final_path.clone(),
+                temp_path: temp_path.clone(),
+                total_bytes: AtomicI64::new(info.total_bytes as i64),
+                downloaded_bytes: AtomicI64::new(0),
+                status: AtomicI32::new(5),
+                error_message: Mutex::new(String::new()),
+                created_seq,
+                started_at: Instant::now(),
+                explicit_cancel: AtomicBool::new(keep_explicit_cancel),
+                cancel: Mutex::new(CancellationToken::new()),
+                // 暂停意图必须跟着一起搬到新 entry：否则探测期点的暂停到此为止，
+                // 新 entry 会照常下载，用户看到「暂停没反应」，之后再点继续还被拒。
+                pause_requested: AtomicBool::new(keep_pause_requested),
+                runner_gen: AtomicI64::new(0),
+                runner_active: AtomicBool::new(false),
+                preparing: AtomicBool::new(true),
+                active_conns: AtomicI32::new(0),
+                peak_conns: AtomicI32::new(0),
+                download_elapsed_ms: AtomicI64::new(0),
+                download_bytes: AtomicI64::new(0),
+                max_segments: AtomicI32::new(kept_segments),
+                created_at_ms,
+                first_started_ms: AtomicI64::new(0),
+                queue_order: AtomicI64::new(queue_order),
+                proxy_label: Mutex::new("待探测".to_string()),
+                resume_count: AtomicI64::new(0),
+            });
+            if cancelled {
+                fresh.token().cancel();
+            }
+            map.insert(fresh.id.clone(), fresh.clone());
+            fresh
+        };
         // 占位弹窗不关不重开：把窗口从旧 id 重绑到新 id，只改标题。
         // 旧实现发 accel-task-removed 让旧窗关闭、再为新 id 弹一个，用户会看到
         // 窗口闪一下/两个窗叠在一起，而且“先出现”的优势也被抵消。
@@ -803,6 +1247,10 @@ async fn prepare_and_launch(
         crate::bridge_server::retarget_request(&placeholder.id, &fresh.id);
         fresh
     };
+    // 常规情况下 entry 与 placeholder 是同一个 Arc；必须先克隆再获取写锁，
+    // 否则赋值表达式会连续锁定同一个 Mutex，任务永久卡在“准备中”。
+    let proxy_label = placeholder.proxy_label.lock().unwrap().clone();
+    *entry.proxy_label.lock().unwrap() = proxy_label;
     drop(name_guard);
 
     // 准备阶段结束（无论后面是否真的启动 runner）
@@ -826,7 +1274,15 @@ async fn prepare_and_launch(
     if entry.runner_active.load(Ordering::SeqCst) {
         return Ok(());
     }
-    spawn_runner(app, entry.clone(), client, info, spec, db, max_segments);
+    schedule_runner(
+        &app,
+        entry.clone(),
+        task_client,
+        info,
+        spec,
+        db,
+        max_segments,
+    );
     Ok(())
 }
 
@@ -844,6 +1300,9 @@ pub async fn accel_pause(app: AppHandle, id: String) -> Result<(), String> {
     if t.status.load(Ordering::Relaxed) == STATUS_COMPLETED {
         return Err("任务已完成，无需暂停".into());
     }
+    // 还在等待队列里的任务不占下载槽位，移出等待队列即可；
+    // 保留已发现的真实文件名和持久化分段元数据供「继续」重用。
+    PENDING_RUNNERS.lock().unwrap().remove(&id);
     t.mark_paused(&app);
     set_paused_flag(&app, &id, true);
     t.token().cancel();
@@ -880,6 +1339,7 @@ pub async fn accel_resume(app: AppHandle, id: String) -> Result<(), String> {
             let dir = PathBuf::from(&save_dir);
             let final_path = dir.join(&file_name);
             let temp_path = PathBuf::from(format!("{}{}", final_path.display(), TEMP_EXT));
+            let created_seq = SEQ.fetch_add(1, Ordering::Relaxed);
             let entry = Arc::new(TaskEntry {
                 id: id.clone(),
                 url,
@@ -893,7 +1353,7 @@ pub async fn accel_resume(app: AppHandle, id: String) -> Result<(), String> {
                 downloaded_bytes: AtomicI64::new(done),
                 status: AtomicI32::new(5),
                 error_message: Mutex::new(String::new()),
-                created_seq: SEQ.fetch_add(1, Ordering::Relaxed),
+                created_seq,
                 started_at: Instant::now(),
                 explicit_cancel: AtomicBool::new(false),
                 cancel: Mutex::new(CancellationToken::new()),
@@ -906,6 +1366,11 @@ pub async fn accel_resume(app: AppHandle, id: String) -> Result<(), String> {
                 download_elapsed_ms: AtomicI64::new(0),
                 download_bytes: AtomicI64::new(0),
                 max_segments: AtomicI32::new(0),
+                created_at_ms: now_ms(),
+                first_started_ms: AtomicI64::new(0),
+                queue_order: AtomicI64::new(created_seq as i64),
+                proxy_label: Mutex::new("待探测".to_string()),
+                resume_count: AtomicI64::new(0),
             });
             tasks().lock().unwrap().insert(entry.id.clone(), entry.clone());
             entry
@@ -955,8 +1420,18 @@ pub async fn accel_resume(app: AppHandle, id: String) -> Result<(), String> {
     }
     log::info!("[accel] resume {}: 旧 runner 已退出 waited={}ms", entry.id, waited_ms);
 
-    let client = shared_client()?;
-    let spec = RequestSpec::empty_get();
+    PENDING_RUNNERS.lock().unwrap().remove(&id);
+    let public_only_redirects = db
+        .get_config(&format!("task_public_only:{}", entry.id))
+        .await
+        .ok()
+        .flatten()
+        .as_deref()
+        == Some("1");
+    let task_client = client_for_url(&app, &entry.url, public_only_redirects)?;
+    *entry.proxy_label.lock().unwrap() = task_client.proxy_label.clone();
+    let spec = decode_request_spec(db.get_task_request(&id).await.ok().flatten());
+    entry.resume_count.fetch_add(1, Ordering::Relaxed);
 
     let total = entry.total_bytes.load(Ordering::Relaxed);
     let range_verified = db.get_task_range_verified(&id).await.unwrap_or(true);
@@ -986,7 +1461,7 @@ pub async fn accel_resume(app: AppHandle, id: String) -> Result<(), String> {
             .unwrap_or(0)
     };
     entry.max_segments.store(seg, Ordering::Relaxed);
-    spawn_runner(app, entry, client, info, spec, db, seg);
+    schedule_runner(&app, entry, task_client, info, spec, db, seg);
     Ok(())
 }
 
@@ -1014,6 +1489,7 @@ pub async fn accel_cancel(
     };
     match removed {
         Some(entry) => {
+            PENDING_RUNNERS.lock().unwrap().remove(&id);
             entry.token().cancel();
             entry.status.store(4, Ordering::Relaxed);
             // 标记为「用户主动取消」：worker 的暂停分支据此不写历史记录
@@ -1047,6 +1523,20 @@ pub async fn accel_cancel(
                         Ok(()) => break,
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
                         Err(_) => tokio::time::sleep(Duration::from_millis(300)).await,
+                    }
+                }
+                // Windows 分段临时目录：与主临时文件一样重试删除，避免残留。
+                let parts_dir = parts_dir_for(&temp);
+                if tokio::fs::metadata(&parts_dir).await.is_ok() {
+                    for _ in 0..20 {
+                        if tasks().lock().unwrap().contains_key(&entry.id) {
+                            break;
+                        }
+                        match tokio::fs::remove_dir_all(&parts_dir).await {
+                            Ok(()) => break,
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                            Err(_) => tokio::time::sleep(Duration::from_millis(300)).await,
+                        }
                     }
                 }
             });
@@ -1091,8 +1581,31 @@ pub async fn accel_clear_learned() -> Result<(), String> {
 pub fn accel_open_file(path: String) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        if !std::path::Path::new(&path).exists() {
+        let requested = std::path::Path::new(&path);
+        if !requested.exists() {
             return Err(format!("文件不存在: {path}"));
+        }
+        let canonical = std::fs::canonicalize(requested)
+            .map_err(|e| format!("无法解析下载文件路径：{e}"))?;
+        let from_history = read_history().iter().any(|row| {
+            std::path::Path::new(&row.save_dir)
+                .join(&row.file_name)
+                .canonicalize()
+                .ok()
+                .is_some_and(|known| known == canonical)
+        });
+        let from_active = {
+            let map = tasks().lock().unwrap();
+            map.values().any(|entry| {
+                entry
+                    .final_path
+                    .canonicalize()
+                    .ok()
+                    .is_some_and(|known| known == canonical)
+            })
+        };
+        if !from_history && !from_active {
+            return Err("只允许打开下载历史或当前下载任务中的文件".into());
         }
         use windows_sys::Win32::UI::Shell::ShellExecuteW;
         use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -1161,7 +1674,7 @@ pub async fn accel_get_speed_limit() -> u64 {
 
 /// 重启后扫描可续传任务：DB 有分段行、未完成、临时文件仍在。
 #[tauri::command]
-pub async fn accel_scan_unfinished() -> Vec<AccelTaskSnapshot> {
+pub async fn accel_scan_unfinished(app: AppHandle) -> Vec<AccelTaskSnapshot> {
     let Ok(db) = Db::open(&engine_dir()).await else {
         return Vec::new();
     };
@@ -1176,13 +1689,21 @@ pub async fn accel_scan_unfinished() -> Vec<AccelTaskSnapshot> {
             continue;
         }
         let temp_path = PathBuf::from(format!("{}{}", final_path.display(), TEMP_EXT));
-        if !temp_path.exists() {
+        if !temp_path.exists() && !parts_dir_for(&temp_path).is_dir() {
             continue;
         }
         // 注册表里活跃的同名任务以内存态为准
         if tasks().lock().unwrap().contains_key(&id) {
             continue;
         }
+        let max_segments = db
+            .get_config(&format!("task_seg:{id}"))
+            .await
+            .ok()
+            .flatten()
+            .and_then(|v| v.parse::<i32>().ok())
+            .unwrap_or(0);
+        let _ = app;
         out.push(AccelTaskSnapshot {
             id,
             url,
@@ -1195,7 +1716,7 @@ pub async fn accel_scan_unfinished() -> Vec<AccelTaskSnapshot> {
             error_message: String::new(),
             segments: Vec::new(),
             active_conns: 0,
-            max_segments: 0,
+            max_segments,
             created_seq: 0,
         });
     }
@@ -1204,7 +1725,7 @@ pub async fn accel_scan_unfinished() -> Vec<AccelTaskSnapshot> {
 
 async fn remove_state_rows(task_id: &str) -> Result<(), String> {
     let db = Db::open(&engine_dir()).await.map_err(|e| e.to_string())?;
-    db.delete_segments(task_id).await.map_err(|e| e.to_string())
+    db.remove_task(task_id).await.map_err(|e| e.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -1295,41 +1816,203 @@ fn registry_owns(entry: &Arc<TaskEntry>) -> bool {
         .unwrap_or(false)
 }
 
-fn spawn_runner(
+fn max_concurrent_setting(app: &AppHandle) -> usize {
+    crate::settings::read_settings_value(app, "accel_max_concurrent")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize)
+        .unwrap_or(DEFAULT_MAX_CONCURRENT)
+        .clamp(MIN_MAX_CONCURRENT, MAX_MAX_CONCURRENT)
+}
+
+fn queue_strategy_setting(app: &AppHandle) -> String {
+    match crate::settings::read_settings_value(app, "accel_queue_strategy")
+        .and_then(|v| v.as_str().map(str::to_string))
+    {
+        Some(v)
+            if matches!(
+                v.as_str(),
+                "fifo" | "lifo" | "name" | "size" | "custom"
+            ) =>
+        {
+            v
+        }
+        _ => "fifo".to_string(),
+    }
+}
+
+fn spawn_runner_actual(
     app: AppHandle,
     entry: Arc<TaskEntry>,
-    client: nx_dl_engine::reqwest::Client,
+    task_client: TaskClient,
     info: nx_dl_engine::downloader::FileInfo,
     spec: RequestSpec,
     db: Db,
     max_segments: i32,
 ) {
-    // 探测/继续期间任务可能已经被取消并从注册表移除；此时绝不能再起 runner，
-    // 否则卡片消失了文件还在后台下，甚至写出 completed 历史。
     if !registry_owns(&entry) {
         log::info!("[accel] spawn skipped (task removed): {}", entry.id);
         return;
     }
-    // 新一代 runner：旧 runner（暂停收尾中的那个）从这一刻起作废，它的终态
-    // 写入不再生效，不会把刚「继续」起来的任务又改回暂停/失败。
+    let now = now_ms();
+    let _ = entry.first_started_ms.compare_exchange(
+        0,
+        now,
+        Ordering::SeqCst,
+        Ordering::Relaxed,
+    );
     let gen = entry.runner_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    ACTIVE_RUNNERS
+        .lock()
+        .unwrap()
+        .insert(entry.id.clone(), gen);
     entry.runner_active.store(true, Ordering::SeqCst);
-    // 注意：这里只换令牌，不动 pause_requested —— 探测阶段点的暂停必须能被
-    // run_task 在启动前看到（旧实现 swap 掉令牌就再也看不到取消信号了）。
     let token = entry.swap_token();
+    let wrapper_app = app.clone();
     tokio::spawn(async move {
-        run_task(app, entry.clone(), client, info, spec, db, max_segments, token, gen).await;
+        run_task(
+            app,
+            entry.clone(),
+            task_client,
+            info,
+            spec,
+            db,
+            max_segments,
+            token,
+            gen,
+        )
+        .await;
+        {
+            let mut active = ACTIVE_RUNNERS.lock().unwrap();
+            if active.get(&entry.id).copied() == Some(gen) {
+                active.remove(&entry.id);
+            }
+        }
         if entry.is_current(gen) {
             entry.runner_active.store(false, Ordering::SeqCst);
         }
+        dispatch_queued(&wrapper_app);
     });
+}
+
+fn pending_sort_compare(
+    strategy: &str,
+    a: &QueuedRunner,
+    b: &QueuedRunner,
+) -> std::cmp::Ordering {
+    let order = |q: &QueuedRunner| q.entry.queue_order.load(Ordering::Relaxed);
+    let seq = |q: &QueuedRunner| q.entry.created_seq;
+    match strategy {
+        "lifo" => order(b).cmp(&order(a)).then_with(|| seq(b).cmp(&seq(a))),
+        "name" => a
+            .entry
+            .file_name
+            .to_lowercase()
+            .cmp(&b.entry.file_name.to_lowercase())
+            .then_with(|| order(a).cmp(&order(b))),
+        "size" => b
+            .info
+            .total_bytes
+            .cmp(&a.info.total_bytes)
+            .then_with(|| order(a).cmp(&order(b))),
+        _ => order(a).cmp(&order(b)).then_with(|| seq(a).cmp(&seq(b))),
+    }
+}
+
+fn take_next_queued(app: &AppHandle) -> Option<QueuedRunner> {
+    let strategy = queue_strategy_setting(app);
+    let mut pending = PENDING_RUNNERS.lock().unwrap();
+    pending.retain(|_, q| {
+        registry_owns(&q.entry)
+            && !q.entry.pause_requested.load(Ordering::SeqCst)
+            && !q.entry.explicit_cancel.load(Ordering::Relaxed)
+    });
+    let next_id = pending
+        .iter()
+        .min_by(|(_, a), (_, b)| pending_sort_compare(&strategy, a, b))
+        .map(|(id, _)| id.clone());
+    next_id.and_then(|id| pending.remove(&id))
+}
+
+fn dispatch_queued(app: &AppHandle) {
+    let _scheduler = SCHEDULER_LOCK.lock().unwrap();
+    loop {
+        let limit = max_concurrent_setting(app);
+        let has_capacity = {
+            let active = ACTIVE_RUNNERS.lock().unwrap();
+            active.len() < limit
+        };
+        if !has_capacity {
+            break;
+        }
+        let Some(q) = take_next_queued(app) else {
+            break;
+        };
+        if !registry_owns(&q.entry) {
+            continue;
+        }
+        spawn_runner_actual(
+            q.app,
+            q.entry,
+            q.task_client,
+            q.info,
+            q.spec,
+            q.db,
+            q.max_segments,
+        );
+    }
+}
+
+fn schedule_runner(
+    app: &AppHandle,
+    entry: Arc<TaskEntry>,
+    task_client: TaskClient,
+    info: nx_dl_engine::downloader::FileInfo,
+    spec: RequestSpec,
+    db: Db,
+    max_segments: i32,
+) {
+    let _scheduler = SCHEDULER_LOCK.lock().unwrap();
+    let (active_len, limit) = {
+        let active = ACTIVE_RUNNERS.lock().unwrap();
+        (active.len(), max_concurrent_setting(app))
+    };
+    let can_start = registry_owns(&entry) && active_len < limit;
+    if can_start {
+        spawn_runner_actual(
+            app.clone(),
+            entry,
+            task_client,
+            info,
+            spec,
+            db,
+            max_segments,
+        );
+        return;
+    }
+    if !registry_owns(&entry) {
+        return;
+    }
+    entry.status.store(STATUS_PENDING, Ordering::Relaxed);
+    PENDING_RUNNERS.lock().unwrap().insert(
+        entry.id.clone(),
+        QueuedRunner {
+            app: app.clone(),
+            entry: entry.clone(),
+            task_client,
+            info,
+            spec,
+            db,
+            max_segments,
+        },
+    );
+    emit_snapshot(app, &entry, 0, Vec::new());
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn run_task(
     app: AppHandle,
     entry: Arc<TaskEntry>,
-    client: nx_dl_engine::reqwest::Client,
+    task_client: TaskClient,
     info: nx_dl_engine::downloader::FileInfo,
     spec: RequestSpec,
     db: Db,
@@ -1337,6 +2020,7 @@ async fn run_task(
     cancel: CancellationToken,
     gen: i64,
 ) {
+    let client = task_client.client.clone();
     // 启动前先看暂停意图：探测阶段点的暂停会走到这里（此时令牌已被换新），
     // 直接停在「已暂停」，不再启动任何下载。
     if entry.pause_requested.load(Ordering::SeqCst) {
@@ -1369,7 +2053,15 @@ async fn run_task(
     let sink_dyn: Arc<dyn EventSink> = sink.clone();
     let mut result = if use_segments {
         download_multi(
-            &app, &entry, &client, &info, &spec, &db, &sink_dyn, &cancel, max_segments,
+            &app,
+            &entry,
+            &task_client,
+            &info,
+            &spec,
+            &db,
+            &sink_dyn,
+            &cancel,
+            max_segments,
         )
         .await
     } else {
@@ -1397,7 +2089,15 @@ async fn run_task(
         tokio::time::sleep(delay).await;
         result = if use_segments {
             download_multi(
-                &app, &entry, &client, &info, &spec, &db, &sink_dyn, &cancel, max_segments,
+                &app,
+                &entry,
+                &task_client,
+                &info,
+                &spec,
+                &db,
+                &sink_dyn,
+                &cancel,
+                max_segments,
             )
             .await
         } else {
@@ -1467,6 +2167,7 @@ async fn run_task(
             }
             // 写一条「已完成」历史（写盘失败不影响下载结果）
             set_paused_flag(&app, &entry.id, false);
+            let _ = remove_state_rows(&entry.id).await;
             record_history(&entry, HISTORY_STATUS_COMPLETED, entry.downloaded_bytes.load(Ordering::Relaxed));
             emit_snapshot(&app, &entry, 0, full_segments(done));
             prune_finished_tasks();
@@ -1503,6 +2204,7 @@ async fn run_task(
                     entry.id
                 );
                 let _ = tokio::fs::remove_file(&entry.temp_path).await;
+                let _ = tokio::fs::remove_dir_all(parts_dir_for(&entry.temp_path)).await;
                 let _ = db.delete_segments(&entry.id).await;
                 match single_stream(&app, &entry, &client, &spec, &cancel, 0, "").await {
                     Ok(bytes) => {
@@ -1532,6 +2234,7 @@ async fn run_task(
                         entry.status.store(STATUS_COMPLETED, Ordering::Relaxed);
                         entry.downloaded_bytes.store(bytes as i64, Ordering::Relaxed);
                         // 写一条「已完成」历史
+                        let _ = remove_state_rows(&entry.id).await;
                         record_history(&entry, HISTORY_STATUS_COMPLETED, bytes as i64);
                         emit_snapshot(&app, &entry, 0, Vec::new());
                         prune_finished_tasks();
@@ -1548,11 +2251,394 @@ async fn run_task(
     }
 }
 
+const MULTI_NODE_MIN_FILE_BYTES: i64 = 64 * 1024 * 1024;
+const MULTI_NODE_MIN_CANDIDATES: usize = 2;
+const MULTI_NODE_MAX_CANDIDATES: usize = 24;
+const MULTI_NODE_DNS_TIMEOUT: Duration = Duration::from_millis(900);
+const MULTI_NODE_DNS_UDP_TIMEOUT: Duration = Duration::from_millis(180);
+const MULTI_NODE_DNS_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+const MULTI_NODE_DNS_RESOLVERS: [&str; 4] = ["223.5.5.5", "223.6.6.6", "119.29.29.29", "114.114.114.114"];
+
+static MULTI_NODE_DNS_CACHE: LazyLock<Mutex<HashMap<String, (Instant, Vec<IpAddr>)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn configured_dns_resolvers() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    #[cfg(windows)]
+    {
+        use winreg::RegKey;
+        use winreg::enums::HKEY_LOCAL_MACHINE;
+
+        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+        if let Ok(interfaces) = hklm.open_subkey(
+            "SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces",
+        ) {
+            for guid in interfaces.enum_keys().flatten() {
+                if let Ok(key) = interfaces.open_subkey(&guid) {
+                    for value_name in ["NameServer", "DhcpNameServer"] {
+                        if let Ok(raw) = key.get_value::<String, _>(value_name) {
+                            for part in raw.split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+                            {
+                                if let Ok(IpAddr::V4(ip)) = part.trim().parse::<IpAddr>() {
+                                    let text = ip.to_string();
+                                    if !out.iter().any(|existing| existing == &text) {
+                                        out.push(text);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 公共来源只作补充；本机实际配置的解析器排在最前，保证它们的应答
+    // 不会在候选总数截断时被公共解析器挤掉。
+    for server in MULTI_NODE_DNS_RESOLVERS {
+        if !out.iter().any(|existing| existing.as_str() == server) {
+            out.push(server.to_string());
+        }
+    }
+    out.truncate(8);
+    out
+}
+
+fn build_dns_a_query(host: &str, id: u16) -> Option<Vec<u8>> {
+    let mut packet = Vec::with_capacity(64);
+    packet.extend_from_slice(&id.to_be_bytes());
+    packet.extend_from_slice(&0x0100u16.to_be_bytes()); // RD
+    packet.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT
+    packet.extend_from_slice(&[0u8; 6]);
+    for label in host.trim_end_matches('.').split('.') {
+        let bytes = label.as_bytes();
+        if bytes.is_empty() || bytes.len() > 63 {
+            return None;
+        }
+        packet.push(bytes.len() as u8);
+        packet.extend_from_slice(bytes);
+    }
+    packet.push(0);
+    packet.extend_from_slice(&1u16.to_be_bytes()); // A
+    packet.extend_from_slice(&1u16.to_be_bytes()); // IN
+    Some(packet)
+}
+
+fn skip_dns_name(packet: &[u8], mut pos: usize) -> Option<usize> {
+    loop {
+        let len = *packet.get(pos)?;
+        if len & 0xC0 == 0xC0 {
+            return (pos + 1 < packet.len()).then_some(pos + 2);
+        }
+        if len & 0xC0 != 0 {
+            return None;
+        }
+        pos += 1;
+        if len == 0 {
+            return Some(pos);
+        }
+        pos = pos.checked_add(len as usize)?;
+        if pos > packet.len() {
+            return None;
+        }
+    }
+}
+
+fn parse_dns_a_response(packet: &[u8], expected_id: u16) -> Vec<IpAddr> {
+    if packet.len() < 12 {
+        return Vec::new();
+    }
+    let id = u16::from_be_bytes([packet[0], packet[1]]);
+    let flags = u16::from_be_bytes([packet[2], packet[3]]);
+    if id != expected_id || flags & 0x8000 == 0 || flags & 0x000F != 0 {
+        return Vec::new();
+    }
+    let qd = u16::from_be_bytes([packet[4], packet[5]]) as usize;
+    let an = u16::from_be_bytes([packet[6], packet[7]]) as usize;
+    let mut pos = 12usize;
+    for _ in 0..qd {
+        pos = match skip_dns_name(packet, pos) {
+            Some(next) => next,
+            None => return Vec::new(),
+        };
+        pos = match pos.checked_add(4) {
+            Some(next) if next <= packet.len() => next,
+            _ => return Vec::new(),
+        };
+    }
+    let mut ips = Vec::new();
+    for _ in 0..an {
+        pos = match skip_dns_name(packet, pos) {
+            Some(next) => next,
+            None => break,
+        };
+        if pos + 10 > packet.len() {
+            break;
+        }
+        let rtype = u16::from_be_bytes([packet[pos], packet[pos + 1]]);
+        let rclass = u16::from_be_bytes([packet[pos + 2], packet[pos + 3]]);
+        let rdlen = u16::from_be_bytes([packet[pos + 8], packet[pos + 9]]) as usize;
+        pos += 10;
+        if pos + rdlen > packet.len() {
+            break;
+        }
+        if rtype == 1 && rclass == 1 && rdlen == 4 {
+            ips.push(IpAddr::V4(Ipv4Addr::new(
+                packet[pos],
+                packet[pos + 1],
+                packet[pos + 2],
+                packet[pos + 3],
+            )));
+        }
+        pos += rdlen;
+    }
+    ips
+}
+
+async fn query_udp_dns_a(server: &str, query: &[u8], id: u16) -> Vec<IpAddr> {
+    let bind_addr = if server.contains(':') {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    };
+    let Ok(socket) = tokio::net::UdpSocket::bind(bind_addr).await else {
+        return Vec::new();
+    };
+    if socket.connect((server, 53)).await.is_err() {
+        return Vec::new();
+    }
+    if socket.send(query).await.is_err() {
+        return Vec::new();
+    }
+    let mut buf = [0u8; 2048];
+    let n = match tokio::time::timeout(MULTI_NODE_DNS_UDP_TIMEOUT, socket.recv(&mut buf)).await {
+        Ok(Ok(n)) => n,
+        _ => return Vec::new(),
+    };
+    parse_dns_a_response(&buf[..n], id)
+}
+
+async fn resolve_multi_node_candidates(host: &str, port: u16) -> (Vec<IpAddr>, String) {
+    let cache_key = format!("{}:{port}", host.to_ascii_lowercase());
+    if let Ok(cache) = MULTI_NODE_DNS_CACHE.lock() {
+        if let Some((at, ips)) = cache.get(&cache_key) {
+            if at.elapsed() < MULTI_NODE_DNS_CACHE_TTL {
+                return (ips.clone(), "cache".to_string());
+            }
+        }
+    }
+
+    let system = match tokio::time::timeout(
+        MULTI_NODE_DNS_TIMEOUT,
+        tokio::net::lookup_host((host, port)),
+    )
+    .await
+    {
+        Ok(Ok(addrs)) => addrs.filter_map(|addr| match addr.ip() {
+            IpAddr::V4(ip) => Some(IpAddr::V4(ip)),
+            IpAddr::V6(_) => None,
+        }),
+        _ => return (Vec::new(), "system=timeout".to_string()),
+    };
+    let mut system_ips = Vec::new();
+    let mut seen = HashSet::new();
+    for ip in system {
+        if seen.insert(ip) {
+            system_ips.push(ip);
+        }
+    }
+    if system_ips.len() < 2 {
+        return (
+            system_ips.clone(),
+            format!(
+                "system={} (extra DNS skipped to preserve custom resolution)",
+                system_ips.len()
+            ),
+        );
+    }
+
+    // 系统 DNS 已经给出多个可达边缘节点时，本机递归解析器最了解当前出口的
+    // 地理位置和运营商拓扑；优先直接使用这一组。额外公共 DNS 会混入远端或
+    // 短突发后限速的边缘，既增加首任务等待，也会污染探测排名。只有系统答案
+    // 少于 4 个时才用额外解析器补足候选。
+    if system_ips.len() >= 4 {
+        let summary = format!(
+            "system={} unique={} (local resolver preferred)",
+            system_ips.len(),
+            system_ips.len()
+        );
+        if let Ok(mut cache) = MULTI_NODE_DNS_CACHE.lock() {
+            cache.retain(|_, (at, _)| at.elapsed() < MULTI_NODE_DNS_CACHE_TTL);
+            cache.insert(
+                cache_key,
+                (Instant::now(), system_ips.clone()),
+            );
+        }
+        return (system_ips, summary);
+    }
+
+    let system_count = system_ips.len();
+    let id = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0)
+        & 0xFFFF) as u16;
+    let resolvers = configured_dns_resolvers();
+    let dns_results = if let Some(query) = build_dns_a_query(host, id) {
+        futures_util::future::join_all(
+            resolvers
+                .iter()
+                .map(|server| query_udp_dns_a(server, &query, id)),
+        )
+        .await
+    } else {
+        Vec::new()
+    };
+    let resolver_counts: Vec<usize> = dns_results.iter().map(Vec::len).collect();
+    // 各解析源按轮次交错合并，保证本机 DNS 的近端节点不会在截断时被某个
+    // 返回几十条公共节点的递归结果挤掉。
+    let mut sources: Vec<Vec<IpAddr>> = dns_results
+        .into_iter()
+        .map(|ips| {
+            let mut local_seen = HashSet::new();
+            ips.into_iter().filter(|ip| local_seen.insert(*ip)).collect()
+        })
+        .filter(|ips: &Vec<IpAddr>| !ips.is_empty())
+        .collect();
+    sources.push(system_ips);
+    let max_source_len = sources.iter().map(Vec::len).max().unwrap_or(0);
+    let mut all = Vec::new();
+    seen.clear();
+    'rounds: for round in 0..max_source_len {
+        for ips in &sources {
+            if let Some(ip) = ips.get(round) {
+                if all.len() >= MULTI_NODE_MAX_CANDIDATES {
+                    break 'rounds;
+                }
+                if seen.insert(*ip) {
+                    all.push(*ip);
+                }
+            }
+        }
+    }
+    let summary = format!(
+        "system={} udp({}源)={:?} unique={}",
+        system_count,
+        resolvers.len(),
+        resolver_counts,
+        all.len()
+    );
+    if let Ok(mut cache) = MULTI_NODE_DNS_CACHE.lock() {
+        cache.retain(|_, (at, _)| at.elapsed() < MULTI_NODE_DNS_CACHE_TTL);
+        cache.insert(cache_key, (Instant::now(), all.clone()));
+    }
+    (all, summary)
+}
+
+/// 为直连的大文件任务构造多上游节点池。
+///
+/// 只有同时满足「任务直连、允许重定向策略、文件足够大、多来源 DNS 聚合后
+/// 至少得到 2 个 IPv4 地址」才启用探测。代理任务始终返回单节点池；因此任何代理规则
+/// （包括 SOCKS 远端 DNS 与 HTTPS 代理）都不会被 DNS 钉定绕过。
+async fn build_node_pool(
+    task_id: &str,
+    task_client: &TaskClient,
+    url: &str,
+    total_bytes: i64,
+    spec: &RequestSpec,
+    planned_segments: i32,
+    cancel: &CancellationToken,
+) -> Arc<NodePool> {
+    let fallback = task_client.client.clone();
+    let preflight_started = Instant::now();
+    if !task_client.allow_multi_node
+        || task_client.public_only_redirects
+        || planned_segments < 2
+        || total_bytes < MULTI_NODE_MIN_FILE_BYTES
+        || cancel.is_cancelled()
+    {
+        log::info!(
+            "[accel] task {task_id} multi-node off: direct={} guard={} segments={} bytes={} cancelled={}",
+            task_client.allow_multi_node,
+            task_client.public_only_redirects,
+            planned_segments,
+            total_bytes,
+            cancel.is_cancelled()
+        );
+        return NodePool::single(fallback);
+    }
+    let Ok(parsed) = url::Url::parse(url) else {
+        log::info!("[accel] task {task_id} multi-node off: invalid URL");
+        return NodePool::single(fallback);
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        log::info!("[accel] task {task_id} multi-node off: unsupported scheme");
+        return NodePool::single(fallback);
+    }
+    let Some(host) = parsed.host_str() else {
+        log::info!("[accel] task {task_id} multi-node off: missing host");
+        return NodePool::single(fallback);
+    };
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        log::info!("[accel] task {task_id} multi-node off: IP literal");
+        return NodePool::single(fallback);
+    }
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let (ips, dns_summary) = resolve_multi_node_candidates(host, port).await;
+    log::info!(
+        "[accel] task {task_id} multi-node dns {host}: {dns_summary} elapsed={}ms",
+        preflight_started.elapsed().as_millis()
+    );
+    if ips.len() < MULTI_NODE_MIN_CANDIDATES {
+        log::info!(
+            "[accel] task {task_id} multi-node off: candidates={} < {}",
+            ips.len(),
+            MULTI_NODE_MIN_CANDIDATES
+        );
+        return NodePool::single(fallback);
+    }
+
+    // 这里只会在直连（None / Auto）分支到达；用默认直连配置装配钉定客户端，
+    // 不复制任何代理凭据，也不会把任务切换到其他代理路径。
+    let direct = ProxyConfig::default();
+    let mut candidates = Vec::with_capacity(ips.len());
+    let client_build_started = Instant::now();
+    for ip in ips {
+        match build_pinned_client(&direct, "", false, host, ip) {
+            Ok(client) => candidates.push((ip, client)),
+            Err(e) => log::info!("[accel] multi-node pinned client build failed for {ip}: {e}"),
+        }
+    }
+    if candidates.len() < 2 {
+        log::info!(
+            "[accel] task {task_id} multi-node off: pinned clients={}",
+            candidates.len()
+        );
+        return NodePool::single(fallback);
+    }
+    log::info!(
+        "[accel] task {task_id} multi-node clients built={} elapsed={}ms",
+        candidates.len(),
+        client_build_started.elapsed().as_millis()
+    );
+    let probe_started = Instant::now();
+    let pool = NodePool::probe_and_build(fallback, candidates, url, spec, cancel).await;
+    if !pool.is_multi() {
+        log::info!("[accel] task {task_id} multi-node probe fell back to SYS");
+    } else {
+        log::info!(
+            "[accel] task {task_id} multi-node ready preflight_total={}ms probe={}ms",
+            preflight_started.elapsed().as_millis(),
+            probe_started.elapsed().as_millis()
+        );
+    }
+    pool
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn download_multi(
     app: &AppHandle,
     entry: &Arc<TaskEntry>,
-    client: &nx_dl_engine::reqwest::Client,
+    task_client: &TaskClient,
     info: &nx_dl_engine::downloader::FileInfo,
     spec: &RequestSpec,
     db: &Db,
@@ -1588,7 +2674,16 @@ async fn download_multi(
         advice.reason
     );
 
-    let nodes = NodePool::single(client.clone());
+    let nodes = build_node_pool(
+        &entry.id,
+        task_client,
+        &entry.url,
+        info.total_bytes,
+        spec,
+        count,
+        cancel,
+    )
+    .await;
     let (progress_tx, mut progress_rx) = tokio::sync::mpsc::channel::<ProgressUpdate>(256);
 
     // 进度泵：协调器 ~200ms 一帧 → 节流转发前端
@@ -1934,8 +3029,18 @@ fn apply_server_mtime(path: &std::path::Path, last_modified: &str) {
     use chrono::DateTime;
     match DateTime::parse_from_rfc2822(last_modified) {
         Ok(dt) => {
-            let ft = filetime::FileTime::from_unix_time(dt.timestamp(), 0);
-            if let Err(e) = filetime::set_file_mtime(path, ft) {
+            let Ok(secs) = u64::try_from(dt.timestamp()) else {
+                log::info!("[accel] server Last-Modified is before Unix epoch, skipped");
+                return;
+            };
+            let modified = std::time::UNIX_EPOCH + Duration::from_secs(secs);
+            let result = std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .and_then(|file| {
+                    file.set_times(std::fs::FileTimes::new().set_modified(modified))
+                });
+            if let Err(e) = result {
                 log::info!("[accel] set mtime failed for {}: {e}", path.display());
             }
         }
@@ -2052,6 +3157,11 @@ mod tests {
             peak_conns: 26,
             avg_bps: 0,
             elapsed_ms: 10_000,
+            protocol: "HTTP Range".to_string(),
+            proxy_label: "直连".to_string(),
+            started_at: 1,
+            queue_wait_ms: 0,
+            resume_count: 0,
         }
     }
 

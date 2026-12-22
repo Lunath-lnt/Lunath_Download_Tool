@@ -117,20 +117,14 @@ export default function App() {
     try {
       await invoke("open_installed", { installDir: dir });
     } catch {
-      // 兜底：后端没起来就直接用系统方式打开；再不行就留在完成页，让用户从桌面启动
-      try {
-        const { Command } = await import("@tauri-apps/plugin-shell");
-        await Command.create(dir.replace(/[\\/]+$/, "") + "\\Lunath Download Tool.exe").spawn();
-      } catch {
-        toast({
-          title: "程序已安装，但没能自动启动",
-          description: "请从桌面或开始菜单打开 Lunath Download Tool。",
-          status: "warning",
-          duration: 6000,
-          isClosable: true,
-        });
-        return;
-      }
+      toast({
+        title: "程序已安装，但没能自动启动",
+        description: "请从桌面或开始菜单打开 Lunath Download Tool。",
+        status: "warning",
+        duration: 6000,
+        isClosable: true,
+      });
+      return;
     }
     // 程序已经起来，安装窗口顺手关掉，不用再点一次「关闭」
     void getCurrentWindow().close();

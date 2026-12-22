@@ -45,7 +45,7 @@ use std::time::{Duration, Instant};
 use futures_util::StreamExt;
 use reqwest::Client;
 use tokio::fs::OpenOptions;
-use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
@@ -463,18 +463,6 @@ pub fn clear_domain_conn_caps(db: &Db) {
 /// 高速链路约 3–8 MB，慢速链路自动降到 512 KB，兼顾两类网络。
 const MIN_SPLIT_BYTES: i64 = 4 * 1024 * 1024; // 4 MB（高速链路单连接 ~0.5 s）
 
-/// 尾部再平衡的最小工作块。
-///
-/// 收尾阶段正常拆分阈值（0.5 s 单连接量 / 手选档 8 MB）只回答“这一段还值不值得
-/// 单开一条连接”，回答不了“剩下的字节够不够喂满所有连接”。当剩余工作段数少于
-/// 存活连接数时，先下完的 worker 会直接退休，并发从 26/32 一路跌到个位数——
-/// 用户看到的就是“最后 10%～20% 速度暴跌”。
-///
-/// 再平衡只在**已有空闲 worker** 时按需拆分，不做定时预拆；每份最小 512 KB，
-/// 在 1 MB/s 的连接上约 0.5 s，握手开销仍能摊销。低于此值不再拆——收尾最后
-/// 几个 MB 即使少几条连接，墙钟时间也可以忽略。
-const TAIL_BALANCE_MIN_SPLIT_BYTES: i64 = 512 * 1024;
-
 /// 尾部相对阈值分母：`remaining < total / 该值` 视为“接近末尾”。50 = 末尾 2%。
 /// 与绝对阈值 `worker_cap × MIN_SPLIT_BYTES` 以 AND 组合构成 [`is_tail`] 判据。
 /// 初值待真实大文件下载校验：偏早（过度冻结）调大，偏晚（仍见骤降）调小。
@@ -867,6 +855,28 @@ fn beneficial_hint_scale(proven_scale: usize, beneficial_scale: usize) -> usize 
     proven_scale.min(beneficial_scale)
 }
 
+/// 尾部微拆分阈值：当正常拆分（`dynamic_min_split_bytes` 计算的阈值）失败时，
+/// 用此极低阈值重试，避免下载尾部空闲 worker 干等最后一个慢段。
+///
+/// 64 KB 的段在 1 MB/s 连接上只需 64ms，TLS 1.3 握手开销（1 RTT ≈ 30ms）
+/// 占比约 32%，仍有净收益。低于此值则 HTTP 请求开销反超下载本身。
+///
+/// 此设计是 fast-down 投机执行（Speculative Execution）的实用替代方案。
+/// fast-down 用 AtomicU128 CAS 让多个 worker 竞争同一段的字节范围（零额外
+/// HTTP 请求），但需要重构整个写入路径为 CAS-guarded（放弃 BufWriter、修改
+/// 进度报告/DB 持久化）。尾部微拆分在 FluxDown 架构下以极小改动覆盖了 90%+
+/// 的尾延迟场景：段 remaining ≥ 128KB 时拆成两半各 ≥64KB，两个 worker 各发
+/// 独立 Range 请求并行完成。
+///
+/// **瀑布防护**：尾部微拆分仅在最大剩余分段 ≥ 2 × TAIL_MIN_SPLIT_BYTES 时才
+/// 激活，确保只救援真正的"落后分段"而非均等小分段。
+///
+/// v1.3.0：64 KB → 512 KB。高速链路上 64 KB 只值约 10 ms，为它新开一条连接
+/// （TCP+TLS+首字节 50–120 ms）是净亏；实测收尾阶段正是靠 64 KB 一路裂到
+/// 60+ 段，反而把最后 23 MB 拖成 1.6 s。512 KB 在 6.7 MB/s 的单连接上约值
+/// 76 ms，救援仍有正收益，又不会无限裂解。
+const TAIL_MIN_SPLIT_BYTES: i64 = 512 * 1024; // 512 KB
+
 /// 固定线程尾段慢段救援阈值：只拆明显掉队的大段，不拆均等小段。
 const TAIL_RESCUE_MIN_SPLIT_BYTES: i64 = 2 * 1024 * 1024;
 const TAIL_RESCUE_FRACTION_DENOM: i64 = 5;
@@ -965,6 +975,18 @@ const PINNED_NODE_MAX_RETRIES: u32 = 2;
 /// 5 秒足够容忍正常的 CDN 抖动，又能快速从真正卡死的连接中恢复。
 /// 这解决了大文件下载到 98%+ 时 TCP 连接卡死、速度趋近 0 的问题。
 const CHUNK_STALL_TIMEOUT: Duration = Duration::from_secs(5);
+/// 钉定 CDN 节点单流停滞阈值：多节点池可在秒级切换，不能像单流那样等 5 秒。
+const PINNED_CHUNK_STALL_TIMEOUT: Duration = Duration::from_secs(2);
+/// 钉定节点从发请求到收到响应头的上限；无此上限时 CDN 对二轮连接限流会
+/// 让 worker 在 `req.send()` 里卡十几秒，低速检测根本没有机会启动。
+const PINNED_RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_millis(2500);
+/// 钉定节点的低速回收窗与下限。实测快节点每流约 9~11 MB/s；若某钉定连接
+/// 在窗口内长期只有探测基线的零头（下限由 [`crate::cdn::NodeLease::slow_floor_bps`]
+/// 按节点探测单流速率导出，健康节点约 1.5~2 MB/s），应让协调器立即换节点，
+/// 而不是把它拖到文件尾部。窗口 1.2s 让同网段成对退化在 2~3s 内被识别并切走。
+const PINNED_SLOW_WINDOW: Duration = Duration::from_millis(1200);
+/// 租约没有给出有效下限时的兜底值（0.8 MB/s，旧行为）。
+const PINNED_SLOW_FLOOR_FALLBACK_BPS: f64 = 800_000.0;
 
 /// 配额型端点（发生过开放式首段吸收合并 → 新连接必被拒，重连 = 判死任务）的
 /// 停滞容忍。对这类唯一存活流，掐流的代价是无限大，宁可多等也不轻易断开。
@@ -1775,6 +1797,7 @@ struct WorkerSpawnCtx {
     task_id: String,
     url: String,
     dest: PathBuf,
+    use_parts: bool,
     planned_total: Arc<AtomicI64>,
     size_is_estimate: bool,
     first_validators: Arc<StdMutex<Option<(String, String)>>>,
@@ -1796,6 +1819,8 @@ struct WorkerSpawnCtx {
     durable_progress: Arc<StdMutex<HashMap<i32, i64>>>,
     scope: ReportScope,
     spawn_gen: i64,
+    /// 是否启用无缓冲直写（Windows 单文件 + 对齐布局 + 磁盘探测通过）。
+    direct_io: bool,
 }
 
 impl WorkerSpawnCtx {
@@ -1812,6 +1837,7 @@ impl WorkerSpawnCtx {
             self.task_id.clone(),
             self.url.clone(),
             self.dest.clone(),
+            self.use_parts,
             self.planned_total.clone(),
             self.size_is_estimate,
             self.first_validators.clone(),
@@ -1832,6 +1858,7 @@ impl WorkerSpawnCtx {
             self.durable_progress.clone(),
             self.scope,
             self.spawn_gen,
+            self.direct_io,
         );
         (assign_tx, handle)
     }
@@ -1935,6 +1962,8 @@ pub async fn run_coordinated_download(
     let existing = db.load_segments(task_id).await?;
     let mut segments: BTreeMap<i32, LiveSegment> = BTreeMap::new();
     let mut next_index: i32;
+    let parts_dir = parts_dir_for(dest);
+    let mut use_parts: bool;
 
     if existing.is_empty() {
         // Create fresh segments (uniform split).
@@ -1958,23 +1987,34 @@ pub async fn run_coordinated_download(
                 // 诊断可调：LUNATH_DL_PRESPLIT_MULT=2/3（默认 2，封顶 64）。
                 // 3N 让收尾的工作段更细，代价是请求数增加；正式默认值由
                 // 真机 A/B 决定。
-                let mult = std::env::var("LUNATH_DL_PRESPLIT_MULT")
+                let mut mult = std::env::var("LUNATH_DL_PRESPLIT_MULT")
                     .ok()
                     .and_then(|v| v.trim().parse::<i32>().ok())
                     .filter(|v| (1..=4).contains(v))
                     .unwrap_or(2);
+                if nodes.is_multi() {
+                    mult = mult.max(3);
+                }
                 (effective_fixed_workers(initial_segment_count).saturating_mul(mult))
                     .min(MAX_SEGMENTS)
             }
         } else {
             initial_segment_count
         };
+        use_parts = parts_mode_enabled(total_bytes);
+        if use_parts {
+            let _ = tokio::fs::remove_dir_all(&parts_dir).await;
+            tokio::fs::create_dir_all(&parts_dir).await?;
+        }
         let (fresh, db_segs) = build_fresh_segments(plan_count, total_bytes);
         segments = fresh;
         db.insert_segments(task_id, &db_segs).await?;
         next_index = plan_count;
     } else {
         // Restore from DB (resume scenario).
+        // A parts directory means this task was created with per-segment part
+        // files; legacy single-file temp data keeps using the legacy writer.
+        use_parts = parts_dir.is_dir();
         next_index = 0;
         for seg in &existing {
             let state = if seg.downloaded_bytes >= (seg.end_byte - seg.start_byte + 1) {
@@ -2140,6 +2180,13 @@ pub async fn run_coordinated_download(
         // size changed so db_total > total_bytes above).
         // Safest recovery: wipe segments and start fresh.
         db.delete_segments(task_id).await?;
+        use_parts = parts_mode_enabled(total_bytes);
+        if use_parts {
+            let _ = tokio::fs::remove_dir_all(&parts_dir).await;
+            tokio::fs::create_dir_all(&parts_dir).await?;
+        } else {
+            let _ = tokio::fs::remove_dir_all(&parts_dir).await;
+        }
         let (fresh, db_segs) = build_fresh_segments(initial_segment_count, total_bytes);
         segments = fresh;
         db.insert_segments(task_id, &db_segs).await?;
@@ -2172,34 +2219,131 @@ pub async fn run_coordinated_download(
     // 且因合规续传文件恒 >= effective_total_bytes 而不会误伤。
     {
         let db_downloaded: i64 = segments.values().map(|s| s.downloaded_bytes).sum();
-        let file_len = match tokio::fs::metadata(dest).await {
-            Ok(m) => m.len() as i64,
-            Err(_) => 0,
-        };
-        // 与 effective_total_bytes 比较（而非更弱的 db_downloaded）：预分配后合规
-        // 续传文件长度恒 >= effective_total_bytes，低于即为外部截断/删除。
-        if db_downloaded > 0
-            && (file_len == 0 || file_len < db_downloaded || file_len < effective_total_bytes)
-        {
-            log_info!(
-                "[coordinator] task {} file integrity mismatch: file_len={}, db_downloaded={}, expected>={}. Resetting.",
-                task_id,
-                file_len,
-                db_downloaded,
-                effective_total_bytes
-            );
-            for seg in segments.values_mut() {
-                seg.downloaded_bytes = 0;
-                seg.state = SegState::Pending;
+        if use_parts {
+            // Per-segment part files: each part must be at least as long as the
+            // persisted progress for its segment. Anything shorter is external
+            // damage (or a lost write) and safely restarts from zero.
+            let mut invalid = false;
+            if db_downloaded > 0 {
+                for seg in segments.values() {
+                    if seg.downloaded_bytes <= 0 {
+                        continue;
+                    }
+                    let part = part_file_for(dest, seg.index);
+                    let plen = tokio::fs::metadata(&part)
+                        .await
+                        .map(|m| m.len())
+                        .unwrap_or(0);
+                    if plen < seg.downloaded_bytes as u64 {
+                        invalid = true;
+                        break;
+                    }
+                }
             }
-            db.reset_segments_progress(task_id).await?;
+            if invalid {
+                log_info!(
+                    "[coordinator] task {} part-file integrity mismatch (db_downloaded={}). Resetting.",
+                    task_id,
+                    db_downloaded
+                );
+                for seg in segments.values_mut() {
+                    seg.downloaded_bytes = 0;
+                    seg.state = SegState::Pending;
+                }
+                db.reset_segments_progress(task_id).await?;
+                let _ = tokio::fs::remove_dir_all(&parts_dir).await;
+                tokio::fs::create_dir_all(&parts_dir).await?;
+            }
+        } else {
+            let file_len = match tokio::fs::metadata(dest).await {
+                Ok(m) => m.len() as i64,
+                Err(_) => 0,
+            };
+            // 与 effective_total_bytes 比较（而非更弱的 db_downloaded）：预分配后合规
+            // 续传文件长度恒 >= effective_total_bytes，低于即为外部截断/删除。
+            if db_downloaded > 0
+                && (file_len == 0 || file_len < db_downloaded || file_len < effective_total_bytes)
+            {
+                log_info!(
+                    "[coordinator] task {} file integrity mismatch: file_len={}, db_downloaded={}, expected>={}. Resetting.",
+                    task_id,
+                    file_len,
+                    db_downloaded,
+                    effective_total_bytes
+                );
+                for seg in segments.values_mut() {
+                    seg.downloaded_bytes = 0;
+                    seg.state = SegState::Pending;
+                }
+                db.reset_segments_progress(task_id).await?;
+            }
         }
+    }
+
+    // ----- 1.9 直写模式决策（Windows 单文件 + 对齐布局 + 启动磁盘自探测）--------
+    // 为什么需要：经页缓存的并发写 1 GB 会顶到系统脏页水位，Windows 全局写节流
+    // 会让 worker 写/flush、协调器日志、DB JSON 落盘一起冻结 10–14 秒（用户看到的
+    // 「中段/后段突然卡死、掉到几十 KB 或六十几 MB/s」）。绕过页缓存的无缓冲 +
+    // 写穿直写（1 MB 对齐块、全局单线程写泵 QD=1）实测同机 1.4–1.7 GB/s、无
+    // 脏页积压、无全局节流；且 QD=1 在磁盘降速窗口内仍保持 0.9–1.3 GB/s
+    // （同窗口 QD=16 只有 ~20 MB/s，见 direct_io.rs 顶部基准数据）。
+    // 自动探测：在目标同目录用与下载完全相同的写路径（QD=1 串行 1 MB 块）
+    // 单次写 16 MB 记录当前盘速（日志记录），只要直写路径可用就启用直写；探测失败
+    // （目录不可写/不支持）才退回旧的缓冲写路径（功能不受影响）。
+    let layout_aligned = layout_block_aligned(&segments, effective_total_bytes);
+    let mut direct_io = false;
+    if cfg!(target_os = "windows") && !use_parts && !size_is_estimate && layout_aligned {
+        // 单次探测（16 MB，QD=1 串行，与正式写路径一致）：
+        // 2026-12-22 实测：磁盘正处降速窗口时，旧逻辑（64MB × 最多 3 次重试）
+        // 让首字节晚了 11 秒。探测只用于「记录当前盘速 + 确认直写路径可用」，
+        // 慢盘没有必要重试——慢时直写只是自然背压（QD=1 在降速窗口仍优于高 QD），
+        // 快时 16 MB 只耗 ~11 ms。探测失败（目录不可写/不支持）才回退缓冲写。
+        match crate::direct_io::probe_direct_write(dest).await {
+            Ok(p) => {
+                log_info!(
+                    "[dl-perf] disk probe: direct write {}MB/{}ms={:.0}MB/s maxBlockLat={}ms qd={} -> direct(no-buffering+write-through, single-writer pump)",
+                    p.bytes / (1024 * 1024),
+                    p.elapsed_ms,
+                    p.mb_per_sec(),
+                    p.max_block_ms,
+                    p.streams
+                );
+                direct_io = true;
+            }
+            Err(e) => {
+                log_info!(
+                    "[dl-perf] disk probe failed -> fallback to buffered writes: {e}"
+                );
+            }
+        }
+    } else {
+        log_info!(
+            "[dl-perf] direct write disabled: windows={} use_parts={} size_is_estimate={} layout_aligned={}",
+            cfg!(target_os = "windows"),
+            use_parts,
+            size_is_estimate,
+            layout_aligned
+        );
     }
 
     // ----- 2. Pre-allocate file to full size --------------------------------
     // 平台策略（fallocate / SetFileInformationByHandle / set_len 回退）见
     // preallocate_file_len——就地扩容（TrueSizeLarger）复用同一助手延长文件。
-    preallocate_file_len(dest, effective_total_bytes as u64).await?;
+    if use_parts {
+        // 新任务的所有分段（包括 0）都写入各自顺序追加的 part 文件，下载结束后
+        // 一次顺序合并。不要再把 0 段放进稀疏目标文件后多线程随机回填：
+        // NTFS 会因有效数据长度（VDL）反复扩张而把 1 GiB 合并拖到 9 秒以上。
+        tokio::fs::create_dir_all(&parts_dir).await?;
+    } else {
+        // 直写模式下文件按 1 MB 对齐长度预分配：最后一段残块零填充写出后，
+        // 收尾时再截回精确总长（见第 8.5 步 truncate_file_len）。
+        let prealloc_len = if direct_io {
+            crate::direct_io::align_up(effective_total_bytes, crate::direct_io::DIRECT_BLOCK_I64) as u64
+        } else {
+            effective_total_bytes as u64
+        };
+        preallocate_file_len(dest, prealloc_len, direct_io).await?;
+    }
 
     // ----- 3. Shared state for progress reporting ---------------------------
     let total_downloaded = Arc::new(AtomicI64::new(
@@ -2238,7 +2382,7 @@ pub async fn run_coordinated_download(
     // 本任务的连接数硬上限：规划段数 ∧ MAX_SEGMENTS ∧ 域名学习缓存；
     // 无负面 cap 且允许 hint 解封时，可再抬到 hint×2（见 hint_uncap_ceiling）。
     let start_hint: Option<usize> = domain_conn_hint(url).map(|h| h as usize);
-    let base_worker_cap = {
+    let mut base_worker_cap = {
         if fixed_concurrency {
             // 用户手选档位决定工作段数；实际并发由稳定上限控制，
             // 但硬上限是“设定 + 5”（24 档最多 29，默认跑 26）。
@@ -2277,6 +2421,21 @@ pub async fn run_coordinated_download(
             cap
         }
     };
+    // 多节点直连实测：两个最快上游、16 条连接（每节点约 8 条）即可稳定
+    // 打满用户链路；26/32 条会过度并发，CDN 在尾段突发限速反而制造长尾。
+    // 仅在真正多节点池启用时收敛，单节点/代理任务完全保持原并发策略。
+    if nodes.is_multi() {
+        let capped = base_worker_cap.min(RAMP_INITIAL_WORKERS);
+        if capped < base_worker_cap {
+            log_info!(
+                "[adaptive] task {} 多节点池最优并发={}（原额度 {}）",
+                task_id,
+                capped,
+                base_worker_cap
+            );
+            base_worker_cap = capped;
+        }
+    }
     // 同 host 存在其它活动任务时按稳定上限平分；只有本任务时额度不变。
     let mut worker_cap = base_worker_cap;
     if let Some(share) = host_share_limit(host_guard.host.as_deref()) {
@@ -2409,6 +2568,7 @@ pub async fn run_coordinated_download(
         task_id: task_id.to_string(),
         url: url.to_string(),
         dest: dest.to_path_buf(),
+        use_parts,
         planned_total: planned_total.clone(),
         size_is_estimate,
         first_validators: first_validators.clone(),
@@ -2429,6 +2589,7 @@ pub async fn run_coordinated_download(
         durable_progress: durable_progress.clone(),
         scope,
         spawn_gen,
+        direct_io,
     };
 
     // 开放式首段跟踪：当前仍由某 worker 持有开放式响应流的段索引；
@@ -2468,7 +2629,44 @@ pub async fn run_coordinated_download(
                 let _ = h.await;
             }
         }
+        if use_parts {
+            merge_part_files(dest, &segments, effective_total_bytes).await?;
+        }
         return Ok(effective_total_bytes);
+    }
+
+    // Windows parts 模式：启动独立的顺序合并线程，随下载进度增量把连续完成前缀
+    // 拼进目标文件（见 PartsMerger 注释）。旧任务若存在「0 段直接写入了 dest、
+    // 没有 0.part」的遗留布局，则退回末尾一次性 merge_part_files。
+    let legacy_part_layout = use_parts
+        && segments.values().any(|s| {
+            s.state == SegState::Completed
+                && s.downloaded_bytes >= s.size()
+                && !part_file_for(dest, s.index).exists()
+        });
+    let mut parts_merger = if use_parts && !legacy_part_layout {
+        let pair = (dest.to_path_buf(), parts_dir.clone());
+        match tokio::task::spawn_blocking(move || {
+            PartsMerger::start(&pair.0, &pair.1, effective_total_bytes)
+        })
+        .await
+        {
+            Ok(Ok(m)) => Some(m),
+            Ok(Err(e)) => return Err(e),
+            Err(e) => {
+                return Err(DownloadError::Other(format!(
+                    "spawn parts merger task failed: {e}"
+                )));
+            }
+        }
+    } else {
+        None
+    };
+    let mut merged_seg_indices: std::collections::HashSet<i32> =
+        std::collections::HashSet::new();
+    // resume 时 DB 里已 Completed 的分段不会再收到 Done 事件：启动即登记。
+    for seg in segments.values() {
+        submit_completed_segment_to_merger(&parts_merger, &mut merged_seg_indices, seg);
     }
 
     // ----- 6. Coordinator event loop ----------------------------------------
@@ -2558,7 +2756,13 @@ pub async fn run_coordinated_download(
     let mut db_flush_interval = tokio::time::interval(Duration::from_secs(DB_SAVE_INTERVAL_SECS));
     db_flush_interval.tick().await; // consume the immediate first tick
 
+    let mut last_iter_at = Instant::now();
     loop {
+        let iter_gap = last_iter_at.elapsed();
+        if iter_gap.as_millis() > 800 {
+            log_info!("[dl-perf] coord loop gap {}ms", iter_gap.as_millis());
+        }
+        last_iter_at = Instant::now();
         tokio::select! {
             biased;
 
@@ -2584,10 +2788,22 @@ pub async fn run_coordinated_download(
                         let mut shortfall_child: Option<i32> = None;
                         if let Some(seg) = segments.get_mut(&seg_index) {
                             if downloaded_bytes > 0 && downloaded_bytes < seg.size() {
-                                let rem_start = seg.start_byte + downloaded_bytes;
+                                let mut rem_start = seg.start_byte + downloaded_bytes;
+                                // 直写对齐布局：子段起点必须落在 DIRECT_BLOCK 整数倍
+                                // （向下对齐，父段多声明的保留区由子段重下覆盖；不足
+                                // 一个块时保持原位，子段因起点非对齐自动退回缓冲写）。
+                                if direct_io {
+                                    let aligned_rem = crate::direct_io::align_down(
+                                        rem_start,
+                                        crate::direct_io::DIRECT_BLOCK_I64,
+                                    );
+                                    if aligned_rem > seg.start_byte {
+                                        rem_start = aligned_rem;
+                                    }
+                                }
                                 let rem_end = seg.end_byte;
                                 seg.end_byte = rem_start - 1;
-                                seg.downloaded_bytes = downloaded_bytes;
+                                seg.downloaded_bytes = rem_start - seg.start_byte;
                                 seg.state = SegState::Completed;
                                 let child_idx = next_index;
                                 next_index += 1;
@@ -2623,6 +2839,14 @@ pub async fn run_coordinated_download(
                                 sink, task_id, seg_index, child_idx, &segments, false, scope,
                             );
                             rebuild_seg_states(&segments, &seg_states);
+                        }
+                        // 增量顺序合并：本段完成即交给合并线程（若它正好接上连续前缀）。
+                        if let Some(seg) = segments.get(&seg_index) {
+                            submit_completed_segment_to_merger(
+                                &parts_merger,
+                                &mut merged_seg_indices,
+                                seg,
+                            );
                         }
 
                         // Sync the coordinator's view of active segments'
@@ -2694,18 +2918,13 @@ pub async fn run_coordinated_download(
                             // 的连接，已下载进度零丢弃。
                             None
                         } else {
-                            let alive_workers = worker_assign_txs
-                                .iter()
-                                .filter(|tx| tx.is_some())
-                                .count();
-                            find_next_work_or_balance(
+                            find_next_work(
                                 &mut segments,
                                 &mut next_index,
                                 effective_total_bytes,
                                 assignment_min_split,
                                 split_cap,
                                 split_budget > 0,
-                                alive_workers,
                             )
                         };
 
@@ -2779,6 +2998,29 @@ pub async fn run_coordinated_download(
                         if let DownloadError::TrueSizeLarger(reported) = &error {
                             let reported_total = *reported;
                             if reported_total > effective_total_bytes {
+                                if direct_io {
+                                    // 直写对齐布局无法就地扩容：旧文件尾残块（对齐填充到
+                                    // 对齐长度）与新尾段首块共享同一个 1 MB 块，正在写盘
+                                    // 的多路无缓冲写无法热切换。显式失败但保留数据与
+                                    // DB 进度（下次重试会重新探测真实长度并续传）。
+                                    log_info!(
+                                        "[coordinator] task {} 直写模式遇到服务器自报文件增长 {} > {}，\
+                                         对齐布局无法就地扩容，任务显式失败（数据保留，重试可续）",
+                                        task_id,
+                                        reported_total,
+                                        effective_total_bytes
+                                    );
+                                    worker_cancel.cancel();
+                                    if let Some(seg) = segments.get_mut(&seg_index) {
+                                        seg.state = SegState::Pending;
+                                    }
+                                    for tx in &mut worker_assign_txs {
+                                        *tx = None;
+                                    }
+                                    final_error =
+                                        Some(DownloadError::TrueSizeLarger(reported_total));
+                                    break;
+                                }
                                 if expansions >= MAX_SIZE_EXPANSIONS {
                                     // 配额耗尽：文件仍在增长/病态分母膨胀。显式
                                     // 失败（fail-loud），但【不清数据】——DB 段行
@@ -2804,23 +3046,25 @@ pub async fn run_coordinated_download(
                                 }
                                 // 物理扩容临时文件（逻辑 EOF + 尽量物理分配）。
                                 // 失败（如 ENOSPC）是致命错误：停 workers 上报。
-                                if let Err(e) =
-                                    preallocate_file_len(dest, reported_total as u64).await
-                                {
-                                    log_info!(
-                                        "[coordinator] task {} 就地扩容预分配失败: {}",
-                                        task_id,
-                                        e
-                                    );
-                                    worker_cancel.cancel();
-                                    if let Some(seg) = segments.get_mut(&seg_index) {
-                                        seg.state = SegState::Pending;
+                                if !use_parts {
+                                    if let Err(e) =
+                                        preallocate_file_len(dest, reported_total as u64, use_parts).await
+                                    {
+                                        log_info!(
+                                            "[coordinator] task {} 就地扩容预分配失败: {}",
+                                            task_id,
+                                            e
+                                        );
+                                        worker_cancel.cancel();
+                                        if let Some(seg) = segments.get_mut(&seg_index) {
+                                            seg.state = SegState::Pending;
+                                        }
+                                        for tx in &mut worker_assign_txs {
+                                            *tx = None;
+                                        }
+                                        final_error = Some(e);
+                                        break;
                                     }
-                                    for tx in &mut worker_assign_txs {
-                                        *tx = None;
-                                    }
-                                    final_error = Some(e);
-                                    break;
                                 }
                                 expansions += 1;
                                 let old_total = effective_total_bytes;
@@ -2920,14 +3164,13 @@ pub async fn run_coordinated_download(
                                     find_next_pending_only(&mut segments)
                                 }
                             } else {
-                                find_next_work_or_balance(
+                                find_next_work(
                                     &mut segments,
                                     &mut next_index,
                                     effective_total_bytes,
                                     assignment_min_split,
                                     split_cap,
                                     split_budget > 0,
-                                    worker_assign_txs.iter().filter(|tx| tx.is_some()).count(),
                                 )
                             };
                             if let Some(next) = next_work {
@@ -3023,14 +3266,13 @@ pub async fn run_coordinated_download(
                                     find_next_pending_only(&mut segments)
                                 }
                             } else {
-                                find_next_work_or_balance(
+                                find_next_work(
                                     &mut segments,
                                     &mut next_index,
                                     effective_total_bytes,
                                     assignment_min_split,
                                     split_cap,
                                     split_budget > 0,
-                                    worker_assign_txs.iter().filter(|tx| tx.is_some()).count(),
                                 )
                             };
                             if let Some(next) = next_work {
@@ -3314,16 +3556,43 @@ pub async fn run_coordinated_download(
                     && !all_done(&segments)
                 {
                     sync_downloaded_from_shared(&mut segments, &seg_states);
-                    // 只按正常阈值预拆一个 Pending 工作段。尾部再平衡交给
-                    // Done/ramp 补队路径按需触发（见 tail_balance_split）：
-                    // 定时预拆 512 KB 碎段会在慢速链路上制造几十次无谓建连，
-                    // 正是 v1.2.0 收尾塌速的正反馈来源。
+                    // Try proactive split at the normal threshold first; if that fails
+                    // (last segment has < current_min_split but >= TAIL_MIN_SPLIT_BYTES
+                    // remaining), also try the tail micro threshold so the proactive
+                    // timer covers the full range from current_min_split down to 64 KB.
                     let work = try_proactive_split(
                         &mut segments,
                         &mut next_index,
                         current_min_split,
-                        split_cap,
-                    );
+                            split_cap,
+                        )
+                    .or_else(|| {
+                        if current_min_split > TAIL_MIN_SPLIT_BYTES {
+                            // Mirror the straggler guard from find_next_work Strategy 3:
+                            // only pre-create a pending micro-segment when there is a
+                            // genuine outlier (largest active segment ≥ 2 × TAIL_MIN_SPLIT_BYTES).
+                            // Pre-splitting equally-small segments would prime idle workers
+                            // to cascade-split the tail and retire en-masse at 99%.
+                            let max_remaining = segments
+                                .values()
+                                .filter(|s| s.state == SegState::Active)
+                                .map(|s| s.remaining())
+                                .max()
+                                .unwrap_or(0);
+                            if max_remaining >= 2 * TAIL_MIN_SPLIT_BYTES {
+                                try_proactive_split(
+                                    &mut segments,
+                                    &mut next_index,
+                                    TAIL_MIN_SPLIT_BYTES,
+                            split_cap,
+                        )
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    });
                     if let Some(next) = work {
                         let new_seg_idx = next.assignment.seg_index;
                             if next.split_parent.is_some() {
@@ -3421,14 +3690,13 @@ pub async fn run_coordinated_download(
                             } else {
                                 current_min_split
                             };
-                            let Some(next) = find_next_work_or_balance(
+                            let Some(next) = find_next_work(
                                 &mut segments,
                                 &mut next_index,
                                 effective_total_bytes,
                                 assignment_min_split,
                                 split_cap,
                                 split_budget > 0,
-                                alive,
                             ) else {
                                 break;
                             };
@@ -3865,14 +4133,13 @@ pub async fn run_coordinated_download(
                             } else {
                                 current_min_split
                             };
-                            let Some(next) = find_next_work_or_balance(
+                            let Some(next) = find_next_work(
                                 &mut segments,
                                 &mut next_index,
                                 effective_total_bytes,
                                 assignment_min_split,
                                 split_cap,
                                 split_budget > 0,
-                                alive,
                             ) else {
                                 break;
                             };
@@ -4043,11 +4310,13 @@ pub async fn run_coordinated_download(
     }
 
     // ----- 7. Wait for all worker tasks to finish ---------------------------
+    let t_final = Instant::now();
     for handle in &mut worker_handles {
         if let Some(h) = handle.take() {
             let _ = h.await;
         }
     }
+    log_info!("[dl-perf] final workers_joined t={}ms", t_final.elapsed().as_millis());
 
     // 抽干剩余 durable 水位（循环退出后 interval 不再 tick）。
     {
@@ -4066,6 +4335,17 @@ pub async fn run_coordinated_download(
     }
 
     if let Some(err) = final_error {
+        if use_parts {
+            // 用户主动暂停/取消：已完成分段在热路径未 fsync，这里补做并持久化
+            // 进度，保证 resume 直接跳过这些分段而不是整任务重下。
+            if matches!(err, DownloadError::Cancelled) && parts_merger.is_some() {
+                sync_downloaded_from_shared(&mut segments, &seg_states);
+                persist_synced_completed_parts(db, task_id, spawn_gen, dest, &segments).await;
+            }
+            if let Some(m) = parts_merger.take() {
+                let _ = tokio::task::spawn_blocking(move || m.abort()).await;
+            }
+        }
         return Err(err);
     }
 
@@ -4075,6 +4355,9 @@ pub async fn run_coordinated_download(
 
     let seg_total: i64 = segments.values().map(|s| s.downloaded_bytes).sum();
     if seg_total < effective_total_bytes {
+        if let Some(m) = parts_merger.take() {
+            let _ = tokio::task::spawn_blocking(move || m.abort()).await;
+        }
         return Err(DownloadError::Other(format!(
             "coordinator: incomplete download, segments total={} expected={}",
             seg_total, effective_total_bytes
@@ -4083,6 +4366,9 @@ pub async fn run_coordinated_download(
 
     // Verify byte-range coverage as a final safety net.
     if let Err(msg) = validate_coverage(&segments, effective_total_bytes) {
+        if let Some(m) = parts_merger.take() {
+            let _ = tokio::task::spawn_blocking(move || m.abort()).await;
+        }
         return Err(DownloadError::Other(format!(
             "coordinator: post-download coverage error: {}",
             msg
@@ -4104,6 +4390,7 @@ pub async fn run_coordinated_download(
             e
         );
     }
+    log_info!("[dl-perf] final db_flush t={}ms", t_final.elapsed().as_millis());
 
     // ----- 9. 正面域名学习 --------------------------------------------------
     // 任务全程无拒绝/降级/连接敏感信号且以多连接规模真实运行过 → 把
@@ -4119,7 +4406,114 @@ pub async fn run_coordinated_download(
         record_domain_conn_hint_persist(url, hint_scale as i32, db);
     }
 
+    // Windows per-segment part files → one sequential pass into the temp file.
+    if use_parts {
+        if let Some(merger) = parts_merger.take() {
+            // 补交任何可能漏登记的分段（resume 完成段、Done 竞态等），随后收尾。
+            for seg in segments.values() {
+                if seg.state == SegState::Completed
+                    && seg.downloaded_bytes >= seg.size()
+                    && merged_seg_indices.insert(seg.index)
+                {
+                    merger.submit(MergeMsg::Segment {
+                        index: seg.index,
+                        start: seg.start_byte,
+                        len: seg.size(),
+                    });
+                }
+            }
+            drop(merged_seg_indices);
+            log_info!("[dl-perf] final merger_finish_begin t={}ms", t_final.elapsed().as_millis());
+            tokio::task::spawn_blocking(move || merger.finish(effective_total_bytes))
+                .await
+                .map_err(|e| DownloadError::Other(format!("parts merger join failed: {e}")))??;
+            log_info!("[dl-perf] final merger_finish_done t={}ms", t_final.elapsed().as_millis());
+        } else {
+            merge_part_files(dest, &segments, effective_total_bytes).await?;
+        }
+    } else {
+        // 单目标文件（Windows 稀疏直写）路径：所有分段已写完并通过覆盖校验，
+        // 此刻恢复为普通（非稀疏）文件属性，交付物与常规文件完全一致。
+        // 直写模式下预分配长度是 1 MB 对齐值（最后一段残块零填充到块边界写出），
+        // 先截回精确总长再清稀疏标记。非直写模式也校验一次（若上次中断的直写任务
+        // 留下对齐长度文件、本次探测失败退回缓冲写，这里同样要截掉尾部填充）。
+        #[cfg(target_os = "windows")]
+        {
+            truncate_file_len(dest, effective_total_bytes as u64).await?;
+            log_info!(
+                "[dl-perf] final truncate to exact total={} direct={} t={}ms",
+                effective_total_bytes,
+                direct_io,
+                t_final.elapsed().as_millis()
+            );
+        }
+        clear_sparse_flag(dest).await;
+        log_info!(
+            "[dl-perf] final clear_sparse t={}ms",
+            t_final.elapsed().as_millis()
+        );
+    }
+
+    // 落盘屏障：等待后台写盘线程把所有内存 DB 变更真正写入 accel_state.json
+    // （热路径只做非阻塞标记，不阻塞协调器/worker）。
+    db.flush_pending().await;
+    log_info!(
+        "[dl-perf] final db_flush_pending t={}ms",
+        t_final.elapsed().as_millis()
+    );
+
     Ok(effective_total_bytes)
+}
+
+/// 清除 Windows 临时文件上的稀疏标记（FILE_SET_SPARSE_BUFFER { SetSparse: FALSE }）。
+///
+/// 仅在下载完整且分段覆盖校验通过后调用：此时 [0, total) 每个字节都已真实写入，
+/// 文件没有稀疏空洞，清除标记只翻属性位、不产生额外写放大。失败仅记日志
+/// （文件内容仍完整可用，只是保留稀疏属性）。
+async fn clear_sparse_flag(dest: &Path) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::io::AsRawHandle;
+        let dest = dest.to_path_buf();
+        let res = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&dest)?;
+            let handle = f.as_raw_handle();
+            #[repr(C)]
+            struct SetSparseBuf {
+                set_sparse: u32,
+            }
+            let sb = SetSparseBuf { set_sparse: 0 };
+            let ok = unsafe {
+                windows_sys::Win32::System::IO::DeviceIoControl(
+                    handle,
+                    windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE,
+                    &sb as *const SetSparseBuf as *const core::ffi::c_void,
+                    std::mem::size_of::<SetSparseBuf>() as u32,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        })
+        .await;
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => log_info!("[coordinator] 清除稀疏标记失败（非致命）: {e}"),
+            Err(e) => log_info!("[coordinator] 清除稀疏标记任务异常（非致命）: {e}"),
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = dest;
+    }
 }
 
 /// 把 `dest` 预分配/扩容到至少 `target_len` 字节（逻辑 EOF + 尽量物理分配）。
@@ -4132,10 +4526,15 @@ pub async fn run_coordinated_download(
 /// 平台策略：
 /// - Linux:   fallocate(2) 分配真实磁盘块（不写零，近乎瞬时），避免
 ///   set_len()/ftruncate 稀疏文件导致的碎片化和延迟 ENOSPC。
-/// - Windows: SetFileInformationByHandle(FileAllocationInfo) 预分配 NTFS 物理簇
-///   （连续优先），提前检测磁盘空间不足；再 SetEndOfFile 设置逻辑大小。
+/// - Windows: FSCTL_SET_SPARSE 标记稀疏 + SetEndOfFile 设逻辑大小。稀疏文件
+///   的 VDL 随 EOF 一次到位，多段并发偏移写不会触发 NTFS 的间隙清零
+///   （见 parts_mode_enabled 上方实测数据）；完成后 clear_sparse_flag 复原。
 /// - 其它:    回退 set_len()。
-async fn preallocate_file_len(dest: &Path, target_len: u64) -> Result<(), DownloadError> {
+async fn preallocate_file_len(
+    dest: &Path,
+    target_len: u64,
+    sparse: bool,
+) -> Result<(), DownloadError> {
     let file = OpenOptions::new()
         .create(true)
         .write(true)
@@ -4143,11 +4542,20 @@ async fn preallocate_file_len(dest: &Path, target_len: u64) -> Result<(), Downlo
         .open(dest)
         .await?;
     let current_len = file.metadata().await?.len();
-    if current_len >= target_len {
+    // Windows 直写模式（sparse=true）：即使长度已够也要走一遍 Windows 分支确认
+    // 稀疏标记（否则旧版本留下的非稀疏同长文件 + 无缓冲偏移写可能触发 VDL 清零）。
+    #[cfg(target_os = "windows")]
+    let need_sparse_pass = sparse;
+    #[cfg(not(target_os = "windows"))]
+    let need_sparse_pass = false;
+    if current_len >= target_len && !need_sparse_pass {
         return Ok(());
     }
     #[cfg(target_os = "linux")]
     {
+        if current_len >= target_len {
+            return Ok(());
+        }
         let std_file = file.into_std().await;
         tokio::task::spawn_blocking(move || -> Result<(), DownloadError> {
             use std::os::unix::io::AsRawFd;
@@ -4183,35 +4591,44 @@ async fn preallocate_file_len(dest: &Path, target_len: u64) -> Result<(), Downlo
         let std_file = file.into_std().await;
         tokio::task::spawn_blocking(move || -> Result<(), DownloadError> {
             use std::os::windows::io::AsRawHandle;
-            // FILE_ALLOCATION_INFO: 单字段 AllocationSize (LARGE_INTEGER = i64)
-            #[repr(C)]
-            struct FileAllocInfo {
-                allocation_size: i64,
-            }
             let handle = std_file.as_raw_handle();
-            // Step 1: 预分配 NTFS 物理簇——立即保留磁盘空间（连续簇优先），
-            // 磁盘不足时提前报错（等效 Linux fallocate 的 ENOSPC 检测），
-            // 减少多段随机写时的 NTFS 碎片化。
-            let info = FileAllocInfo {
-                allocation_size: target_len as i64,
-            };
-            let ret = unsafe {
-                windows_sys::Win32::Storage::FileSystem::SetFileInformationByHandle(
+            let _ = sparse;
+            // Step 1: 无条件启用稀疏标记（FILE_SET_SPARSE_BUFFER { SetSparse: TRUE }）。
+            // 稀疏文件在 SetEndOfFile 时直接把有效数据长度（VDL）推到 EOF，后续
+            // 多线程在任意偏移写入都不再触发 NTFS 的 VDL 间隙清零；非稀疏文件
+            // 同负载实测 1010 MB 缓冲写 9.5 s + FlushFileBuffers 35.4 s，而稀疏
+            // 仅 0.43 s + 0.47 s。下载完成后由 clear_sparse_flag 恢复为普通文件。
+            #[repr(C)]
+            struct SetSparseBuf {
+                set_sparse: u32,
+            }
+            let sb = SetSparseBuf { set_sparse: 1 };
+            let ok = unsafe {
+                windows_sys::Win32::System::IO::DeviceIoControl(
                     handle,
-                    windows_sys::Win32::Storage::FileSystem::FileAllocationInfo,
-                    &info as *const _ as *const core::ffi::c_void,
-                    std::mem::size_of::<FileAllocInfo>() as u32,
+                    windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE,
+                    &sb as *const SetSparseBuf as *const core::ffi::c_void,
+                    std::mem::size_of::<SetSparseBuf>() as u32,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
                 )
             };
-            if ret == 0 {
-                // FAT32/exFAT/网络驱动器等不支持时仅记录日志，不中断
+            if ok == 0 {
+                // FAT32/exFAT/网络驱动器等不支持时仅记录日志，不中断（退化为
+                // 普通文件行为；若 VDL 清零导致变慢，性能日志中的 write 相位可见）。
                 log_info!(
-                    "[coordinator] SetFileInformationByHandle(FileAllocationInfo) 失败: {}",
+                    "[coordinator] FSCTL_SET_SPARSE 启用失败（非致命）: {}",
                     std::io::Error::last_os_error()
                 );
             }
-            // Step 2: 设置逻辑 EOF——后续 seek+write 依赖此值
-            std_file.set_len(target_len)?;
+            // Step 2: 设置逻辑 EOF——后续 seek+write 依赖此值。
+            // 稀疏文件只扩展逻辑大小，不写零、不预占物理簇；磁盘不足会在后续
+            // 写入时以真实 IO 错误上报。已有长度足够时不重设（避免无谓改 VDL）。
+            if std_file.metadata()?.len() < target_len {
+                std_file.set_len(target_len)?;
+            }
             Ok(())
         })
         .await
@@ -4221,6 +4638,26 @@ async fn preallocate_file_len(dest: &Path, target_len: u64) -> Result<(), Downlo
     {
         file.set_len(target_len).await?;
     }
+    Ok(())
+}
+
+/// 把 `dest` 截断到精确字节数（直写模式专用）。
+///
+/// 直写模式按 1 MB 对齐长度预分配文件，文件最后一段的残块在 flush 时零填充到
+/// 块边界写出（否则无缓冲写不允许非对齐长度）；验证通过后、清除稀疏标记与
+/// 改名前，用本函数把文件截回真实总长，去除尾部填充字节。
+#[cfg(target_os = "windows")]
+async fn truncate_file_len(dest: &Path, exact_len: u64) -> Result<(), DownloadError> {
+    let dest = dest.to_path_buf();
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        let f = std::fs::OpenOptions::new().write(true).open(&dest)?;
+        if f.metadata()?.len() != exact_len {
+            f.set_len(exact_len)?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| DownloadError::Other(format!("truncate task panicked: {e}")))??;
     Ok(())
 }
 
@@ -4267,7 +4704,42 @@ fn check_cross_segment_validators(
 
 /// Create `count` uniform segments spanning `[0, total_bytes-1]` and return
 /// both the in-memory map and the DB tuples for batch insertion.
+///
+/// Windows 直写（无缓冲 + 写穿）要求分段边界落在 [`DIRECT_BLOCK_I64`] 的整数倍上
+/// （见 direct_io 模块文档）。当文件足够大（每段至少 1 个对齐块）时按「块数」
+/// 均匀分配到各段；小文件保持旧的字节均分逻辑。
 fn build_fresh_segments(count: i32, total_bytes: i64) -> FreshSegments {
+    let count = count.max(1);
+    #[cfg(target_os = "windows")]
+    if total_bytes >= count as i64 * crate::direct_io::DIRECT_BLOCK_I64 {
+        use crate::direct_io::{DIRECT_BLOCK_I64 as BLK, align_up};
+        // 含不完整最后一块的总块数（向上取整）。
+        let total_blocks = align_up(total_bytes, BLK) / BLK;
+        let base = total_blocks / count as i64;
+        let rem = total_blocks % count as i64;
+        let mut segments = BTreeMap::new();
+        let mut db_segs = Vec::with_capacity(count as usize);
+        let mut block_cursor = 0i64;
+        for i in 0..count {
+            let nb = base + if (i as i64) < rem { 1 } else { 0 };
+            let start = block_cursor * BLK;
+            let end_excl = ((block_cursor + nb) * BLK).min(total_bytes);
+            block_cursor += nb;
+            let end = end_excl - 1;
+            segments.insert(
+                i,
+                LiveSegment {
+                    index: i,
+                    start_byte: start,
+                    end_byte: end,
+                    downloaded_bytes: 0,
+                    state: SegState::Pending,
+                },
+            );
+            db_segs.push((i, start, end));
+        }
+        return (segments, db_segs);
+    }
     let count_i64 = count as i64;
     let chunk = total_bytes / count_i64;
     let mut segments = BTreeMap::new();
@@ -4292,6 +4764,577 @@ fn build_fresh_segments(count: i32, total_bytes: i64) -> FreshSegments {
         db_segs.push((i, start, end));
     }
     (segments, db_segs)
+}
+
+/// 分段布局是否整体按 [`DIRECT_BLOCK_I64`] 对齐（直写模式的前提）：
+/// 每段起点是块整数倍；除文件末尾段（`end_byte + 1 == total_bytes`）外，
+/// 每段终点 + 1 也是块整数倍。恢复的旧任务布局不满足时自动退回缓冲写。
+fn layout_block_aligned(segments: &BTreeMap<i32, LiveSegment>, total_bytes: i64) -> bool {
+    let blk = crate::direct_io::DIRECT_BLOCK_I64;
+    // 整文件不足 2 个对齐块时仍走旧的中点切分（小文件/测试场景，直写模式也不会启用）。
+    if !cfg!(windows) || segments.is_empty() || total_bytes < 2 * blk {
+        return false;
+    }
+    segments.values().all(|s| {
+        s.start_byte % blk == 0 && ((s.end_byte + 1) % blk == 0 || s.end_byte + 1 == total_bytes)
+    })
+}
+
+/// 计算切分点。对齐布局下切分点必须落在 [`DIRECT_BLOCK_I64`] 整数倍上
+/// （否则父段残块与子段首块共享同一个 1 MB 块，无缓冲对齐写无法互斥）；
+/// 非对齐布局（hint 单段 / 旧任务 / 小文件）保持旧的「剩余区间中点」切分。
+fn aligned_split_point(current_pos: i64, remaining: i64, end_byte: i64, aligned: bool) -> Option<i64> {
+    if remaining < 2 {
+        return None;
+    }
+    let mid = current_pos + remaining / 2;
+    if !aligned {
+        return if mid > current_pos && mid <= end_byte {
+            Some(mid)
+        } else {
+            None
+        };
+    }
+    use crate::direct_io::{DIRECT_BLOCK_I64 as BLK, align_down, align_up};
+    let up = align_up(mid, BLK);
+    if up > current_pos && up <= end_byte {
+        return Some(up);
+    }
+    let down = align_down(mid, BLK);
+    if down > current_pos && down <= end_byte {
+        return Some(down);
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Windows scattered-write workaround: per-segment part files
+// ---------------------------------------------------------------------------
+//
+// NTFS tracks a file's valid data length (VDL). When several workers preallocate
+// one file and write far-apart offsets, every write beyond the current VDL makes
+// NTFS zero-fill the gap synchronously. Measured on Windows 11/NVMe: the same
+// 932 MB download writes in ~0.9 s sequentially, but 26 concurrent buffered
+// writers on one preallocated file take 20-45 s (the "starts at 150 MB/s then
+// drops to 25 MB/s" bug).
+//
+// On Windows we therefore let each worker append to its own part file (each VDL
+// grows sequentially, so every write is fast) and concatenate the parts in range
+// order once all segments complete. Other platforms keep the single-file path.
+// `LUNATH_DL_LEGACY_SINGLEFILE=1` forces the legacy path for A/B diagnostics.
+//
+// 【v1.4.0-stable 复测修订】parts + 合并路径在 QLC NVMe 上被实测否决：
+//   * 1 GB 下载要写 2 GB（parts 1 GB + 合并拷贝 1 GB）、16 个并发写流 + 合并
+//     流同时写回，本机 128 MB/s 级磁盘上写回积压；合并线程在 700MB 之后只剩
+//     ~30 MB/s，尾部拖 9–23 秒；
+//   * 合并期对目标文件调用 FlushFileBuffers（sync_data）实测一次卡 14.07 秒；
+//   * 协调器每个分段 Done 触发的 Db JSON ReplaceFileW 实测 0.3–0.6 秒。
+// 根因其实是「非稀疏预分配文件 + 多线程偏移写会触发 NTFS VDL 间隙同步清零」。
+// 只要先用 FSCTL_SET_SPARSE 标记稀疏再把 EOF 设到目标大小，NTFS 不再清零，
+// 16 路并发偏移直写同一目标文件在本机实测：1010 MB 缓冲写 0.43 s +
+// FlushFileBuffers 0.47 s（对照：非稀疏同代码 9.5 s + 35.4 s）。
+// 因此 Windows 默认改回单目标文件直写（preallocate_file_len 内启用稀疏），
+// 彻底去掉 2× 写放大、合并拷贝与合并期刷盘；parts 路径仅保留给旧任务续传
+// （磁盘上已存在 .parts 目录的恢复场景）。
+fn parts_mode_enabled(total_bytes: i64) -> bool {
+    let _ = total_bytes;
+    false
+}
+
+fn parts_dir_for(dest: &Path) -> PathBuf {
+    let mut name = dest.as_os_str().to_os_string();
+    name.push(".parts");
+    PathBuf::from(name)
+}
+
+fn part_file_for(dest: &Path, index: i32) -> PathBuf {
+    parts_dir_for(dest).join(format!("{index}.part"))
+}
+
+// ---------------------------------------------------------------------------
+// 增量顺序合并（Windows parts 模式）
+// ---------------------------------------------------------------------------
+//
+// 旧实现等全部分段下载完毕后才一次性把 part 文件拼进目标文件：1 GiB 顺序拷贝
+// 在健康磁盘上约 0.8–1.2s，在写回积压的盘上可放大到 7–30s，既是收尾"卡在 100%"
+// 的直接原因，也从 transfer elapsed 里硬扣掉 1s 级平均速度。
+// 现在由独立的阻塞线程按起始偏移顺序增量拷贝：一旦 [0, merge_pos) 之后连续的
+// 分段全部 Completed，就立刻把这批 part 顺序追加进目标文件（每次只写连续前缀，
+// NTFS 的 VDL 单调顺序增长，不会触发零填充）；下载结束时只剩最后一批尾段需要
+// 拷贝，通常 < 200ms。分片仍保留到 Finish 校验通过并 sync 后才删除，因此中途
+// 暂停/失败后 resume 仍按原语义从头重拼，不会丢数据。
+
+enum MergeMsg {
+    Segment { index: i32, start: i64, len: i64 },
+    Finish { expected_total: i64 },
+}
+
+struct PartsMerger {
+    tx: Option<std::sync::mpsc::Sender<MergeMsg>>,
+    handle: Option<std::thread::JoinHandle<Result<(), DownloadError>>>,
+}
+
+impl PartsMerger {
+    fn start(dest: &Path, parts_dir: &Path, reserve_bytes: i64) -> Result<Self, DownloadError> {
+        let (tx, rx) = std::sync::mpsc::channel::<MergeMsg>();
+        let dest_owned = dest.to_path_buf();
+        let parts_owned = parts_dir.to_path_buf();
+        let handle = std::thread::Builder::new()
+            .name("ldt-part-merge".to_string())
+            .spawn(move || parts_merge_worker(&dest_owned, &parts_owned, reserve_bytes, rx))
+            .map_err(|e| DownloadError::Other(format!("spawn parts merger failed: {e}")))?;
+        Ok(Self {
+            tx: Some(tx),
+            handle: Some(handle),
+        })
+    }
+
+    fn submit(&self, msg: MergeMsg) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(msg);
+        }
+    }
+
+    fn finish(mut self, expected_total: i64) -> Result<(), DownloadError> {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(MergeMsg::Finish { expected_total });
+        }
+        self.join()
+    }
+
+    /// 取消/失败路径：丢弃待处理消息并等待线程退出（不校验、不删 part）。
+    fn abort(mut self) {
+        self.tx.take();
+        let _ = self.join();
+    }
+
+    fn join(&mut self) -> Result<(), DownloadError> {
+        match self.handle.take() {
+            Some(h) => h
+                .join()
+                .map_err(|_| DownloadError::Other("parts merger thread panicked".to_string()))?,
+            None => Ok(()),
+        }
+    }
+}
+
+fn parts_merge_worker(
+    dest: &Path,
+    parts_dir: &Path,
+    reserve_bytes: i64,
+    rx: std::sync::mpsc::Receiver<MergeMsg>,
+) -> Result<(), DownloadError> {
+    use std::collections::BTreeMap;
+    use std::io::{Read, Write};
+    let merge_t0 = std::time::Instant::now();
+    let mut copied_bytes_logged: i64 = 0;
+
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(DownloadError::Io)?;
+    }
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(dest)
+        .map_err(DownloadError::Io)?;
+    // 开始合并时一次性预留 NTFS 物理簇（只保留分配，不改 EOF），避免逐段追加
+    // 过程中反复扩展文件分配导致元数据与簇回收停顿。失败非致命。
+    #[cfg(target_os = "windows")]
+    if reserve_bytes > 0 {
+        use std::os::windows::io::AsRawHandle;
+        #[repr(C)]
+        struct FileAllocInfo {
+            allocation_size: i64,
+        }
+        let info = FileAllocInfo {
+            allocation_size: reserve_bytes,
+        };
+        let ok = unsafe {
+            windows_sys::Win32::Storage::FileSystem::SetFileInformationByHandle(
+                out.as_raw_handle(),
+                windows_sys::Win32::Storage::FileSystem::FileAllocationInfo,
+                &info as *const _ as *const core::ffi::c_void,
+                std::mem::size_of::<FileAllocInfo>() as u32,
+            )
+        };
+        if ok == 0 {
+            log_info!(
+                "[parts-merge] reserve allocation {} bytes failed (non-fatal): {}",
+                reserve_bytes,
+                std::io::Error::last_os_error()
+            );
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = reserve_bytes;
+    let mut buf = vec![0u8; 8 * 1024 * 1024];
+    let mut pos: i64 = 0;
+    let mut pending: BTreeMap<i64, (i32, i64)> = BTreeMap::new();
+    let mut finish_total: Option<i64> = None;
+
+    loop {
+        let msg = match rx.recv() {
+            Ok(m) => m,
+            // 发送端被丢弃（取消/失败）：保留已写前缀与全部 part，直接退出。
+            Err(_) => return Ok(()),
+        };
+        match msg {
+            MergeMsg::Segment { index, start, len } => {
+                pending.insert(start, (index, len));
+            }
+            MergeMsg::Finish { expected_total } => {
+                finish_total = Some(expected_total);
+            }
+        }
+        loop {
+            let Some((&start, &(idx, len))) = pending.iter().next() else {
+                break;
+            };
+            if start != pos {
+                break;
+            }
+            pending.remove(&start);
+            let part_path = parts_dir.join(format!("{idx}.part"));
+            let mut part = std::fs::File::open(&part_path).map_err(|e| {
+                DownloadError::Other(format!(
+                    "part file missing for merge segment {idx}: {e}"
+                ))
+            })?;
+            let mut remaining = len;
+            while remaining > 0 {
+                let want = remaining.min(buf.len() as i64) as usize;
+                let n = part.read(&mut buf[..want]).map_err(DownloadError::Io)?;
+                if n == 0 {
+                    return Err(DownloadError::Other(format!(
+                        "part file truncated for merge segment {idx}: {remaining} bytes still missing"
+                    )));
+                }
+                out.write_all(&buf[..n]).map_err(DownloadError::Io)?;
+                remaining -= n as i64;
+            }
+            pos += len;
+            log_info!(
+                "[dl-perf] merge seg={idx} copied pos={}MB pending={} t={}ms",
+                pos / 1048576,
+                pending.len(),
+                merge_t0.elapsed().as_millis()
+            );
+            copied_bytes_logged = pos;
+        }
+        // 合并中途不得调用 FlushFileBuffers（sync_data）：本机 QLC NVMe 实测在
+        // 464MB/812MB 处分别卡 188/215ms 与 14072ms，期间所有 worker 的写盘
+        // 全部阻塞、下载冻结。因此仅在所有分段拼完后的 Finish 阶段同步一次。
+        if let Some(total) = finish_total {
+            if pos != total || !pending.is_empty() {
+                return Err(DownloadError::Other(format!(
+                    "part merge coverage error: merged={pos} expected={total} pending={}",
+                    pending.len()
+                )));
+            }
+            let tf = std::time::Instant::now();
+            let _ = out.flush();
+            let _ = out.sync_data();
+            let t_tail_sync = tf.elapsed().as_millis();
+            let ts2 = std::time::Instant::now();
+            let _ = out.sync_all();
+            let t_sync_all = ts2.elapsed().as_millis();
+            drop(out);
+            let _ = std::fs::remove_dir_all(parts_dir);
+            let t_remove = ts2.elapsed().as_millis().saturating_sub(t_sync_all);
+            log_info!(
+                "[dl-perf] merge finish pos={}MB tail_sync={}ms sync_all={}ms remove={}ms total_t={}ms",
+                pos / 1048576,
+                t_tail_sync,
+                t_sync_all,
+                t_remove,
+                merge_t0.elapsed().as_millis()
+            );
+            let _ = copied_bytes_logged;
+            return Ok(());
+        }
+    }
+}
+
+fn submit_completed_segment_to_merger(
+    merger: &Option<PartsMerger>,
+    sent: &mut std::collections::HashSet<i32>,
+    seg: &LiveSegment,
+) {
+    if let Some(m) = merger
+        && seg.state == SegState::Completed
+        && seg.downloaded_bytes >= seg.size()
+        && sent.insert(seg.index)
+    {
+        m.submit(MergeMsg::Segment {
+            index: seg.index,
+            start: seg.start_byte,
+            len: seg.size(),
+        });
+    }
+}
+
+/// 暂停/取消时调用：parts 模式下下载热路径不做任何 part 文件 fdatasync（避免
+/// 周期性整盘刷写风暴拖垮写盘与网络）。为了让已完整下载的分段在 resume 时
+/// 不必重下，这里在用户主动暂停/取消的收尾阶段串行 fdatasync 已完成分段的
+/// part 文件，并把【已真正落盘】的分段进度一次性写回 DB。中途崩溃/掉电不会
+/// 走这条路径，DB 进度保持保守，不会出现「DB 完成但盘上是空洞」。
+async fn persist_synced_completed_parts(
+    db: &Db,
+    task_id: &str,
+    spawn_gen: i64,
+    dest: &Path,
+    segments: &BTreeMap<i32, LiveSegment>,
+) {
+    let jobs: Vec<(i32, i64, std::path::PathBuf, i64)> = segments
+        .values()
+        .filter(|s| s.state == SegState::Completed && s.downloaded_bytes > 0)
+        .map(|s| {
+            (
+                s.index,
+                s.start_byte,
+                part_file_for(dest, s.index),
+                s.downloaded_bytes.min(s.size()),
+            )
+        })
+        .collect();
+    if jobs.is_empty() {
+        return;
+    }
+    let synced = tokio::task::spawn_blocking(move || {
+        let mut rows: Vec<(i32, i64, i64)> = Vec::new();
+        for (idx, start, path, bytes) in jobs {
+            let ok = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .and_then(|f| f.sync_data())
+                .is_ok();
+            if ok {
+                rows.push((idx, bytes, start));
+            }
+        }
+        rows
+    })
+    .await
+    .unwrap_or_default();
+    if !synced.is_empty()
+        && let Err(e) = db
+            .update_segments_progress_batch(task_id, spawn_gen, &synced)
+            .await
+    {
+        log_info!(
+            "[coordinator] task {} pause progress persist failed (non-fatal): {}",
+            task_id,
+            e
+        );
+    }
+}
+
+/// Concatenate per-segment part files into `dest` in byte-range order.
+/// Part files are removed only after the merged file has been flushed+synced,
+/// so a failed merge still leaves everything needed for a later retry.
+async fn merge_part_files(
+    dest: &Path,
+    segments: &BTreeMap<i32, LiveSegment>,
+    expected_total: i64,
+) -> Result<(), DownloadError> {
+    use tokio::fs::OpenOptions as StdOpenOptions;
+
+    if let Some(parent) = dest.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let parts_dir = parts_dir_for(dest);
+    let mut ordered: Vec<&LiveSegment> = segments.values().collect();
+    ordered.sort_by_key(|s| s.start_byte);
+
+    // Fresh tasks keep segment 0 directly in `dest` and preallocate it to the
+    // full logical size. Reuse that existing file and overwrite sequentially
+    // from segment-0 length onward. Old unfinished tasks still have 0.part;
+    // those take the legacy full-copy branch.
+    let seg0_in_dest = ordered.first().is_some_and(|s| {
+        s.index == 0
+            && s.start_byte == 0
+            && s.downloaded_bytes >= s.end_byte - s.start_byte + 1
+            && !part_file_for(dest, 0).exists()
+    });
+    let mut expected_pos: i64;
+    let mut out;
+    let start_at = 0usize;
+    if seg0_in_dest {
+        let seg0_len = ordered[0].end_byte - ordered[0].start_byte + 1;
+        for window in ordered.windows(2) {
+            if window[1].start_byte != window[0].end_byte + 1 {
+                return Err(DownloadError::Other(
+                    "part merge coverage gap before parallel copy".to_string(),
+                ));
+            }
+        }
+        if ordered.last().map(|s| s.end_byte + 1) != Some(expected_total) {
+            return Err(DownloadError::Other(
+                "part merge total mismatch before parallel copy".to_string(),
+            ));
+        }
+        if seg0_len <= 0 {
+            return Err(DownloadError::Other(
+                "invalid segment-0 length for parallel merge".to_string(),
+            ));
+        }
+        let jobs: Vec<(PathBuf, i64, i64)> = ordered
+            .iter()
+            .skip(1)
+            .map(|seg| {
+                (
+                    part_file_for(dest, seg.index),
+                    seg.start_byte,
+                    seg.end_byte - seg.start_byte + 1,
+                )
+            })
+            .collect();
+        let dest_owned = dest.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            merge_part_files_parallel_blocking(&dest_owned, &jobs)
+        })
+        .await
+        .map_err(|e| DownloadError::Other(format!("parallel merge panicked: {e}")))??;
+        let _ = tokio::fs::remove_dir_all(&parts_dir).await;
+        return Ok(());
+    } else {
+        out = StdOpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(dest)
+            .await?;
+        expected_pos = 0;
+    }
+    let mut buf = vec![0u8; 8 * 1024 * 1024];
+    for seg in ordered.into_iter().skip(start_at) {
+        let seg_len = seg.end_byte - seg.start_byte + 1;
+        // A split race can leave downloaded_bytes a few bytes above the final
+        // segment length; the part file's first seg_len bytes are still the
+        // authoritative content for this range, so only require >= seg_len.
+        if seg.start_byte != expected_pos || seg.downloaded_bytes < seg_len {
+            return Err(DownloadError::Other(format!(
+                "part merge coverage error at segment {}: range=[{},{}] downloaded={} expected_start={}",
+                seg.index, seg.start_byte, seg.end_byte, seg.downloaded_bytes, expected_pos
+            )));
+        }
+        let part_path = part_file_for(dest, seg.index);
+        let mut part = match tokio::fs::File::open(&part_path).await {
+            Ok(f) => f,
+            Err(e) => {
+                return Err(DownloadError::Other(format!(
+                    "part file missing for segment {}: {e}",
+                    seg.index
+                )));
+            }
+        };
+        let mut remaining = seg_len;
+        while remaining > 0 {
+            let want = remaining.min(buf.len() as i64) as usize;
+            let n = part.read(&mut buf[..want]).await?;
+            if n == 0 {
+                return Err(DownloadError::Other(format!(
+                    "part file truncated for segment {}: {} bytes still missing",
+                    seg.index, remaining
+                )));
+            }
+            out.write_all(&buf[..n]).await?;
+            remaining -= n as i64;
+        }
+        drop(part);
+        expected_pos = seg.end_byte + 1;
+    }
+    out.flush().await?;
+    let _ = out.sync_all().await;
+    drop(out);
+    if expected_pos != expected_total {
+        return Err(DownloadError::Other(format!(
+            "part merge total mismatch: merged={} expected={}",
+            expected_pos, expected_total
+        )));
+    }
+    let _ = tokio::fs::remove_dir_all(&parts_dir).await;
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn merge_part_files_parallel_blocking(
+    dest: &Path,
+    jobs: &[(PathBuf, i64, i64)],
+) -> Result<(), DownloadError> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let next = AtomicUsize::new(0);
+    let workers = jobs.len().min(16).max(1);
+    let result: Result<(), String> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let next = &next;
+            handles.push(scope.spawn(move || -> Result<(), String> {
+                let mut out = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(dest)
+                    .map_err(|e| format!("open merge destination: {e}"))?;
+                let mut buf = vec![0u8; 8 * 1024 * 1024];
+                loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    let Some((part_path, offset, length)) = jobs.get(idx) else {
+                        break;
+                    };
+                    let mut part = std::fs::File::open(part_path)
+                        .map_err(|e| format!("open {}: {e}", part_path.display()))?;
+                    out.seek(SeekFrom::Start(*offset as u64))
+                        .map_err(|e| format!("seek merge destination: {e}"))?;
+                    let mut remaining = *length;
+                    while remaining > 0 {
+                        let want = remaining.min(buf.len() as i64) as usize;
+                        let n = part
+                            .read(&mut buf[..want])
+                            .map_err(|e| format!("read part: {e}"))?;
+                        if n == 0 {
+                            return Err(format!(
+                                "part {} truncated during parallel merge",
+                                part_path.display()
+                            ));
+                        }
+                        out.write_all(&buf[..n])
+                            .map_err(|e| format!("write merge destination: {e}"))?;
+                        remaining -= n as i64;
+                    }
+                }
+                Ok(())
+            }));
+        }
+        for handle in handles {
+            match handle.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => return Err(e),
+                Err(_) => return Err("parallel merge worker panicked".to_string()),
+            }
+        }
+        Ok(())
+    });
+    result.map_err(DownloadError::Other)?;
+    let out = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dest)
+        .map_err(|e| DownloadError::Io(e))?;
+    out.sync_all().map_err(DownloadError::Io)?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn merge_part_files_parallel_blocking(
+    _dest: &Path,
+    _jobs: &[(PathBuf, i64, i64)],
+) -> Result<(), DownloadError> {
+    Err(DownloadError::Other(
+        "parallel part merge is only valid on Windows".to_string(),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -4478,14 +5521,15 @@ fn try_split_largest(
         return None;
     }
 
-    // Split point = midpoint of the remaining range.
-    let split_point = current_pos + remaining / 2;
-
-    // Validate: split_point must be within (current_pos, end_byte].
-    // This guarantees both halves are non-empty.
-    if split_point <= current_pos || split_point > best.end_byte {
+    // Split point = midpoint of the remaining range. 对齐布局（直写模式）下
+    // 必须落在 1 MB 块边界上（见 aligned_split_point）。
+    let layout_aligned = layout_block_aligned(
+        segments,
+        segments.values().map(|s| s.end_byte + 1).max().unwrap_or(0),
+    );
+    let Some(split_point) = aligned_split_point(current_pos, remaining, best.end_byte, layout_aligned) else {
         return None;
-    }
+    };
 
     let old_end = best.end_byte;
 
@@ -4532,78 +5576,6 @@ fn try_split_largest(
         assignment,
         split_parent: Some(best_idx),
     })
-}
-
-/// 尾部再平衡：空闲 worker 出现、正常拆分又够不着阈值时，把剩余字节按存活
-/// 连接数重新均分，让每条连接都有活干。
-///
-/// 与 v1.3.0 删掉的“尾部微拆分”区别：
-/// - 只由 Done 派工 / ramp 补队按需调用，**没有定时预拆**，不会在吞吐下降时
-///   形成“阈值压低 → 无限裂段”的正反馈；
-/// - 目标块按 `剩余 / 存活连接 / 2` 计算，连接越少块越大，不会一路裂到 512 KB；
-/// - 有下限 [`TAIL_BALANCE_MIN_SPLIT_BYTES`]，低于它宁肯让最后几条连接跑完。
-fn tail_balance_split(
-    segments: &mut BTreeMap<i32, LiveSegment>,
-    next_index: &mut i32,
-    alive_workers: usize,
-    normal_min_split: i64,
-    task_cap: usize,
-) -> Option<NextWork> {
-    if alive_workers == 0 {
-        return None;
-    }
-    // 正常拆分已保证没有 Pending 段；这里统计全部未完成段（均为 Active）。
-    let remaining: i64 = segments
-        .values()
-        .filter(|s| s.state != SegState::Completed)
-        .map(|s| s.remaining().max(0))
-        .sum();
-    if remaining <= 0 {
-        return None;
-    }
-    // 每个存活连接应分到的字节数；拆一半给刚空闲的 worker，避免一次拆出
-    // 远小于一条连接份额的碎段。
-    let per_worker = remaining / alive_workers as i64;
-    let target = (per_worker / 2).clamp(
-        TAIL_BALANCE_MIN_SPLIT_BYTES,
-        normal_min_split.max(TAIL_BALANCE_MIN_SPLIT_BYTES),
-    );
-    if target >= normal_min_split {
-        // 正常阈值还能用（或已经低于再平衡下限），不必再降。
-        return None;
-    }
-    let work = try_split_largest(segments, next_index, target, task_cap);
-    if work.is_some() {
-        log_info!(
-            "[tail-balance] 空闲 worker 触发再平衡：剩余={} 存活连接={} 目标块={}（正常阈值={}）",
-            remaining,
-            alive_workers,
-            target,
-            normal_min_split
-        );
-    }
-    work
-}
-
-/// 正常派工 + 尾部再平衡。串行模式与降级退休路径不经过此函数。
-fn find_next_work_or_balance(
-    segments: &mut BTreeMap<i32, LiveSegment>,
-    next_index: &mut i32,
-    total_bytes: i64,
-    min_split: i64,
-    task_cap: usize,
-    allow_split: bool,
-    alive_workers: usize,
-) -> Option<NextWork> {
-    find_next_work(
-        segments,
-        next_index,
-        total_bytes,
-        min_split,
-        task_cap,
-        allow_split,
-    )
-    .or_else(|| tail_balance_split(segments, next_index, alive_workers, min_split, task_cap))
 }
 
 /// Proactively split the largest active segment while other workers are still
@@ -4656,10 +5628,15 @@ fn try_proactive_split(
         return None;
     }
 
-    let split_point = current_pos + remaining / 2;
-    if split_point <= current_pos || split_point > best.end_byte {
-        return None;
-    }
+    let split_point = aligned_split_point(
+        current_pos,
+        remaining,
+        best.end_byte,
+        layout_block_aligned(
+            segments,
+            segments.values().map(|s| s.end_byte + 1).max().unwrap_or(0),
+        ),
+    )?;
 
     let old_end = best.end_byte;
     let new_index = *next_index;
@@ -4902,6 +5879,7 @@ async fn persist_segment_change(
     let Some(seg) = segments.get(&changed_index) else {
         return;
     };
+    let t_persist = Instant::now();
 
     if let Some(parent_idx) = split_parent {
         // Split scenario: atomic transaction for both child + parent.
@@ -4965,6 +5943,15 @@ async fn persist_segment_change(
                 e
             );
         }
+    }
+    let persist_ms = t_persist.elapsed().as_millis();
+    if persist_ms >= 150 {
+        log_info!(
+            "[dl-perf] persist_segment_change slow: {}ms seg={} parent={:?}",
+            persist_ms,
+            changed_index,
+            split_parent
+        );
     }
 }
 
@@ -5030,6 +6017,7 @@ fn spawn_worker(
     task_id: String,
     url: String,
     dest: PathBuf,
+    use_parts: bool,
     planned_total: Arc<AtomicI64>,
     size_is_estimate: bool,
     first_validators: Arc<StdMutex<Option<(String, String)>>>,
@@ -5050,6 +6038,7 @@ fn spawn_worker(
     durable_progress: Arc<StdMutex<HashMap<i32, i64>>>,
     scope: ReportScope,
     spawn_gen: i64,
+    direct_io: bool,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         // Worker loop: keep accepting assignments until the channel closes.
@@ -5063,12 +6052,15 @@ fn spawn_worker(
             // 降权/踢除的节点——段间节点切换零新增状态机。
             let lease = nodes.lease();
             let seg_started = Instant::now();
+            let lease_pinned = lease.is_pinned();
+            let lease_slow_floor_bps = lease.slow_floor_bps();
 
             crate::perf_probe::record_assign(
                 assignment.seg_index,
                 assignment.seg_start,
                 assignment.seg_end,
                 worker_id,
+                &lease.describe(),
             );
 
             let result = do_segment_with_retry(
@@ -5076,6 +6068,7 @@ fn spawn_worker(
                 assignment.seg_index,
                 &url,
                 &dest,
+                use_parts,
                 assignment.seg_start,
                 assignment.actual_start,
                 assignment.seg_end,
@@ -5083,11 +6076,13 @@ fn spawn_worker(
                 assignment.no_range,
                 // 钉定租约收紧段内重试预算：失败快速上抛交给节点池切换；
                 // SYS 租约保持原 5 次预算（唯一数据流，耐心自愈 == 现状）。
-                if lease.is_pinned() {
+                if lease_pinned {
                     PINNED_NODE_MAX_RETRIES
                 } else {
                     MAX_RETRIES
                 },
+                lease_pinned,
+                lease_slow_floor_bps,
                 lease.client(),
                 &cancel_token,
                 &conn_sensitive,
@@ -5109,6 +6104,7 @@ fn spawn_worker(
                 &durable_progress,
                 scope,
                 spawn_gen,
+                direct_io,
             )
             .await;
 
@@ -5124,7 +6120,6 @@ fn spawn_worker(
                 Err(DownloadError::Cancelled) => {}
                 Err(e) => nodes.report(&lease, 0, seg_started.elapsed(), Err(e)),
             }
-            let lease_pinned = lease.is_pinned();
             let lease_desc = lease.describe();
             drop(lease);
 
@@ -5213,6 +6208,7 @@ async fn do_segment_with_retry(
     seg_idx: i32,
     url: &str,
     dest: &Path,
+    use_parts: bool,
     seg_start: i64,
     mut actual_start: i64,
     mut seg_end: i64,
@@ -5221,6 +6217,8 @@ async fn do_segment_with_retry(
     // 段内瞬时错误重试预算：SYS 租约 = MAX_RETRIES，钉定租约 =
     // PINNED_NODE_MAX_RETRIES（快速上抛交给节点池切换）。
     max_retries: u32,
+    pinned_node: bool,
+    pinned_slow_floor_bps: f64,
     client: &Client,
     cancel: &CancellationToken,
     conn_sensitive: &AtomicBool,
@@ -5242,6 +6240,7 @@ async fn do_segment_with_retry(
     durable_progress: &StdMutex<HashMap<i32, i64>>,
     scope: ReportScope,
     spawn_gen: i64,
+    direct_io: bool,
 ) -> Result<i64, DownloadError> {
     let mut attempts = 0u32;
     // open-ended 首响应 Established 事件 latch：整段重试生命周期内只发一次。
@@ -5253,11 +6252,14 @@ async fn do_segment_with_retry(
             seg_idx,
             url,
             dest,
+            use_parts,
             seg_start,
             actual_start,
             seg_end,
             open_ended,
             no_range,
+            pinned_node,
+            pinned_slow_floor_bps,
             client,
             cancel,
             conn_sensitive,
@@ -5280,6 +6282,7 @@ async fn do_segment_with_retry(
             durable_progress,
             scope,
             spawn_gen,
+            direct_io,
         )
         .await
         {
@@ -5300,6 +6303,17 @@ async fn do_segment_with_retry(
             // 尾段）后重新派工。
             // 立即返回，绝不当瞬时错误退避重试（BUG-HTTP-HINT-UNDERSIZED）。
             Err(e @ DownloadError::TrueSizeLarger(_)) => return Err(e),
+            // 多节点钉定租约上的线路错误/停滞/截断可归因给当前节点：不在这条
+            // 慢节点上原地退避重试，立刻交给协调器换下一个上游，避免长尾拖住整单。
+            Err(e) if pinned_node && crate::cdn::is_node_attributable(&e) => {
+                log_info!(
+                    "[segment-retry] task {} seg {} pinned node attributable failure, handoff: {}",
+                    task_id,
+                    seg_idx,
+                    e
+                );
+                return Err(e);
+            }
             // RangeNotSupported 的两义性处理：
             //   • 没有任何可保留进度：立即返回，让 coordinator 快速回退单流；
             //   • 已有进度（含恢复前历史进度）：按瞬时 200 重试，避免一次响应
@@ -5389,6 +6403,7 @@ async fn do_segment(
     seg_idx: i32,
     url: &str,
     dest: &Path,
+    use_parts: bool,
     seg_start: i64,
     actual_start: i64,
     seg_end: i64,
@@ -5396,6 +6411,8 @@ async fn do_segment(
     // hint 模式（Range 未经验证）的首连接：不带 Range/If-Range 的 plain GET，
     // 仅在 actual_start == 0 时生效（重试推进起点后自然回到带 Range 路径）。
     no_range: bool,
+    pinned_node: bool,
+    pinned_slow_floor_bps: f64,
     client: &Client,
     cancel: &CancellationToken,
     conn_sensitive: &AtomicBool,
@@ -5427,10 +6444,23 @@ async fn do_segment(
     durable_progress: &StdMutex<HashMap<i32, i64>>,
     scope: ReportScope,
     spawn_gen: i64,
+    direct_io: bool,
 ) -> Result<i64, DownloadError> {
     if actual_start > seg_end {
         // Already complete.
         return Ok(seg_end - seg_start + 1);
+    }
+    // 直写模式（Windows 单文件 + 对齐布局 + 磁盘探测通过）：本段起点必须是
+    // DIRECT_BLOCK 整数倍（对齐布局保证；子段/短量拆段可能非对齐 → 本段退回缓冲写）。
+    // 续传起点同样向下对齐到块边界，保证无缓冲写的偏移对齐（至多重下 < 1MB）。
+    let direct = direct_io && !use_parts && seg_start % crate::direct_io::DIRECT_BLOCK_I64 == 0;
+    let actual_start = if direct && actual_start > seg_start {
+        crate::direct_io::align_down(actual_start, crate::direct_io::DIRECT_BLOCK_I64).max(seg_start)
+    } else {
+        actual_start
+    };
+    if actual_start > seg_end {
+        return Ok(seg_start.max(actual_start) - seg_start);
     }
 
     // hint 模式首连接完全不带 Range；其余分段与 aria2 一致，只发送 Range。
@@ -5451,9 +6481,23 @@ async fn do_segment(
     // 等响应头与 cancel 竞速：惩罚型/停滞服务器可能接受 TCP 连接后长时间不回
     // 响应头（client 只有 connect_timeout，响应头无超时），若不竞速，删除/取消
     // 任务会被卡在这里直到服务器开口。
-    let resp = tokio::select! {
-        _ = cancel.cancelled() => return Err(DownloadError::Cancelled),
-        r = req.send() => r?,
+    let send = req.send();
+    let resp = if pinned_node {
+        tokio::select! {
+            _ = cancel.cancelled() => return Err(DownloadError::Cancelled),
+            r = tokio::time::timeout(PINNED_RESPONSE_HEADER_TIMEOUT, send) => match r {
+                Ok(Ok(resp)) => resp,
+                Ok(Err(e)) => return Err(DownloadError::Request(e)),
+                Err(_) => return Err(DownloadError::Other(format!(
+                    "segment {seg_idx} stalled: pinned node response header timeout"
+                ))),
+            },
+        }
+    } else {
+        tokio::select! {
+            _ = cancel.cancelled() => return Err(DownloadError::Cancelled),
+            r = send => r?,
+        }
     };
     let resp = resp.error_for_status()?;
 
@@ -5797,17 +6841,46 @@ async fn do_segment(
 
     let mut stream = resp.bytes_stream();
 
-    let file = OpenOptions::new().write(true).open(dest).await?;
-    let seg_remaining = seg_end - actual_start + 1;
-    let buf_cap = buf_writer_capacity_for_segment(seg_remaining);
-    let mut file = tokio::io::BufWriter::with_capacity(buf_cap, file);
-    file.seek(std::io::SeekFrom::Start(actual_start as u64))
-        .await?;
-
+    // Windows: each segment appends sequentially to its own part file (avoids
+    // NTFS valid-data-length zero-fill on scattered writes). Legacy path writes
+    // straight into the preallocated single temp file.
+    // 每个分段只顺序追加到自己的 part 文件，NTFS 全程看不到跨段随机写。
+    // 下载结束后由 merge_part_files 以单个大缓冲顺序合并到目标文件。
+    let write_path = if use_parts {
+        part_file_for(dest, seg_idx)
+    } else {
+        dest.to_path_buf()
+    };
     let mut seg_downloaded = actual_start - seg_start;
-    let mut last_db_save = Instant::now();
+    // 本次 attempt 的起点相对段起点的已完成字节数（续传时 > 0）。
+    let base_done = actual_start - seg_start;
     // 【PERF-FIX-1】目标文件标识（后台刷盘器按它区分不同任务的已发布水位）。
-    let file_id = file_identity(dest);
+    let file_id = file_identity(&write_path);
+    let mut sink: crate::direct_io::SegSink = if direct {
+        // 直写：独立句柄（NO_BUFFERING|WRITE_THROUGH）+ 1 块 1MB 对齐缓冲；
+        // 满块交给全局单线程写泵（QD=1）串行落盘并等待写穿确认，再继续读网络。
+        // 数据从 actual_start（块对齐）起按块顺序写出，不经页缓存 → 不产生
+        // 脏页积压、不触发系统写节流，也不会撞上 QLC 盘的队列深度悬崖。
+        let w = crate::direct_io::DirectWriter::open(&write_path, actual_start as u64)?;
+        crate::direct_io::SegSink::Direct(w)
+    } else {
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .open(&write_path)
+            .await?;
+        let seg_remaining = seg_end - actual_start + 1;
+        let buf_cap = buf_writer_capacity_for_segment(seg_remaining);
+        let mut w = tokio::io::BufWriter::with_capacity(buf_cap, file);
+        let write_offset = if use_parts {
+            seg_downloaded as u64
+        } else {
+            actual_start as u64
+        };
+        w.seek(std::io::SeekFrom::Start(write_offset)).await?;
+        crate::direct_io::SegSink::Buffered(w)
+    };
+    let mut last_db_save = Instant::now();
     // 性能探针：段级速率采样（默认关闭，零开销）。
     let seg_probe = crate::perf_probe::SegProbe::start(seg_idx, actual_start, seg_end);
     // durable_offset：仅记录【已被 fdatasync 覆盖】的偏移，供周期落库使用，以维持
@@ -5830,6 +6903,11 @@ async fn do_segment(
     // 即将返回错误），此处记录该段最后一次收到数据到停滞被发现的间隔，
     // 便于区分「服务器不吐数据」与「本地写盘卡住」。
     let mut last_chunk_at = Instant::now();
+    // 钉定节点低速窗口：只累计【等待网络数据】的时间与字节（net_wait），不把
+    // 写盘/页缓存阻塞的时间算进节点速率——磁盘一次写回停顿会把无辜的快速节点
+    // 误判成慢节点并踢出池子，制造"下载中段换路 → 掉到 5MB/s"的假性掉速。
+    let mut pinned_slow_net: Duration = Duration::ZERO;
+    let mut pinned_slow_bytes = 0u64;
     // 性能探针：写路径相位计时（net/wait chunk、write、flush、sync）。
     let mut phase = crate::perf_probe::PhaseTimers::default();
     // 诊断开关：LUNATH_DL_DISCARD=1 时不真正落盘（只推进字节计数），
@@ -5863,10 +6941,11 @@ async fn do_segment(
         body_started = Instant::now();
         tokio::select! {
             _ = cancel.cancelled() => {
-                file.flush().await?;
+                sink.flush().await?;
                 // best-effort fdatasync：cancel 落库的偏移会被 resume 信任，掉电
                 // 后页缓存丢失会致空洞。失败不掩盖 Cancelled（见 BUG-COORD-FSYNC）。
-                let _ = file.get_ref().sync_data().await;
+                // 直写 + 写穿模式下每次写完成即已落盘，sync_data 为空操作。
+                let _ = sink.sync_data().await;
                 update_seg_state(seg_states, seg_idx, seg_downloaded);
                 let _ = db
                     .update_segment_progress_bounded(
@@ -5878,7 +6957,9 @@ async fn do_segment(
             result = tokio::time::timeout(
                 // 停滞容忍双档：普通流 5s（重连廉价，快速回收死连接）；吸收
                 // 合并后的唯一生命线 60s（重连必被拒，对齐 aria2 --timeout）。
-                if reconnect_hostile.load(Ordering::Relaxed) {
+                if pinned_node {
+                    PINNED_CHUNK_STALL_TIMEOUT
+                } else if reconnect_hostile.load(Ordering::Relaxed) {
                     CHUNK_STALL_TIMEOUT_HOSTILE
                 } else {
                     CHUNK_STALL_TIMEOUT
@@ -5903,15 +6984,15 @@ async fn do_segment(
                             log_info!("{line}");
                             crate::perf_probe::record_event(line);
                         }
-                        file.flush().await?;
-                        let _ = file.get_ref().sync_data().await;
+                        sink.flush().await?;
                         update_seg_state(seg_states, seg_idx, seg_downloaded);
-                        let _ = db
-                            .update_segment_progress_bounded(
-                                task_id, seg_idx, seg_downloaded, seg_start, spawn_gen,
-                            )
-                            .await;
-                        let stall_secs = if reconnect_hostile.load(Ordering::Relaxed) {
+                        // 可恢复的停滞由协调器立即重派。这里不等待整盘 fdatasync：
+                        // 多条流同时换路会一起排进刷盘队列，把一次换路放大成十秒级
+                        // 全任务停顿。DB 只保留上一个已持久化水位，崩溃后最多重下
+                        // 未落盘尾部。
+                        let stall_secs = if pinned_node {
+                            PINNED_CHUNK_STALL_TIMEOUT.as_secs()
+                        } else if reconnect_hostile.load(Ordering::Relaxed) {
                             CHUNK_STALL_TIMEOUT_HOSTILE.as_secs()
                         } else {
                             CHUNK_STALL_TIMEOUT.as_secs()
@@ -5951,6 +7032,34 @@ async fn do_segment(
                             boundary_reached = true;
                             break;
                         }
+                        if pinned_node {
+                            pinned_slow_net = pinned_slow_net.saturating_add(net_wait.elapsed());
+                            pinned_slow_bytes =
+                                pinned_slow_bytes.saturating_add(write_len as u64);
+                            if pinned_slow_net >= PINNED_SLOW_WINDOW {
+                                let rate = pinned_slow_bytes as f64
+                                    / pinned_slow_net.as_secs_f64();
+                                let floor_bps = if pinned_slow_floor_bps.is_finite()
+                                    && pinned_slow_floor_bps > 0.0
+                                {
+                                    pinned_slow_floor_bps
+                                } else {
+                                    PINNED_SLOW_FLOOR_FALLBACK_BPS
+                                };
+                                if rate < floor_bps {
+                                    sink.flush().await?;
+                                    update_seg_state(seg_states, seg_idx, seg_downloaded);
+                                    // 同上：慢节点回收是热路径，只推进内存进度并立即换路；
+                                    // 未 fsync 的字节不发布到恢复数据库。
+                                    return Err(DownloadError::Other(format!(
+                                        "segment {seg_idx} stalled: pinned node throughput {:.2}MB/s below floor",
+                                        rate / 1_000_000.0
+                                    )));
+                                }
+                                pinned_slow_net = Duration::ZERO;
+                                pinned_slow_bytes = 0;
+                            }
+                        }
 
                         let write_slice = &bytes[..write_len];
 
@@ -5962,7 +7071,7 @@ async fn do_segment(
                             let allowed = speed_limiter.consume(remaining).await;
                             let end = offset + allowed as usize;
                             if !discard_writes {
-                                file.write_all(&write_slice[offset..end]).await?;
+                                sink.write_all(&write_slice[offset..end]).await?;
                             }
                             offset = end;
                         }
@@ -5992,7 +7101,7 @@ async fn do_segment(
                         // 避免「环内先写 DB、fsync 在 break 后」违反 BUG-COORD-FSYNC。
                         if write_len < bytes.len() {
                             boundary_reached = true;
-                            file.flush().await?;
+                            sink.flush().await?;
                             break;
                         }
 
@@ -6014,9 +7123,38 @@ async fn do_segment(
                         // 已发布水位来推进 durable_offset。原先在这里 await fdatasync
                         // 会让 worker 停止读 socket（TCP 窗口耗尽 → 服务器停发），
                         // 且刷盘独占磁盘带宽 → 全部 worker 一起塌速。
-                        if last_db_save.elapsed().as_secs() >= DB_SAVE_INTERVAL_SECS {
+                        // parts 模式：part 文件是临时文件，下载热路径【不做任何
+                        // fdatasync / 后台刷盘登记 / 周期落库】。旧实现每 3s 给每个
+                        // worker 的 part 登记一次后台 FlushFileBuffers，16 个文件被
+                        // 串行刷盘，实测在 400–500MB 处把整机写盘和 16 条连接一起
+                        // 冻住 6–30s（用户看到的"中段卡死 2~3 秒后骤降"）。分区进度
+                        // 只在用户主动暂停/取消时统一 fsync + 落库（见收尾路径）；
+                        // 崩溃恢复时 DB 进度保守，重下未确认部分，不会出现空洞。
+                        // 单文件遗留模式仍沿用下面的 fsync 合并闸逻辑。
+                        if !use_parts
+                            && last_db_save.elapsed().as_secs() >= DB_SAVE_INTERVAL_SECS
+                        {
+                            // 直写模式：所有已提交块都经 FILE_FLAG_WRITE_THROUGH 由设备确认落盘，
+                            // 不需要也不能在此 flush（会把未满块零填充封口，后续数据会错位）。
+                            // durable 水位直接取「已确认字节」即可，零阻塞。
+                            if sink.is_direct() {
+                                let published = base_done
+                                    + sink.durable_data_bytes().unwrap_or(0) as i64;
+                                let prev_durable = durable_offset;
+                                if published > durable_offset {
+                                    durable_offset = published.min(seg_downloaded);
+                                }
+                                if durable_offset != prev_durable {
+                                    durable_progress
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .insert(seg_idx, durable_offset);
+                                }
+                                last_db_save = Instant::now();
+                                continue;
+                            }
                             let flush_started = Instant::now();
-                            file.flush().await?;
+                            sink.flush().await?;
                             let flush_elapsed = flush_started.elapsed();
                             phase.flush_us = phase.flush_us.saturating_add(flush_elapsed.as_micros() as u64);
                             crate::perf_probe::add_phase(
@@ -6035,7 +7173,10 @@ async fn do_segment(
                                 // 【PERF-FIX-1 对照开关】复现修复前的行为：
                                 // worker 在写循环内直接 await 整盘 fdatasync。
                                 // 仅用于 A/B 基准，生产路径恒为 false。
-                                let synced_start = sync_gate.sync_if_stale(file.get_ref()).await?;
+                                let buffered_file = sink
+                                    .buffered_file()
+                                    .ok_or_else(|| DownloadError::Other("buffered sink expected".into()))?;
+                                let synced_start = sync_gate.sync_if_stale(buffered_file).await?;
                                 if synced_start >= snap_t {
                                     snap
                                 } else {
@@ -6074,14 +7215,9 @@ async fn do_segment(
                         }
                     }
                     Some(Err(e)) => {
-                        file.flush().await?;
-                        let _ = file.get_ref().sync_data().await;
+                        sink.flush().await?;
                         update_seg_state(seg_states, seg_idx, seg_downloaded);
-                        let _ = db
-                            .update_segment_progress_bounded(
-                                task_id, seg_idx, seg_downloaded, seg_start, spawn_gen,
-                            )
-                            .await;
+                        // 网络错误可低成本续传，绝不在错误回退路径同步等待 fsync。
                         return Err(DownloadError::Request(e));
                     }
                     None => break,
@@ -6100,7 +7236,13 @@ async fn do_segment(
     // 相接的整盘刷写，把链路满速的下载拖到 16.8MB/s（write 相位占 46%）——
     // 详见 SYNC_COALESCE_GAP_MS 的实测数据。
     let flush_started = Instant::now();
-    file.flush().await?;
+    sink.flush().await?;
+    if flush_started.elapsed().as_millis() >= 150 {
+        log_info!(
+            "[dl-perf] seg{seg_idx} finish flush took {}ms",
+            flush_started.elapsed().as_millis()
+        );
+    }
     // 完成路径的 flush 同样可能被写回饱和阻塞（BufWriter 落 OS 页缓存）。
     if flush_started.elapsed().as_millis() >= IO_STALL_THRESHOLD_MS {
         record_io_stall_event();
@@ -6134,20 +7276,31 @@ async fn do_segment(
         }
         let next_pos = seg_start + seg_downloaded;
         if next_pos <= effective_end {
+            // 先把未满块（直写：零填充到块边界）与在飞写落定：服务器提前断流
+            // 也是可恢复错误，已收到的 next_pos 字节必须真实在盘上，续传才安全。
+            sink.flush().await?;
+            if sink.is_direct() {
+                // 直写 + 写穿：flush 完成即全部已确认落盘。
+                durable_offset = seg_downloaded;
+            }
             // 已写到磁盘的部分进度已通过 update_seg_state / update_segment_progress
             // 在循环内持久化（见 DB_SAVE_INTERVAL_SECS 分支）。这里仅补一次落库，
             // 确保 do_segment_with_retry 以 seg_start + downloaded_bytes 续传本段，
             // 而非从头重下，也不污染 total_downloaded 计数。
             update_seg_state(seg_states, seg_idx, seg_downloaded);
-            let _ = db
-                .update_segment_progress_bounded(
-                    task_id,
-                    seg_idx,
-                    seg_downloaded,
-                    seg_start,
-                    spawn_gen,
-                )
-                .await;
+            // 仅已由后台合并刷盘器确认覆盖的水位可进入恢复数据库；其余字节
+            // 留在内存进度里，由重试或任务收尾统一持久化。
+            if durable_offset > 0 {
+                let _ = db
+                    .update_segment_progress_bounded(
+                        task_id,
+                        seg_idx,
+                        durable_offset.min(seg_downloaded),
+                        seg_start,
+                        spawn_gen,
+                    )
+                    .await;
+            }
             return Err(DownloadError::Other(format!(
                 "segment {} truncated: received {} bytes, expected {} (server closed stream early)",
                 seg_idx,
@@ -6164,23 +7317,31 @@ async fn do_segment(
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::io::AsRawFd;
-        let fd = file.get_ref().as_raw_fd();
-        unsafe {
-            libc::posix_fadvise(
-                fd,
-                seg_start as libc::off_t,
-                seg_downloaded as libc::off_t,
-                libc::POSIX_FADV_DONTNEED,
-            );
+        if let Some(buffered_file) = sink.buffered_file() {
+            let fd = buffered_file.as_raw_fd();
+            unsafe {
+                libc::posix_fadvise(
+                    fd,
+                    seg_start as libc::off_t,
+                    seg_downloaded as libc::off_t,
+                    libc::POSIX_FADV_DONTNEED,
+                );
+            }
         }
     }
 
     update_seg_state(seg_states, seg_idx, seg_downloaded);
-    // 只落「后台已确认 fdatasync 覆盖」的水位；未覆盖的字节不进 DB。
+    // 只落「已确认持久化」的水位；未覆盖的字节不进 DB。
+    // - 缓冲写：只信任后台合并刷盘器已 fsync 覆盖的水位（sync_gate）。
+    // - 直写 + 写穿：每次写由设备确认后返回，durable_data_bytes 即已落盘字节。
     // 正常完成时 finalize_file 会 sync_all + rename；异常中断时 DB 水位
     // 落后于文件，resume 会重下尾部，不会跳过。
-    let published = sync_gate.published_offset(file_id);
-    let durable = seg_downloaded.min(published.max(0));
+    let durable = if let Some(written) = sink.durable_data_bytes() {
+        (base_done + written as i64).min(seg_downloaded)
+    } else {
+        let published = sync_gate.published_offset(file_id);
+        seg_downloaded.min(published.max(0))
+    };
     if durable > 0 {
         let _ = db
             .update_segment_progress_bounded(task_id, seg_idx, durable, seg_start, spawn_gen)
@@ -6233,15 +7394,16 @@ mod tests {
     use super::{
         FileSyncGate, FreezeState, HINT_UNCAP_MAX, LiveSegment, MAX_SEGMENTS, MIN_SPLIT_BYTES,
         MIN_SYNC_GAP, RAMP_SOFT_PROBE_COOLDOWN_TICKS, RAMP_SOFT_PROBE_MAX_ATTEMPTS,
-        RAMP_SOFT_PROBE_TASK_BUDGET, RampVerdict, SegState, all_done,
-        beneficial_hint_scale, build_seg_state_vec, check_cross_segment_validators, conn_cap_cache,
+        RAMP_SOFT_PROBE_TASK_BUDGET, RampVerdict, SegState, TAIL_MIN_SPLIT_BYTES, all_done,
+        beneficial_hint_scale, build_fresh_segments, build_seg_state_vec,
+        check_cross_segment_validators, conn_cap_cache, layout_block_aligned,
         domain_conn_hint, dynamic_min_split_bytes, extract_host, find_next_pending_only,
         find_next_work, fixed_tail_rescue_min_split, freeze_verdict_next_state,
         has_other_in_flight, hint_uncap_ceiling, initial_allowed_workers, is_single_conn_domain,
-        is_tail, ramp_verdict, rebuild_seg_states, record_domain_conn_cap, record_domain_conn_hint,
-        should_expand, should_shrink, soft_probe_eval_transition, soft_probe_ready,
-        sustained_shrink_next_state, tail_balance_split, try_proactive_split, try_split_largest,
-        validate_coverage,
+        is_tail, merge_part_files, part_file_for, parts_dir_for, ramp_verdict, rebuild_seg_states,
+        record_domain_conn_cap, record_domain_conn_hint, should_expand, should_shrink,
+        soft_probe_eval_transition, soft_probe_ready,
+        sustained_shrink_next_state, try_proactive_split, try_split_largest, validate_coverage,
     };
     use crate::downloader::{DownloadError, SegmentProgressInfo, is_server_rejection};
     use std::collections::BTreeMap;
@@ -6255,6 +7417,36 @@ mod tests {
             downloaded_bytes: downloaded,
             state,
         }
+    }
+
+    #[tokio::test]
+    async fn part_files_merge_in_range_order_and_clean_the_directory() {
+        let dir = std::env::temp_dir().join(format!(
+            "nx-parts-merge-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let dest = dir.join("payload.bin.fdownloading");
+        std::fs::create_dir_all(parts_dir_for(&dest)).unwrap();
+        // Deliberately insert in non-range order; merge must sort by start_byte.
+        std::fs::write(part_file_for(&dest, 2), b"ijkl").unwrap();
+        std::fs::write(part_file_for(&dest, 0), b"abcd").unwrap();
+        std::fs::write(part_file_for(&dest, 1), b"efgh").unwrap();
+        let mut segs = BTreeMap::new();
+        segs.insert(2, make_seg(2, 8, 11, 4, SegState::Completed));
+        segs.insert(0, make_seg(0, 0, 3, 4, SegState::Completed));
+        segs.insert(1, make_seg(1, 4, 7, 4, SegState::Completed));
+        merge_part_files(&dest, &segs, 12).await.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"abcdefghijkl");
+        assert!(!parts_dir_for(&dest).exists());
+        assert_eq!(
+            part_file_for(std::path::Path::new("x.fdownloading"), 7),
+            std::path::PathBuf::from("x.fdownloading.parts").join("7.part")
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -6344,54 +7536,6 @@ mod tests {
         .expect("the lagging large segment should be split");
         assert_eq!(work.split_parent, Some(0));
         assert_eq!(validate_coverage(&segs, 14 * 1024 * 1024), Ok(()));
-    }
-
-    #[test]
-    fn tail_balance_keeps_idle_workers_busy() {
-        // 4 个活跃段各 8 MB，却还有 16 条存活连接：正常阈值 4 MB 拆不动
-        // （每段剩余 8 MB / 16 = 0.5 MB 的目标块），再平衡应把最大段劈开，
-        // 给刚空闲的 worker 一份活，而不是让它退休。
-        let mib = 1024 * 1024;
-        let mut segs = BTreeMap::new();
-        segs.insert(0, make_seg(0, 0, 16 * mib - 1, 0, SegState::Active));
-        for i in 1..4 {
-            let start = 16 * mib + (i as i64 - 1) * 4 * mib;
-            segs.insert(
-                i,
-                make_seg(i, start, start + 4 * mib - 1, 0, SegState::Active),
-            );
-        }
-        let mut next_index = 4;
-        let work = tail_balance_split(&mut segs, &mut next_index, 16, 4 * mib, MAX_SEGMENTS as usize)
-            .expect("tail balance should split the largest segment");
-        assert_eq!(work.split_parent, Some(0));
-        assert_eq!(next_index, 5);
-        assert_eq!(validate_coverage(&segs, 28 * mib), Ok(()));
-    }
-
-    #[test]
-    fn tail_balance_skips_when_single_connection_has_all_work() {
-        // 只有 1 条连接时，剩余字节本来就是它一个人的份额，拆了反而多一次
-        // 请求；再平衡必须返回 None。
-        let mib = 1024 * 1024;
-        let mut segs = BTreeMap::new();
-        segs.insert(0, make_seg(0, 0, 32 * mib - 1, 0, SegState::Active));
-        let mut next_index = 1;
-        assert!(tail_balance_split(&mut segs, &mut next_index, 1, 4 * mib, MAX_SEGMENTS as usize)
-            .is_none());
-        assert_eq!(validate_coverage(&segs, 32 * mib), Ok(()));
-    }
-
-    #[test]
-    fn tail_balance_respects_piece_floor() {
-        // 剩余已不足 512 KB × 存活连接 × 2 时，宁可让最后几条连接跑完，
-        // 也不再制造小于 512 KB 的碎段。
-        let kib = 1024;
-        let mut segs = BTreeMap::new();
-        segs.insert(0, make_seg(0, 0, 300 * kib - 1, 0, SegState::Active));
-        let mut next_index = 1;
-        assert!(tail_balance_split(&mut segs, &mut next_index, 8, 4 * 1024 * kib, MAX_SEGMENTS as usize)
-            .is_none());
     }
 
     // -----------------------------------------------------------------------
@@ -7039,13 +8183,22 @@ mod tests {
         assert!(result.is_some());
 
         let next = result.expect("checked");
-        // Split should be at midpoint of remaining [70_000_000, 99_999_999].
-        // remaining = 30_000_000, midpoint = 70_000_000 + 15_000_000 = 85_000_000
-        assert_eq!(next.assignment.seg_start, 85_000_000);
+        // Split should be near the midpoint of remaining [70_000_000, 99_999_999].
+        // remaining = 30_000_000, midpoint = 85_000_000。
+        // Windows 对齐布局（直写模式）下切分点向上对齐到 1 MB 块边界：
+        // 85_000_000 -> 85_983_232 (= 82 * 1_048_576)。
+        #[cfg(windows)]
+        let expected_split = 85_983_232i64;
+        #[cfg(not(windows))]
+        let expected_split = 85_000_000i64;
+        assert_eq!(next.assignment.seg_start, expected_split);
         assert_eq!(next.assignment.seg_end, 99_999_999);
+        // 对齐后父段终点 + 1 仍是块整数倍（85_983_232 = 82 MB），子段终点 + 1 == 总长。
+        #[cfg(windows)]
+        assert_eq!(expected_split % crate::direct_io::DIRECT_BLOCK_I64, 0);
 
         let orig = segs.get(&0).expect("exists");
-        assert_eq!(orig.end_byte, 84_999_999);
+        assert_eq!(orig.end_byte, expected_split - 1);
 
         assert!(validate_coverage(&segs, total_bytes).is_ok());
     }
@@ -7141,24 +8294,24 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Tail split behavior (Strategy 3 removed in v1.3.0; tail balance lives
-    // in tail_balance_split and only runs when an idle worker needs work)
+    // Tail micro-split (Strategy 3 in find_next_work)
     // -----------------------------------------------------------------------
 
-    /// Below the normal threshold `find_next_work` no longer splits on its
-    /// own; the demand-driven tail balance path is responsible for that.
+    /// When a segment's remaining bytes are between TAIL_MIN_SPLIT_BYTES*2 and
+    /// MIN_SPLIT_BYTES, normal split fails but tail micro-split succeeds.
     #[test]
     fn tail_microsplit_splits_below_normal_threshold() {
         let mut segs = BTreeMap::new();
-        // 3 MB remaining — too small for MIN_SPLIT_BYTES (4 MB).
+        // 3 MB remaining — too small for MIN_SPLIT_BYTES (4 MB) but
+        // large enough for TAIL_MIN_SPLIT_BYTES (512 KB).
         let remaining = 3 * 1024 * 1024; // 3 MB
         assert!(
             remaining < MIN_SPLIT_BYTES,
             "precondition: below normal threshold"
         );
         assert!(
-            remaining >= 512 * 1024 * 2,
-            "precondition: above the 512 KB piece floor"
+            remaining >= TAIL_MIN_SPLIT_BYTES * 2,
+            "precondition: above tail threshold"
         );
         segs.insert(0, make_seg(0, 0, remaining - 1, 0, SegState::Active));
 
@@ -7193,6 +8346,37 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn fresh_segments_block_aligned_for_direct_io() {
+        // 生产尺寸（1010172896 = 963.38 MiB）按 64 段切分：边界全部落在 1 MB 块上，
+        // 覆盖无缝隙；连续切分后仍保持对齐布局（直写模式可持续拆分/收尾）。
+        let total: i64 = 1_010_172_896;
+        let (segs, db) = build_fresh_segments(64, total);
+        assert_eq!(db.len(), 64);
+        assert!(validate_coverage(&segs, total).is_ok());
+        assert!(layout_block_aligned(&segs, total));
+        let mut m = segs.clone();
+        for s in m.values_mut() {
+            s.state = SegState::Active;
+        }
+        let mut next = 64;
+        let cap = (MAX_SEGMENTS + 64) as usize; // 允许超过初始 64 段继续拆分
+        for _ in 0..12 {
+            let r = try_split_largest(&mut m, &mut next, MIN_SPLIT_BYTES, cap);
+            assert!(r.is_some(), "large aligned segments must still be splittable");
+            assert!(layout_block_aligned(&m, total), "split must keep 1MB-aligned layout");
+            assert!(validate_coverage(&m, total).is_ok(), "coverage must stay exact");
+        }
+        // 全部段长均为 1 MB 整数倍，除最后一段（end == total - 1）外终点 + 1 对齐。
+        let blk = crate::direct_io::DIRECT_BLOCK_I64;
+        for s in m.values() {
+            assert_eq!(s.start_byte % blk, 0);
+            assert!((s.end_byte + 1 == total) || ((s.end_byte + 1) % blk == 0));
+            assert!(s.size() > 0);
+        }
+    }
+
     /// Segments smaller than 2× TAIL_MIN_SPLIT_BYTES cannot be micro-split.
     #[test]
     fn tail_microsplit_respects_minimum() {
@@ -7216,27 +8400,32 @@ mod tests {
         );
     }
 
-    /// Normal split at a 512 KB threshold still works; the old tail micro-split
-    /// retry path is gone, so this only exercises Strategy 2.
+    /// Tail micro-split does not trigger when min_split is already at
+    /// TAIL_MIN_SPLIT_BYTES (guard: min_split > TAIL_MIN_SPLIT_BYTES).
     #[test]
     fn tail_microsplit_no_infinite_retry() {
         let mut segs = BTreeMap::new();
-        // 800 KB remaining, min_split 512 KB.
+        // 800 KB remaining, min_split already at TAIL_MIN_SPLIT_BYTES (512 KB)。
         let remaining = 800 * 1024;
         segs.insert(0, make_seg(0, 0, remaining - 1, 0, SegState::Active));
 
         let mut next_idx = 1;
+        // When min_split == TAIL_MIN_SPLIT_BYTES, Strategy 3 should not retry.
         let result = find_next_work(
             &mut segs,
             &mut next_idx,
             remaining,
-            512 * 1024,
+            TAIL_MIN_SPLIT_BYTES,
             MAX_SEGMENTS as usize,
             true,
         );
+        // 100KB >= 64KB so try_split_largest(TAIL, MAX_SEGMENTS as usize) succeeds, but we're testing
+        // that when called with TAIL_MIN_SPLIT_BYTES directly, Strategy 2
+        // handles it (not Strategy 3 infinite loop).
+        // Strategy 2: try_split_largest(segs, next, 64KB, MAX_SEGMENTS as usize) with 100KB remaining → succeeds.
         assert!(
             result.is_some(),
-            "Strategy 2 itself should handle a 512 KB min_split"
+            "Strategy 2 itself should handle TAIL_MIN_SPLIT_BYTES"
         );
     }
 
@@ -7795,6 +8984,32 @@ mod tests {
             cache.remove(mixed_host);
         }
         drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fresh_part_merge_reuses_preallocated_destination_tail() {
+        let dir = std::env::temp_dir().join(format!(
+            "nx-parts-reuse-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(parts_dir_for(&dir.join("f.fdownloading"))).unwrap();
+        let dest = dir.join("f.fdownloading");
+        // Segment 0 is already in destination; tail is preallocated zero padding.
+        std::fs::write(&dest, b"abcd00000000").unwrap();
+        std::fs::write(part_file_for(&dest, 1), b"efgh").unwrap();
+        std::fs::write(part_file_for(&dest, 2), b"ijkl").unwrap();
+        let mut segs = BTreeMap::new();
+        segs.insert(0, make_seg(0, 0, 3, 4, SegState::Completed));
+        segs.insert(1, make_seg(1, 4, 7, 4, SegState::Completed));
+        segs.insert(2, make_seg(2, 8, 11, 4, SegState::Completed));
+        merge_part_files(&dest, &segs, 12).await.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"abcdefghijkl");
+        assert!(!parts_dir_for(&dest).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

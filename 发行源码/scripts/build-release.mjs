@@ -2,14 +2,15 @@
 /**
  * 打包脚本：产出「自解压安装程序」与「绿色版」。
  *
- *   node scripts/build-release.mjs            # 全量：图标 → 前端 → 主程序 → 安装包 → 绿色版
+ *   node scripts/build-release.mjs            # 全量：图标 → 前端 → 主程序/BT → 安装包 → 绿色版 → 扩展 → 签名/哈希/官网
  *   node scripts/build-release.mjs --no-icon  # 跳过图标重绘
  *   node scripts/build-release.mjs --no-cargo --no-icon  # 复用上次 release 产物
  *
  * 产物在 ../发行版/：
- *   - Lunath Download Tool v1.2.0 安装程序.exe   （自解压安装器，内嵌载荷 + payload.sha256 完整性校验）
- *   - Lunath Download Tool v1.2.0 绿色版.exe     （单 exe 双击即用）
- *   - SHA256值.txt                                （发行版全部成品的 SHA-256）
+ *   - Lunath Download Tool v<版本> 安装程序.exe
+ *   - Lunath Download Tool v<版本> 绿色版.exe
+ *   - Lunath-Extension-<版本>.zip / -Firefox.zip
+ *   - 每个成品的同名 .sha256 与 SHA256值.txt
  *
  * v1.2.0：安装包改为自解压安装器（scripts/pack-installer-payload.ps1 打载荷 +
  * scripts/build-selfextracting-installer.ps1 编安装器），不再走 NSIS。
@@ -18,6 +19,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 
@@ -32,6 +34,12 @@ const VERSION = pkg.version;
 const APP_EXE = "Lunath Download Tool.exe";
 const INSTALLER_NAME = `Lunath Download Tool v${VERSION} 安装程序.exe`;
 const PORTABLE_NAME = `Lunath Download Tool v${VERSION} 绿色版.exe`;
+const ARTIFACTS = [
+  INSTALLER_NAME,
+  PORTABLE_NAME,
+  `Lunath-Extension-${VERSION}.zip`,
+  `Lunath-Extension-${VERSION}-Firefox.zip`,
+];
 // ⚠️ 本机路径含中文（前端源码），MSVC 编译 ring 的 C 文件时会在中文路径下失败。
 // 构建目标目录固定到纯 ASCII 路径；可用 CARGO_TARGET_DIR 覆盖。
 const TARGET_DIR = process.env.CARGO_TARGET_DIR || "D:/cargo-target-ldt";
@@ -128,6 +136,24 @@ const portableExe = path.join(OUT, PORTABLE_NAME);
 fs.copyFileSync(payloadSrc, portableExe);
 console.log("✓ 绿色版:", portableExe);
 
+// ── 6.2 浏览器扩展（Chromium + Firefox；白名单精确打包）─────────────────────
+console.log("\n[6.2/7] 构建浏览器扩展…");
+sh("node", [path.join(ROOT, "scripts", "build-extensions.mjs"), "--out", OUT], ROOT);
+
+// ── 6.4 签名：有受信任证书时强制验证；没有证书时不伪造自签名发布签名 ──────
+if (process.env.LDT_SIGN_CERT_THUMBPRINT) {
+  console.log("\n[6.4/7] Authenticode 签名…");
+  sh("powershell", [
+    "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+    path.join(ROOT, "scripts", "sign-artifacts.ps1"),
+    "-OutDir", OUT, "-Version", VERSION,
+  ], ROOT);
+} else if (process.env.LDT_REQUIRE_SIGN === "1") {
+  throw new Error("LDT_REQUIRE_SIGN=1 但未提供 LDT_SIGN_CERT_THUMBPRINT");
+} else {
+  console.warn("[6.4/7] 未配置代码签名证书；产物保留未签名状态，verify-release 会明确标注");
+}
+
 // ── 6.5 完整性标签自愈 ───────────────────────────────────────────────────
 // 本机 D:\AI_Workspace 根带 Low Mandatory Label，子树产物会被继承为低完整性，
 // 从该目录运行 Tauri 程序会卡在隐藏的 -siw 窗口、解压/启动异常。
@@ -140,32 +166,37 @@ try {
   console.warn("  标签归一失败（不阻塞打包）:", e.message);
 }
 
-// ── 7. 校验 ──────────────────────────────────────────────────────────────
+// ── 7. 哈希、官网同步与最终门禁 ─────────────────────────────────────────
 console.log("\n[7/7] 校验产物…");
-const sha = (p) =>
-  execFileSync("certutil", ["-hashfile", p, "SHA256"], { encoding: "utf8" })
-    .split("\n")
-    .map((l) => l.trim())
-    .filter((l) => /^[0-9A-F]{64}$/i.test(l))[0] || "";
+const sha = (p) => crypto.createHash("sha256").update(fs.readFileSync(p)).digest("hex");
 
 console.log("\n=== 发行版清单 ===");
-console.log(`安装程序 : ${INSTALLER_NAME}`);
-console.log(`  SHA256 : ${sha(installerOut)}`);
-console.log(` 大小   : ${(fs.statSync(installerOut).size / 1048576).toFixed(2)} MB`);
-console.log(`绿色版   : ${PORTABLE_NAME}`);
-console.log(`  SHA256 : ${sha(portableExe)}`);
-console.log(` 大小   : ${(fs.statSync(portableExe).size / 1048576).toFixed(2)} MB`);
+for (const name of ARTIFACTS) {
+  const file = path.join(OUT, name);
+  if (!exists(file)) throw new Error(`缺少最终产物: ${file}`);
+  const digest = sha(file);
+  fs.writeFileSync(`${file}.sha256`, `${digest}  ${name}\n`, "utf8");
+  console.log(`${name}`);
+  console.log(`  SHA256 : ${digest}`);
+  console.log(`  大小   : ${(fs.statSync(file).size / 1048576).toFixed(2)} MB`);
+}
 // SHA256值.txt：覆盖「发行版」全部成品（格式照抄交付件：文件/SHA256/大小，块间空行）
 const shaFile = path.join(OUT, "SHA256值.txt");
-const blocks = fs
-  .readdirSync(OUT, { withFileTypes: true })
-  .filter((e) => e.isFile() && e.name !== "SHA256值.txt")
-  .map((e) => e.name)
-  .sort()
-  .map((name) => {
-    const p = path.join(OUT, name);
-    return "文件: " + name + "\nSHA256: " + sha(p).toUpperCase() + "\n大小: " + fs.statSync(p).size + " bytes";
-  });
+const blocks = ARTIFACTS.map((name) => {
+  const p = path.join(OUT, name);
+  return "文件: " + name + "\nSHA256: " + sha(p).toUpperCase() + "\n大小: " + fs.statSync(p).size + " bytes";
+});
 fs.writeFileSync(shaFile, blocks.join("\n\n") + "\n", "utf8");
 console.log("✓ 校验文件:", shaFile, "（" + blocks.length + " 条）");
+sh("node", [path.join(ROOT, "scripts", "sync-website-release.mjs"), "--out", OUT], ROOT);
+sh(
+  "node",
+  [
+    path.join(ROOT, "scripts", "verify-release.mjs"),
+    "--out",
+    OUT,
+    ...(process.env.LDT_REQUIRE_SIGN === "1" ? ["--require-sign"] : []),
+  ],
+  ROOT,
+);
 console.log("\n完成（产物在 " + OUT + "）");

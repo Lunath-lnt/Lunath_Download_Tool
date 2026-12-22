@@ -16,21 +16,23 @@
 //! - URL 必须是非空的 http(s) 链接。
 
 use axum::{
-    extract::{Query, State},
-    http::{header, Method, StatusCode},
+    extract::{Path as AxumPath, Query, Request, State},
+    http::{header, HeaderMap, HeaderName, Method, StatusCode},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
     Router,
 };
 use axum::Json;
-use tower_http::cors::Any;
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 /// 默认监听端口（仅回环，供浏览器扩展发现）。
 pub static BRIDGE_PORT: std::sync::atomic::AtomicU16 =
@@ -42,6 +44,206 @@ pub const DEFAULT_BRIDGE_PORT: u16 = 5212;
 #[derive(Clone)]
 pub struct BridgeState {
     pub app: AppHandle,
+    pub(crate) extension_token: Arc<String>,
+    pub(crate) mcp_token: Arc<String>,
+}
+
+/// 浏览器扩展桥接令牌请求头。令牌由桌面端首次启动时生成本机随机值，
+/// 只写入受用户权限保护的扩展运行配置；不接受空值或可猜测产品字符串。
+pub(crate) const BRIDGE_TOKEN_HEADER: &str = "x-ldt-bridge-token";
+static TOKEN_STORE_LOCK: Mutex<()> = Mutex::new(());
+
+fn token_path(app: &AppHandle, name: &str) -> Result<PathBuf, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("无法获取应用数据目录：{e}"))?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建应用数据目录失败：{e}"))?;
+    Ok(dir.join(name))
+}
+
+fn valid_token_value(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// 读取令牌文件；兼容旧版明文并在下次启动时迁移为当前用户 DPAPI 密文。
+pub(crate) fn read_stored_token(path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let raw = raw.trim();
+    let value = if let Some(protected) = raw.strip_prefix("dpapi:") {
+        crate::proxy_manager::unprotect_secret(protected).ok()?
+    } else {
+        raw.to_string()
+    };
+    valid_token_value(&value).then(|| value.to_ascii_lowercase())
+}
+
+fn get_or_create_token(app: &AppHandle, file_name: &str) -> Result<String, String> {
+    let _guard = TOKEN_STORE_LOCK
+        .lock()
+        .map_err(|_| "本机令牌存储锁异常".to_string())?;
+    let path = token_path(app, file_name)?;
+    if let Some(existing) = read_stored_token(&path) {
+        let is_encrypted = std::fs::read_to_string(&path)
+            .map(|raw| raw.trim_start().starts_with("dpapi:"))
+            .unwrap_or(false);
+        if !is_encrypted {
+            let protected = crate::proxy_manager::protect_secret(&existing)?;
+            std::fs::write(&path, format!("dpapi:{protected}"))
+                .map_err(|e| format!("迁移本机安全令牌失败：{e}"))?;
+        }
+        return Ok(existing);
+    }
+    let token = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let protected = crate::proxy_manager::protect_secret(&token)?;
+    std::fs::write(&path, format!("dpapi:{protected}"))
+        .map_err(|e| format!("保存本机安全令牌失败：{e}"))?;
+    Ok(token)
+}
+
+/// 读取/创建浏览器扩展共享令牌。设置页只用于复制到本机之外无法访问的扩展配置。
+pub(crate) fn extension_bridge_token(app: &AppHandle) -> Result<String, String> {
+    get_or_create_token(app, "bridge-token.txt")
+}
+
+pub(crate) fn mcp_access_token(app: &AppHandle) -> Result<String, String> {
+    get_or_create_token(app, "mcp-token.txt")
+}
+
+fn secure_token_eq(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.bytes()
+        .zip(b.bytes())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
+}
+
+fn identify_proof(token: &str, nonce: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(token.as_bytes());
+    hasher.update(b":");
+    hasher.update(nonce.as_bytes());
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+#[derive(Debug, Deserialize)]
+struct IdentifyQuery {
+    nonce: String,
+}
+
+async fn handle_identify(
+    State(state): State<BridgeState>,
+    Query(query): Query<IdentifyQuery>,
+) -> Response {
+    let valid_nonce = (16..=128).contains(&query.nonce.len())
+        && query.nonce.bytes().all(|b| b.is_ascii_alphanumeric());
+    if !valid_nonce {
+        return (StatusCode::BAD_REQUEST, "invalid nonce").into_response();
+    }
+    Json(serde_json::json!({
+        "running": true,
+        "product": "LunathDownloadTool",
+        "version": env!("CARGO_PKG_VERSION"),
+        "proof": identify_proof(&state.extension_token, &query.nonce),
+    }))
+    .into_response()
+}
+
+fn header_text<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|v| v.to_str().ok()).map(str::trim)
+}
+
+fn host_allowed(headers: &HeaderMap, port: u16) -> bool {
+    let Some(host) = header_text(headers, "host") else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    host == format!("127.0.0.1:{port}") || host == format!("localhost:{port}")
+}
+
+fn extension_origin_matches(origin: &str, expected_chrome_id: Option<&str>) -> bool {
+    if expected_chrome_id.is_some_and(|expected| origin == format!("chrome-extension://{expected}")) {
+        return true;
+    }
+    // Firefox 的临时扩展 ID 是每个配置文件随机的 UUID，无法预先写死；
+    // 只接受合法的 moz-extension://<uuid> 形式，真正的授权仍依赖桥接令牌。
+    let Some(rest) = origin.strip_prefix("moz-extension://") else {
+        return false;
+    };
+    !rest.is_empty()
+        && rest.len() <= 64
+        && rest.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+}
+
+fn extension_origin_allowed(app: &AppHandle, headers: &HeaderMap) -> bool {
+    let Some(origin) = header_text(headers, "origin") else {
+        return true; // 扩展 service worker 或本机工具可不带 Origin，仍需令牌。
+    };
+    extension_origin_matches(origin, crate::extension_install::current_ext_id(app).as_deref())
+}
+
+async fn public_guard(
+    State(state): State<BridgeState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let port = current_port();
+    if !host_allowed(req.headers(), port) {
+        return (StatusCode::FORBIDDEN, "invalid host").into_response();
+    }
+    if header_text(req.headers(), "origin")
+        .is_some_and(|o| !o.starts_with("chrome-extension://") && !o.starts_with("moz-extension://"))
+    {
+        return (StatusCode::FORBIDDEN, "invalid origin").into_response();
+    }
+    let _ = state;
+    next.run(req).await
+}
+
+async fn extension_guard(
+    State(state): State<BridgeState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let port = current_port();
+    if !host_allowed(req.headers(), port) || !extension_origin_allowed(&state.app, req.headers()) {
+        return (StatusCode::FORBIDDEN, "invalid host or origin").into_response();
+    }
+    let supplied = header_text(req.headers(), BRIDGE_TOKEN_HEADER).unwrap_or("");
+    if supplied.is_empty() || !secure_token_eq(supplied, state.extension_token.as_str()) {
+        return (StatusCode::UNAUTHORIZED, "missing or invalid bridge token").into_response();
+    }
+    next.run(req).await
+}
+
+async fn mcp_guard(
+    State(state): State<BridgeState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let port = current_port();
+    if !host_allowed(req.headers(), port) {
+        return (StatusCode::FORBIDDEN, "invalid host").into_response();
+    }
+    if !crate::settings::full_mode_enabled(&state.app) {
+        return (StatusCode::NOT_FOUND, "MCP is disabled in minimal mode").into_response();
+    }
+    let auth = header_text(req.headers(), "authorization").unwrap_or("");
+    let supplied = auth.strip_prefix("Bearer ").unwrap_or("");
+    if supplied.is_empty() || !secure_token_eq(supplied, state.mcp_token.as_str()) {
+        return (StatusCode::UNAUTHORIZED, "missing or invalid MCP token").into_response();
+    }
+    next.run(req).await
 }
 
 static BRIDGE_RUNNING: LazyLock<std::sync::Arc<AtomicBool>> =
@@ -260,13 +462,14 @@ async fn handle_download(
     if !lower.starts_with("http://") && !lower.starts_with("https://") {
         return Err((StatusCode::BAD_REQUEST, "仅支持 http(s) 链接".into()));
     }
+    let safe_url = nx_dl_engine::downloader::redact_url_for_log(&url);
 
     // v1.3.2：桌面端关掉「启用接管」后，桥接层也拒绝投递。扩展可能还没来得及
     // 同步开关（每分钟一次），或者浏览器里装着两份扩展——关掉其中一份，另一份
     // 仍会把下载投过来，用户看到的就是「扩展关了还在走程序下载」。
     // 以桌面端开关为准拒绝，并带 code 让扩展把自己同步成关闭。
     if !crate::extension_install::takeover_enabled(&state.app) {
-        log::info!("[Bridge] 桌面端已关闭接管，拒绝投递: url={url}");
+        log::info!("[Bridge] 桌面端已关闭接管，拒绝投递: url={safe_url}");
         return Ok(rejected(
             "桌面端已关闭接管，已回退浏览器原生下载",
             "takeover_disabled",
@@ -289,7 +492,7 @@ async fn handle_download(
     } else {
         LAST_LEGACY_SUBMIT_MS.store(now_ms(), Ordering::SeqCst);
         if MODERN_EXTENSION_SEEN.load(Ordering::SeqCst) {
-            log::info!("[Bridge] 旧版扩展副本投递，已让给当前版本扩展: url={url}");
+            log::info!("[Bridge] 旧版扩展副本投递，已让给当前版本扩展: url={safe_url}");
             return Ok(rejected(
                 "浏览器里还有一份旧版扩展副本，本次已由当前版本扩展接管",
                 "legacy_ext_shadowed",
@@ -302,14 +505,14 @@ async fn handle_download(
     // v1.3.1 在这里直接拒绝，扩展随即回退浏览器下载——用户感知为「刚开机点下载
     // 不接收」。
     if !crate::main_window::main_window_ready() {
-        log::info!("[Bridge] 主窗口未就绪，等待前端报到: url={url}");
+        log::info!("[Bridge] 主窗口未就绪，等待前端报到: url={safe_url}");
         let mut waited_ms = 0u32;
         while !crate::main_window::main_window_ready() && waited_ms < 6_000 {
             tokio::time::sleep(Duration::from_millis(100)).await;
             waited_ms += 100;
         }
         if !crate::main_window::main_window_ready() {
-            log::warn!("[Bridge] 主窗口 {waited_ms}ms 仍未就绪，拒绝接管下载: url={url}");
+            log::warn!("[Bridge] 主窗口 {waited_ms}ms 仍未就绪，拒绝接管下载: url={safe_url}");
             return Ok(rejected(
                 "主窗口未就绪，已回退浏览器原生下载",
                 "window_not_ready",
@@ -477,15 +680,42 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// 浏览器扩展是 chrome-extension:// origin，向 127.0.0.1 发请求属于跨源，
-/// 没有 CORS 响应头会被浏览器直接拦掉（表现为"未检测到桌面端"，
-/// 但其实是 ERR_FAILED，不是桥接没启动）。
-/// 这里放行跨源：服务只监听回环地址，外部网络无法访问。
-fn cors_layer() -> CorsLayer {
+/// 只向浏览器扩展 origin 放行跨源；普通网页即使能访问回环地址也没有
+/// CORS 响应，且写接口仍需每次请求携带随机本机令牌。Chrome/Edge 只放行
+/// 本机扩展密钥派生出的确切扩展 ID；Firefox 允许合法形式的 moz-extension
+/// origin（其 UUID 因配置文件而异），同样必须携带桥接令牌。
+fn cors_layer(app: AppHandle) -> CorsLayer {
+    let bridge_token_header = HeaderName::from_static(BRIDGE_TOKEN_HEADER);
+    let cached_ext_id: Arc<std::sync::Mutex<Option<String>>> =
+        Arc::new(std::sync::Mutex::new(None));
     CorsLayer::new()
-        .allow_origin(Any)
+        .allow_origin(AllowOrigin::predicate(move |origin, _| {
+            let Ok(origin) = origin.to_str() else {
+                return false;
+            };
+            if origin.starts_with("moz-extension://") {
+                return extension_origin_matches(origin, None);
+            }
+            if !origin.starts_with("chrome-extension://") {
+                return false;
+            }
+            // 扩展可能在程序启动之后才安装，首次需要时再读取 extension-key.bin。
+            let current = {
+                let mut cache = cached_ext_id.lock().unwrap_or_else(|e| e.into_inner());
+                if cache.is_none() {
+                    *cache = crate::extension_install::current_ext_id(&app);
+                }
+                cache.clone()
+            };
+            extension_origin_matches(origin, current.as_deref())
+        }))
         .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
-        .allow_headers(vec![header::CONTENT_TYPE, header::ACCEPT])
+        .allow_headers(vec![
+            header::CONTENT_TYPE,
+            header::ACCEPT,
+            header::AUTHORIZATION,
+            bridge_token_header,
+        ])
         .max_age(Duration::from_secs(600))
 }
 
@@ -508,7 +738,13 @@ pub fn write_custom_port(app: &AppHandle, port: u16) -> Result<(), String> {
 }
 
 /// 自托管扩展更新清单（策略强制安装时浏览器来这里取）。
-async fn handle_ext_update(State(state): State<BridgeState>) -> Response {
+async fn handle_ext_update(
+    State(state): State<BridgeState>,
+    AxumPath(secret): AxumPath<String>,
+) -> Response {
+    if !secure_token_eq(&secret, state.extension_token.as_str()) {
+        return (StatusCode::NOT_FOUND, "extension not installed").into_response();
+    }
     match crate::extension_install::read_update_xml(&state.app) {
         Some(xml) => (
             [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
@@ -520,7 +756,13 @@ async fn handle_ext_update(State(state): State<BridgeState>) -> Response {
 }
 
 /// 自托管 CRX 包本体。
-async fn handle_ext_crx(State(state): State<BridgeState>) -> Response {
+async fn handle_ext_crx(
+    State(state): State<BridgeState>,
+    AxumPath(secret): AxumPath<String>,
+) -> Response {
+    if !secure_token_eq(&secret, state.extension_token.as_str()) {
+        return (StatusCode::NOT_FOUND, "extension not installed").into_response();
+    }
     match crate::extension_install::read_crx(&state.app) {
         Some(bytes) => (
             [(
@@ -634,16 +876,37 @@ pub async fn start(app: AppHandle) -> Result<u16, String> {
         }
     }
 
-    let state = BridgeState { app };
-    let router = Router::new()
+    let extension_token = Arc::new(extension_bridge_token(&app)?);
+    let mcp_token = Arc::new(mcp_access_token(&app)?);
+    let cors = cors_layer(app.clone());
+    let state = BridgeState {
+        app,
+        extension_token,
+        mcp_token,
+    };
+    let protected = Router::new()
         .route("/download", post(handle_download))
         .route("/status", get(handle_status))
         .route("/version", get(handle_version))
         .route("/extension/ping", get(handle_extension_ping))
-        .route("/ext/update.xml", get(handle_ext_update))
-        .route("/ext/extension.crx", get(handle_ext_crx))
-        .route("/extension/config", get(handle_ext_config).post(handle_ext_config_update))
-        .layer(cors_layer())
+        .route(
+            "/extension/config",
+            get(handle_ext_config).post(handle_ext_config_update),
+        )
+        .route_layer(middleware::from_fn_with_state(state.clone(), extension_guard));
+    let public = Router::new()
+        .route("/ext/:secret/update.xml", get(handle_ext_update))
+        .route("/ext/:secret/extension.crx", get(handle_ext_crx))
+        .route("/bridge/identify", get(handle_identify))
+        .route_layer(middleware::from_fn_with_state(state.clone(), public_guard));
+    let mcp = Router::new()
+        .route("/mcp", post(crate::mcp_server::handle_mcp))
+        .route_layer(middleware::from_fn_with_state(state.clone(), mcp_guard));
+    let router = Router::new()
+        .merge(public)
+        .merge(protected)
+        .merge(mcp)
+        .layer(cors)
         .with_state(state);
 
     BRIDGE_PORT.store(port, Ordering::SeqCst);
@@ -691,6 +954,34 @@ pub fn bridge_set_port(app: tauri::AppHandle, port: u16) -> Result<(), String> {
     write_custom_port(&app, port)
 }
 
+/// 生成可粘贴到手动安装扩展选项页的本机桥接令牌。
+#[tauri::command]
+pub fn bridge_extension_token(app: tauri::AppHandle) -> Result<String, String> {
+    extension_bridge_token(&app)
+}
+
+/// 生成可直接粘贴到支持 Streamable HTTP 的 AI Agent 的 MCP 客户端配置。
+#[tauri::command]
+pub fn mcp_client_config(app: tauri::AppHandle) -> Result<String, String> {
+    if !crate::settings::full_mode_enabled(&app) {
+        return Err("请先开启全量模式再复制 MCP 配置".into());
+    }
+    let token = mcp_access_token(&app)?;
+    let port = current_port();
+    let cfg = serde_json::json!({
+        "mcpServers": {
+            "lunath-download-tool": {
+                "type": "http",
+                "url": format!("http://127.0.0.1:{port}/mcp"),
+                "headers": {
+                    "Authorization": format!("Bearer {token}")
+                }
+            }
+        }
+    });
+    serde_json::to_string_pretty(&cfg).map_err(|e| format!("生成 MCP 配置失败：{e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -702,6 +993,32 @@ mod tests {
     #[test]
     fn default_port_is_expected() {
         assert_eq!(DEFAULT_BRIDGE_PORT, 5212);
+    }
+
+    #[test]
+    fn bridge_token_comparison_is_exact_and_length_checked() {
+        assert!(secure_token_eq("abcdef", "abcdef"));
+        assert!(!secure_token_eq("abcdef", "abcdeg"));
+        assert!(!secure_token_eq("abc", "abcd"));
+        assert!(!secure_token_eq("", "abcd"));
+    }
+
+    #[test]
+    fn host_and_origin_checks_reject_web_pages_and_dns_rebinding() {
+        let mut headers = HeaderMap::new();
+        headers.insert("host", "127.0.0.1:5212".parse().unwrap());
+        assert!(host_allowed(&headers, 5212));
+        assert!(!host_allowed(&headers, 5213));
+        headers.insert("host", "evil.example:5212".parse().unwrap());
+        assert!(!host_allowed(&headers, 5212));
+
+        assert!(!extension_origin_matches("https://evil.example", Some("abcdef")));
+        assert!(extension_origin_matches("chrome-extension://abcdef", Some("abcdef")));
+        assert!(!extension_origin_matches("chrome-extension://attacker", Some("abcdef")));
+        assert!(extension_origin_matches("moz-extension://11111111-2222-3333-4444-555555555555", None));
+        assert!(!extension_origin_matches("moz-extension://", None));
+        assert!(!extension_origin_matches("moz-extension://evil/path", None));
+        assert!(!extension_origin_matches("chrome-extension://abcdef", None));
     }
 
     #[tokio::test]
@@ -722,6 +1039,7 @@ mod tests {
             save_dir: None,
             max_segments: None,
             download_id: None,
+            headers: None,
         };
         // 校验逻辑在 handler 内，这里只锁住「空 URL 判定」这一条规则
         assert!(req.url.trim().is_empty());

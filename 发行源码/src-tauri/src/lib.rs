@@ -18,8 +18,11 @@ pub mod extension_pack;
 pub mod history_window;
 pub mod locale;
 pub mod main_window;
+pub mod mcp_server;
+pub mod proxy_manager;
 pub mod self_check;
 pub mod settings;
+pub mod torrent_manager;
 pub mod tray;
 pub mod url_norm;
 
@@ -27,6 +30,83 @@ use tauri::Manager;
 
 /// 应用标识（用于单实例与窗口查找）。
 pub const APP_LABEL: &str = "main";
+
+/// 发行版日志文件：超过上限后在写入时轮转为 `.log.1`（只保留当前 + 1 份历史）。
+struct RotatingLog {
+    path: std::path::PathBuf,
+    file: Option<std::fs::File>,
+    written: u64,
+    limit: u64,
+}
+
+impl RotatingLog {
+    fn open(path: std::path::PathBuf) -> std::io::Result<Self> {
+        Self::open_with_limit(path, 5 * 1024 * 1024)
+    }
+
+    fn open_with_limit(path: std::path::PathBuf, limit: u64) -> std::io::Result<Self> {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)?;
+        let written = file.metadata().map(|m| m.len()).unwrap_or(0);
+        Ok(Self {
+            path,
+            file: Some(file),
+            written,
+            limit: limit.max(1),
+        })
+    }
+
+    fn rotate(&mut self) {
+        // Windows 不允许重命名仍被打开的文件，先释放当前句柄。
+        self.file = None;
+        let backup = self.path.with_extension("log.1");
+        let _ = std::fs::remove_file(&backup);
+        let _ = std::fs::rename(&self.path, &backup);
+        match std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+        {
+            Ok(file) => {
+                self.file = Some(file);
+                self.written = 0;
+            }
+            Err(_) => {
+                // 无法重新打开时丢弃后续日志，绝不能让日志失败拖垮下载进程。
+                self.file = None;
+                self.written = self.limit;
+            }
+        }
+    }
+}
+
+impl std::io::Write for RotatingLog {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.file.is_none() {
+            return Ok(buf.len());
+        }
+        if self.written > 0 && self.written.saturating_add(buf.len() as u64) > self.limit {
+            self.rotate();
+        }
+        match self.file.as_mut() {
+            Some(file) => {
+                let n = file.write(buf)?;
+                self.written = self.written.saturating_add(n as u64);
+                Ok(n)
+            }
+            None => Ok(buf.len()),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self.file.as_mut() {
+            Some(file) => file.flush(),
+            None => Ok(()),
+        }
+    }
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -42,7 +122,6 @@ pub fn run() {
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_store::Builder::default().build())
         .plugin(tauri_plugin_os::init())
-        .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
@@ -97,11 +176,7 @@ pub fn run() {
                     .join("LunathDownloadTool");
                 let _ = std::fs::create_dir_all(&log_dir);
                 let log_path = log_dir.join("lunath-download-tool.log");
-                if let Ok(log_file) = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&log_path)
-                {
+                if let Ok(log_file) = RotatingLog::open(log_path) {
                     let _ = env_logger::Builder::from_env(
                         env_logger::Env::default().default_filter_or("info"),
                     )
@@ -242,6 +317,10 @@ pub fn run() {
             download_accelerator::accel_reveal_file,
             download_accelerator::accel_history,
             download_accelerator::accel_history_clear,
+            download_accelerator::accel_get_queue_settings,
+            download_accelerator::accel_set_max_concurrent,
+            download_accelerator::accel_set_queue_strategy,
+            download_accelerator::accel_queue_move,
             // ── 进度展示窗口 ──
             dl_popup::accel_popup_open,
             dl_popup::accel_popup_close,
@@ -254,6 +333,8 @@ pub fn run() {
             // ── 浏览器扩展桥接 ──
             bridge_server::bridge_get_port,
             bridge_server::bridge_set_port,
+            bridge_server::bridge_extension_token,
+            bridge_server::mcp_client_config,
             // ── 杂项 ──
             locale::get_system_locale,
             // ── 设置项 ──
@@ -273,6 +354,9 @@ pub fn run() {
             settings::set_ui_language,
             settings::get_exit_behavior,
             settings::set_exit_behavior,
+            settings::get_full_mode,
+            settings::set_full_mode,
+            settings::open_external_url,
             main_window::resolve_exit_choice,
             // ── 浏览器扩展 ──
             extension_install::extension_status,
@@ -280,6 +364,19 @@ pub fn run() {
             extension_install::extension_verify,
             extension_install::extension_set_takeover,
             extension_install::extension_prepare_manual,
+            extension_install::extension_prepare_firefox,
+            // ── 全量模式：代理 ──
+            proxy_manager::proxy_list,
+            proxy_manager::proxy_save,
+            proxy_manager::proxy_delete,
+            proxy_manager::proxy_policy_get,
+            proxy_manager::proxy_policy_set,
+            // ── 全量模式：BitTorrent / magnet ──
+            torrent_manager::bt_list,
+            torrent_manager::bt_add,
+            torrent_manager::bt_pause,
+            torrent_manager::bt_resume,
+            torrent_manager::bt_delete,
             // ── 启动自检 ──
             main_window::window_ready,
             // ── 功能自检 ──
@@ -296,6 +393,39 @@ pub fn run() {
                 main_window::save_current_position(app);
             }
         });
+}
+
+#[cfg(test)]
+mod log_tests {
+    use super::RotatingLog;
+    use std::io::Write;
+
+    #[test]
+    fn rotating_log_rolls_over_and_keeps_one_backup() {
+        let dir = std::env::temp_dir().join(format!(
+            "ldt-rotate-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("lunath-download-tool.log");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("log.1"));
+
+        let mut log = RotatingLog::open_with_limit(path.clone(), 64).unwrap();
+        log.write_all(&[b'a'; 40]).unwrap();
+        log.write_all(&[b'b'; 40]).unwrap();
+        log.flush().unwrap();
+
+        let current = std::fs::read(&path).unwrap();
+        let rotated = std::fs::read(path.with_extension("log.1")).unwrap();
+        assert_eq!(current, vec![b'b'; 40]);
+        assert_eq!(rotated, vec![b'a'; 40]);
+
+        drop(log);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("log.1"));
+        let _ = std::fs::remove_dir(&dir);
+    }
 }
 
 

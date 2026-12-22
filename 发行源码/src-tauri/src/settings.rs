@@ -424,6 +424,24 @@ pub fn set_keep_open_after_download(app: tauri::AppHandle, enable: bool) -> Resu
     save_settings_value(&app, "accel_keep_window_open", Value::Bool(enable))
 }
 
+/// 全量模式（默认关闭）：关闭时保持极简界面与现有 HTTP 下载体验，
+/// 开启后才启用队列管理、代理管理、MCP、BitTorrent 与 Firefox 扩展入口。
+pub fn full_mode_enabled<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> bool {
+    read_settings_value(app, "full_mode_enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+#[tauri::command]
+pub fn get_full_mode(app: tauri::AppHandle) -> bool {
+    full_mode_enabled(&app)
+}
+
+#[tauri::command]
+pub fn set_full_mode(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
+    save_settings_value(&app, "full_mode_enabled", Value::Bool(enabled))
+}
+
 /// 读取「站点学习」开关（默认开启）。
 #[tauri::command]
 pub fn get_site_learning(app: tauri::AppHandle) -> bool {
@@ -514,6 +532,56 @@ pub fn set_exit_behavior(app: tauri::AppHandle, behavior: String) -> Result<(), 
         ));
     }
     save_settings_value(&app, "exit_behavior", Value::String(behavior))
+}
+
+/// 只允许打开内置白名单中的 HTTPS 页面，避免前端任意 URL 调起系统浏览器。
+fn external_url_allowed(raw: &str) -> bool {
+    const ALLOWED: [&str; 3] = [
+        "https://gitcode.com/Lunath/Lunath_Download_Tool",
+        "https://microsoftedge.microsoft.com/addons/detail/lunath_download_expand/",
+        "https://developer.microsoft.com/microsoft-edge/webview2/",
+    ];
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return false;
+    };
+    parsed.scheme() == "https"
+        && ALLOWED
+            .iter()
+            .any(|prefix| raw == *prefix || raw.starts_with(prefix))
+}
+
+#[tauri::command]
+pub fn open_external_url(url: String) -> Result<(), String> {
+    let url = url.trim();
+    if !external_url_allowed(url) {
+        return Err("该外部链接不在允许列表中".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let url_wide: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+        let verb: Vec<u16> = "open\0".encode_utf16().collect();
+        let hinst = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                url_wide.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if hinst as isize <= 32 {
+            return Err(format!("打开浏览器失败（错误码 {}）", hinst as isize));
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = url;
+        Err("仅支持 Windows".into())
+    }
 }
 
 /// 供其它模块原子合并多个设置字段（保留其它 key，BOM tolerant，带写锁）。
@@ -621,5 +689,20 @@ mod tests {
         assert!(error.contains("已备份"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ broken json");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn external_urls_are_strictly_allowlisted() {
+        assert!(external_url_allowed(
+            "https://gitcode.com/Lunath/Lunath_Download_Tool"
+        ));
+        assert!(external_url_allowed(
+            "https://microsoftedge.microsoft.com/addons/detail/lunath_download_expand/abc"
+        ));
+        assert!(!external_url_allowed("http://gitcode.com/Lunath/Lunath_Download_Tool"));
+        assert!(!external_url_allowed(
+            "https://gitcode.com.evil.example/Lunath/Lunath_Download_Tool"
+        ));
+        assert!(!external_url_allowed("file:///C:/Windows/System32/cmd.exe"));
     }
 }
